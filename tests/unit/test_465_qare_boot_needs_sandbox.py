@@ -262,14 +262,16 @@ async def test_a_profile_path_that_is_a_file_is_named_as_such(monkeypatch: pytes
 
 
 @pytest.mark.parametrize("answer", [_profile(_COMMAND_BOOT), _profile(_COMMAND_BOOT, config_status=403)])
-async def test_under_kubernetes_the_warning_does_not_advise_the_unsupported_sandbox(
+async def test_under_kubernetes_the_warning_says_no_qare_job_runs_there(
     monkeypatch: pytest.MonkeyPatch, answer: Callable[[httpx.Request], httpx.Response],
 ) -> None:
+    """Under Kubernetes every QAre stage job is unavailable, so neither a target nor the sandbox helps."""
     _github(monkeypatch, answer)
 
     (boot,) = _boot(await check_stage_providers(_config(agent_transport="kubernetes")))
     assert boot.status is Status.WARN
     assert boot.fix is not None
-    assert "sandbox: sysbox" not in boot.fix
-    assert "target" in boot.fix
+    assert "QAre stage jobs do not run under the Kubernetes transport yet" in boot.fix
+    assert "whatever the profile" in boot.fix
+    assert "point the profile at a running app" not in boot.fix.lower()
     assert "#443" in boot.fix

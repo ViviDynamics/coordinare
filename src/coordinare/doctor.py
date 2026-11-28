@@ -638,11 +638,18 @@ def _qare_boot_label(name: str) -> str:
 
 
 def _qare_boot_fix(name: str, config: ProjectConfiguration, advice: str) -> str:
-    """The boot warning's fix: ``advice``, unless the transport cannot run the sandbox."""
+    """The boot warning's fix: ``advice``, unless the transport runs no QAre job at all.
+
+    Under Kubernetes ``stage_jobs_for`` makes every QAre provider unavailable, sandboxed or
+    not, so neither a target nor the sandbox would make a run start there.
+    """
+    del name
     if config.agent_transport == "kubernetes":
         return (
-            "Point the profile at a running app with target: the sandbox that would start the app "
-            f"is not supported under the Kubernetes transport yet ({SANDBOX_KUBERNETES_ISSUE})."
+            "QAre stage jobs do not run under the Kubernetes transport yet, whatever the profile: "
+            "they need Docker performer containers (the provider check above says so). On the "
+            "Docker transport a profile that starts an app needs the sandbox, whose Kubernetes "
+            f"support is tracked in {SANDBOX_KUBERNETES_ISSUE}."
         )
     return advice
 
