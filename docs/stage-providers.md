@@ -226,15 +226,25 @@ performers:
 The performer container is where the pull request's code runs: QAre's checks, and the app a
 profile boots. The full performer image ships QAre with its browser driver (#442): command
 and mail checks, the ledger and the judge, and browser flows. It has no container runtime
-for QAre to use.
+for QAre to use, so on its own it runs only profiles that start nothing.
 
-| Profile | In the full performer image |
-| --- | --- |
-| Command and mail checks | run |
-| Browser flows, app started by a command or a `package.json` script | run (#442) |
-| Anything whose app boots with Docker (`docker compose`), browser or not | runs with `sandbox: sysbox` and the sandbox image ([Docker sandbox](#docker-sandbox)); not in the full image alone |
+| Profile | In the full performer image | With `sandbox: sysbox` and the sandbox image |
+| --- | --- | --- |
+| `target` (an app already running elsewhere): command, mail and browser checks | run | run |
+| `app.boot` by command, for example a `package.json` script (`command`, `image`, `port`) | blocked: `spawn docker ENOENT`, card held (#465) | run, browser flows included (#442) |
+| `app.boot` by compose file (`compose`, `service`) | blocked, card held | run, browser flows included |
 
-A profile whose app boots with `docker compose` needs the [Docker sandbox](#docker-sandbox).
+Any profile that starts an app needs the [Docker sandbox](#docker-sandbox), however it starts
+it. QAre starts every `app.boot` with `docker compose`: a compose boot runs the repository's
+compose file, and a command boot is written into a one-service compose project, built
+`FROM` the named image with the checkout copied in (QAre's SPEC, "Booting by command"). So
+a command boot needs a Docker engine as much as a compose boot does. Without the sandbox,
+browser and other checks run only against a `target`.
+
+`coordinare doctor` and the startup preflight warn when a QAre provider has no `sandbox` and
+the profile on the repository's default branch has `app.boot`, and say so when they cannot
+read the profile ([Check](#check)).
+
 Coordinare never gives a QAre container the host's Docker socket: that would hand pull
 request code the host's Docker, including coordinare's own containers.
 
@@ -357,8 +367,8 @@ without privilege (#435). It is off by default; off, runs are exactly as describ
   `SSL_CERT_FILE`/`SSL_CERT_DIR` (for pulls through a TLS-intercepting proxy), never the
   container's, and only the stage job takes the container's environment.
 - **Browser profiles.** The sandbox image is built FROM the full image, so it has QAre's
-  browser driver (#442) too: a browser profile whose app boots with `docker compose` runs
-  in the sandbox. One that starts its app with a command needs no sandbox.
+  browser driver (#442) too: a browser profile that starts its app, by compose file or by
+  command, runs in the sandbox. A browser profile with a `target` needs no sandbox.
 
 ### What a run does
 
@@ -450,6 +460,13 @@ version in a container of the performer image, that `work_dir` is writable, and 
 configured repository (`github_org` and `project_name`) has the profile on its default
 branch. A passed version check stands for five minutes, so a dispatch's health check does
 not start a container every time.
+
+Without `sandbox`, they also read the profile's `config.yml` on the default branch, through
+GitHub's API (nothing is cloned), and warn when it has `app.boot`, since that profile cannot
+run without the [Docker sandbox](#docker-sandbox). When the profile cannot be read (no
+access, GitHub unreachable, a `config.yml` that is not YAML), the warning says why and that
+doctor cannot tell whether the profile starts an app. It is a warning, not a failure: a pull
+request whose base branch has another profile runs that one.
 
 ## Stage jobs: where QAre and Progettare run
 

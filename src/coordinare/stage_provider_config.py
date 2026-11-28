@@ -145,7 +145,8 @@ class QAreProviderConfig(BaseModel):
     #: endpoint that serves the ``qa`` role, else of the first one with an image.
     image: str | None = None
     #: 435: ``sysbox`` gives each run its own Docker engine, for profiles that boot the app
-    #: with ``docker compose``: the run's container starts under the Sysbox runtime
+    #: (``app.boot``, by compose file or by command; 465: QAre starts both with ``docker
+    #: compose``, so only ``target`` profiles run without it): the run's container starts under the Sysbox runtime
     #: (``--runtime=sysbox-runc``, a Linux host prerequisite doctor checks) from an image
     #: with a Docker engine (``Dockerfile.sandbox``). Never privileged, never the host's
     #: Docker. None (default) runs without Docker, exactly as before.
