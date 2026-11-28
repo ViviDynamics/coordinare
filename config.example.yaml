@@ -380,7 +380,9 @@ modes:
 #     # command: ["qare"]                 # how to start it in the performer, as an argument list
 #     # image: ghcr.io/vividynamics/coordinare-performer-full:<tag>  # default: the qa performer's image
 #     # sandbox: sysbox                   # 435: each run gets its own Docker engine, for profiles that
-#     #                                   # boot the app with docker compose. Off by default. Needs Sysbox
+#     #                                   # start the app (app.boot, by compose file or by command: QAre
+#     #                                   # starts both with docker compose). Without it only `target`
+#     #                                   # profiles run (465; doctor warns). Off by default. Needs Sysbox
 #     #                                   # on a Linux Docker host (doctor checks `docker info`), an image
 #     #                                   # built from agent/performer/Dockerfile.sandbox. With the qa
 #     #                                   # endpoint's egress_allowlist, each run goes out only through
