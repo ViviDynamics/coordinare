@@ -565,7 +565,7 @@ async def _check_qare_profile(
 
     def boot_unknown(why: str) -> None:
         if watch_boot and boot is not None:
-            boot.append(_qare_boot_unknown(name, provider_config, why))
+            boot.append(_qare_boot_unknown(name, provider_config, config, why))
 
     repo_name = str(getattr(config, "github_repo", "") or config.project_name or "")
     repository = f"{config.github_org}/{repo_name}" if repo_name else ""
@@ -598,7 +598,8 @@ async def _check_qare_profile(
         listing = None
     if response.status_code == HTTPStatus.OK and isinstance(listing, list):
         if watch_boot and boot is not None and _lists_config_file(listing):
-            boot.extend(await _check_qare_boot(name, provider_config, repository, f"{url}/config.yml", token))
+            profile, why = await _read_qare_profile_config(provider_config, f"{url}/{_QARE_PROFILE_CONFIG}", token)
+            boot.extend(_check_qare_boot(name, provider_config, config, repository, (profile, why)))
         return CheckResult(label, Status.OK, f"{repository} has {provider_config.profile}/", None)
     if response.status_code == HTTPStatus.NOT_FOUND:
         return CheckResult(
@@ -606,7 +607,10 @@ async def _check_qare_profile(
             "Run `qare init` in the repository and commit the profile it writes; until then every QA "
             "run on it is held for a person.",
         )
-    boot_unknown(f"GitHub answered {response.status_code}")
+    if response.status_code == HTTPStatus.OK:
+        boot_unknown(f"{provider_config.profile} is not a directory")
+    else:
+        boot_unknown(f"GitHub answered {response.status_code}")
     return CheckResult(label, Status.WARN, f"GitHub answered {response.status_code} for {provider_config.profile}/.", None)
 
 
@@ -619,10 +623,12 @@ def _lists_config_file(listing: list[object]) -> bool:
     """Whether a contents listing of the profile directory has its ``config.yml`` file.
 
     A profile without one is refused by QAre itself, with its own message; there is no boot
-    to judge, so the boot check adds nothing.
+    to judge, so the boot check adds nothing. A symlink counts: GitHub answers with its
+    target's content, and QAre reads it through the checkout.
     """
     return any(
-        isinstance(entry, dict) and entry.get("name") == _QARE_PROFILE_CONFIG and entry.get("type") == "file"
+        isinstance(entry, dict) and entry.get("name") == _QARE_PROFILE_CONFIG
+        and entry.get("type") in {"file", "symlink"}
         for entry in listing
     )
 
@@ -631,7 +637,19 @@ def _qare_boot_label(name: str) -> str:
     return f"stage provider '{name}' app boot"
 
 
-def _qare_boot_unknown(name: str, provider_config: QAreProviderConfig, why: str) -> CheckResult:
+def _qare_boot_fix(name: str, config: ProjectConfiguration, advice: str) -> str:
+    """The boot warning's fix: ``advice``, unless the transport cannot run the sandbox."""
+    if config.agent_transport == "kubernetes":
+        return (
+            "Point the profile at a running app with target: the sandbox that would start the app "
+            f"is not supported under the Kubernetes transport yet ({SANDBOX_KUBERNETES_ISSUE})."
+        )
+    return advice
+
+
+def _qare_boot_unknown(
+    name: str, provider_config: QAreProviderConfig, config: ProjectConfiguration, why: str,
+) -> CheckResult:
     """465: the profile could not be read, so whether it needs the sandbox is unknown."""
     return CheckResult(
         _qare_boot_label(name), Status.WARN,
@@ -639,22 +657,18 @@ def _qare_boot_unknown(name: str, provider_config: QAreProviderConfig, why: str)
         "so doctor cannot tell whether the profile starts an app. Without a sandbox, QAre runs only "
         "profiles that start nothing (a target, an app already running); a profile with app.boot "
         "is held for a person.",
-        f"If the profile starts the app, set stage_providers.{name}.sandbox: sysbox and use the "
-        "sandbox image (docs/stage-providers.md, \"Running QAre in the performer\").",
+        _qare_boot_fix(
+            name, config,
+            f"If the profile starts the app, set stage_providers.{name}.sandbox: sysbox and use the "
+            "sandbox image (docs/stage-providers.md, \"Running QAre in the performer\").",
+        ),
     )
 
 
-async def _check_qare_boot(
-    name: str, provider_config: QAreProviderConfig, repository: str, url: str, token: str,
-) -> list[CheckResult]:
-    """465: warn when the default branch's profile starts an app and the provider has no sandbox.
-
-    QAre starts every ``app.boot`` profile with ``docker compose``: a compose boot runs the
-    repository's compose file, and a command boot is written into a one-service compose
-    project (QAre's SPEC, "Booting by command"). The performer image has no container
-    runtime, so only the sandbox can run it. A ``target`` or ``client`` profile boots nothing.
-    A warning, not a failure: a pull request whose base has another profile runs that one.
-    """
+async def _read_qare_profile_config(
+    provider_config: QAreProviderConfig, url: str, token: str,
+) -> tuple[dict[str, object] | None, str | None]:
+    """465: the profile's ``config.yml`` from GitHub as a mapping, else why it could not be read."""
     import yaml
 
     where = f"{provider_config.profile}/{_QARE_PROFILE_CONFIG}"
@@ -664,15 +678,35 @@ async def _check_qare_boot(
                 "Authorization": f"Bearer {token}", "Accept": "application/vnd.github.raw+json",
             })
     except httpx.HTTPError as exc:
-        return [_qare_boot_unknown(name, provider_config, f"GitHub unreachable ({type(exc).__name__})")]
+        return None, f"GitHub unreachable ({type(exc).__name__})"
     if response.status_code != HTTPStatus.OK:
-        return [_qare_boot_unknown(name, provider_config, f"GitHub answered {response.status_code} for {where}")]
+        return None, f"GitHub answered {response.status_code} for {where}"
     try:
         profile = yaml.safe_load(response.text)
     except yaml.YAMLError:
-        return [_qare_boot_unknown(name, provider_config, f"{where} is not valid YAML")]
+        return None, f"{where} is not valid YAML"
     if not isinstance(profile, dict):
-        return [_qare_boot_unknown(name, provider_config, f"{where} is not a YAML mapping")]
+        return None, f"{where} is not a YAML mapping"
+    return profile, None
+
+
+def _check_qare_boot(
+    name: str, provider_config: QAreProviderConfig, config: ProjectConfiguration,
+    repository: str, read: tuple[dict[str, object] | None, str | None],
+) -> list[CheckResult]:
+    """465: warn when the default branch's profile starts an app and the provider has no sandbox.
+
+    QAre starts every ``app.boot`` profile with ``docker compose``: a compose boot runs the
+    repository's compose file, and a command boot is written into a one-service compose
+    project (QAre's SPEC, "Booting by command"). The performer image has no container
+    runtime, so only the sandbox can run it. A ``target`` or ``client`` profile boots nothing.
+    A warning, not a failure: a pull request whose base has another profile runs that one.
+    ``read`` is what :func:`_read_qare_profile_config` returned.
+    """
+    profile, why = read
+    if profile is None:
+        return [_qare_boot_unknown(name, provider_config, config, why or "no reason given")]
+    where = f"{provider_config.profile}/{_QARE_PROFILE_CONFIG}"
     app = profile.get("app")
     boot = app.get("boot") if isinstance(app, dict) else None
     if boot is None:
@@ -685,7 +719,10 @@ async def _check_qare_boot(
         f"so without stage_providers.{name}.sandbox the run is blocked and the card held for a "
         "person. Without a sandbox, only a profile that starts nothing (a target, an app already "
         "running) runs.",
-        f"Set stage_providers.{name}.sandbox: sysbox and use the sandbox image (docs/stage-providers.md, "
-        "\"Docker sandbox\"), or point the profile at a running app with target. A warning, not a "
-        "failure: a pull request whose base branch has another profile runs that one.",
+        _qare_boot_fix(
+            name, config,
+            f"Set stage_providers.{name}.sandbox: sysbox and use the sandbox image (docs/stage-providers.md, "
+            "\"Docker sandbox\"), or point the profile at a running app with target. A warning, not a "
+            "failure: a pull request whose base branch has another profile runs that one.",
+        ),
     )]

@@ -237,3 +237,39 @@ async def test_the_startup_preflight_runs_the_same_check() -> None:
     from coordinare import launch_preflight
 
     assert launch_preflight.check_stage_providers is check_stage_providers
+
+
+async def test_a_symlinked_config_yml_is_read_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    def answer(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == _LISTING_URL:
+            return httpx.Response(200, json=[{"name": "config.yml", "type": "symlink", "url": _CONFIG_URL}])
+        return httpx.Response(200, text=_COMMAND_BOOT)
+
+    seen = _github(monkeypatch, answer)
+
+    (boot,) = _boot(await check_stage_providers(_config()))
+    assert boot.status is Status.WARN
+    assert "app.boot" in boot.detail
+    assert seen == [_LISTING_URL, _CONFIG_URL]
+
+
+async def test_a_profile_path_that_is_a_file_is_named_as_such(monkeypatch: pytest.MonkeyPatch) -> None:
+    _github(monkeypatch, lambda request: httpx.Response(200, json={"name": ".qa", "type": "file"}))
+
+    (boot,) = _boot(await check_stage_providers(_config()))
+    assert ".qa is not a directory" in boot.detail
+    assert "GitHub answered 200" not in boot.detail
+
+
+@pytest.mark.parametrize("answer", [_profile(_COMMAND_BOOT), _profile(_COMMAND_BOOT, config_status=403)])
+async def test_under_kubernetes_the_warning_does_not_advise_the_unsupported_sandbox(
+    monkeypatch: pytest.MonkeyPatch, answer: Callable[[httpx.Request], httpx.Response],
+) -> None:
+    _github(monkeypatch, answer)
+
+    (boot,) = _boot(await check_stage_providers(_config(agent_transport="kubernetes")))
+    assert boot.status is Status.WARN
+    assert boot.fix is not None
+    assert "sandbox: sysbox" not in boot.fix
+    assert "target" in boot.fix
+    assert "#443" in boot.fix

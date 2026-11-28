@@ -243,7 +243,7 @@ browser and other checks run only against a `target`.
 
 `coordinare doctor` and the startup preflight warn when a QAre provider has no `sandbox` and
 the profile on the repository's default branch has `app.boot`, and say so when they cannot
-read the profile ([Check](#check)).
+read the profile ([Check](#check-1)).
 
 Coordinare never gives a QAre container the host's Docker socket: that would hand pull
 request code the host's Docker, including coordinare's own containers.
