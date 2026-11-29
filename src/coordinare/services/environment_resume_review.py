@@ -9,12 +9,18 @@ independent coverage review. Nothing is authored: a scope or coverage review tha
 
 Admission repair (maintainer ruling 2026-11-29): when current admission refuses the saved manifest (nare-native-047
 attempt-002 gave two checks 3600 s and 1800 s, over the 900 s ceiling) and the run allows an execution repair, the
-resume spends one on authoring a replacement instead of holding. It is discovery's full repair: the saved manifest is
-its previous manifest, the reused scope reviewed afresh (and still never authored) is its scope, and its authors
-receive the refusal as an admission correction (code, guidance, named ids). Nothing executed in this run, so nothing
-is recorded as executed and no command is fixed: a refused check may be narrowed or replaced while the obligation
-ledger keeps every required obligation. The candidate then meets current admission and a fresh executable review, as
-in discovery. With no execution repair allowed the resume holds as resume_admission_refused.
+resume spends one on repairing the refused records instead of holding. The repair is closure-limited (maintainer
+ruling 2026-11-29, after nare-review-001's full repair rewrote the saved manifest's working installs, added a dockerd
+service and was rejected): it is discovery's delta repair over the saved manifest, whose closure is the admission
+closure (environment_repair_triage.admission_closure), the refused records and the criteria and requirements that
+list them, never an execution triage. Every other install, check, service, activation entry and requirement stays
+exactly as the saved, previously reviewed manifest has it: a change is put back (and shown to review as
+daemon_restored_records), an addition dropped, and the closure guard refuses anything else. Its authors receive the
+refusal as an admission correction (code, guidance, named ids); nothing executed in this run, so nothing is recorded
+as executed and no command is fixed. The candidate then meets current admission and a fresh executable review, with
+one delta revision round. A rejected closure-limited repair holds as resume_review_held: a reviewed resume never
+falls back to the full repair. With no execution repair allowed, or a refusal that names no record of the saved
+manifest, the resume holds as resume_admission_refused.
 
 What the fresh reviewers do not see:
 - the source run's finding ledger and review parts (this run's attempt starts with none), and
@@ -52,6 +58,7 @@ from coordinare.services.environment_construction import (
     ScopeReopenedError,
     assemble_manifest,
 )
+from coordinare.services.environment_delta import DELTA_FALLBACK
 from coordinare.services.environment_discovery import (
     DiscoveryLimits,
     _Attempt,
@@ -71,6 +78,7 @@ from coordinare.services.environment_discovery import (
     attempt_outcome,
 )
 from coordinare.services.environment_probes import select_current_probe_reports
+from coordinare.services.environment_repair_triage import admission_closure
 from coordinare.services.environment_scope_reuse import adopt_reused_scope, without_reused_reviews
 
 if TYPE_CHECKING:
@@ -366,7 +374,8 @@ async def _admit_or_begin_repair(saved: EnvironmentManifest, *, capabilities: Ex
     A refusal holds as resume_admission_refused unless the attempt has an execution repair left: then one is spent and
     the refusal recorded (admission_repair_record) and checkpointed before any model call, so the authors who replace
     the manifest receive it and a provider resume of this attempt neither charges again nor admits again. Nothing is
-    recorded as executed.
+    recorded as executed. A refusal that names no record of the saved manifest has no closure a closure-limited repair
+    could change (admission_closure), so it holds as resume_admission_refused without spending one.
     """
     if budget.admission_repair is not None:
         if budget.admission_repair.get('refused_manifest_digest') != saved.digest():
@@ -379,33 +388,55 @@ async def _admit_or_begin_repair(saved: EnvironmentManifest, *, capabilities: Ex
     except EnvironmentDiscoveryError as exc:
         if exc.code != 'resume_admission_refused' or budget.execution_repairs >= budget.max_execution_repairs:
             raise
+        record = admission_repair_record(saved, exc)
+        try:
+            admission_closure(saved, record)
+        except ValueError:
+            raise exc from None
         budget.reserve_repair('execution')
-        budget.admission_repair = admission_repair_record(saved, exc)
+        budget.admission_repair = record
         await budget.flush()
 
 
 async def _repair_admission(construction: _FixedScopeConstruction, options: _DiscoveryOptions,
                             saved: EnvironmentManifest, *, paths: Sequence[str],
                             ) -> tuple[EnvironmentManifest, CoverageAssessment]:
-    """An admission repair (maintainer ruling 2026-11-29): discovery's full repair, seeded with the saved manifest as
-    its previous manifest and with the reused scope, reviewed afresh and never authored.
+    """An admission repair (maintainer ruling 2026-11-29): discovery's delta repair of the saved manifest, limited to
+    its admission closure, with the reused scope reviewed afresh and never authored.
 
-    The authors receive current admission's refusal as daemon feedback (admission_refusal), never as execution
-    feedback. Nothing executed in this attempt, so no command is fixed and no check retirable: they may narrow or
-    replace a refused check while the obligation ledger keeps every required obligation. Every candidate meets current
-    admission, then a fresh executable review, which may ask for coverage revisions as in discovery.
+    The closure is admission_closure(saved, record), recomputed from the persisted record on every entry (a provider
+    resume included), never an execution triage: the refused records and the criteria and requirements that list them.
+    Every other record stays exactly as saved (restore_frozen puts changes back, drops additions and reports both to
+    review; guard_repair_diff refuses the rest). The authors receive current admission's refusal as daemon feedback
+    (admission_refusal), never execution feedback: nothing executed, so no command is fixed and no check retirable.
+    Every candidate meets current admission, then a fresh executable review, with one delta revision round
+    (DELTA_REVISION_ROUNDS). A delta failure that discovery would hand to the full repair holds here instead.
     """
     budget = cast('AttemptBudget', options.budget)
     if budget.executed_manifests or budget.retirable_checks or budget.repair_triage is not None:
         message = 'an admission repair has no execution to repair'
         raise EnvironmentDiscoveryError(message, code='execution_history_invalid')
-    budget.repair_delta = False
     record = cast('dict[str, Any]', budget.admission_repair)
+    try:
+        closure = admission_closure(saved, record)
+    except ValueError:
+        message = 'the admission refusal names no record a closure-limited repair may change'
+        raise _held(message, 'admission repair: no closure', code='resume_admission_refused') from None
     repair = replace(options, previous_manifest=saved, execution_feedback=None, admission_feedback=record['feedback'],
                      construction=construction)
-    with _no_revisions(budget, coverage=False):
-        return await _discover_attempt(source_identity=construction.source_identity, paths=paths,
-                                       fetch=construction.fetch, chat=construction.chat, options=repair)
+    budget.repair_triage, budget.repair_delta = closure, True
+    try:
+        with _no_revisions(budget, coverage=False):
+            return await _discover_attempt(source_identity=construction.source_identity, paths=paths,
+                                           fetch=construction.fetch, chat=construction.chat, options=repair)
+    except EnvironmentDiscoveryError as exc:
+        if exc.code not in DELTA_FALLBACK:
+            raise
+        message = 'the closure-limited admission repair was not accepted'
+        raise _held(message, f'admission repair: {exc.code}' + (f'; {exc.detail}' if exc.detail else '')) from None
+    finally:
+        # Never persisted, and never an execution's: a later execution repair triages its own failure.
+        budget.repair_triage, budget.repair_delta = None, False
 
 
 async def _fixed_review(attempt: _Attempt, saved: EnvironmentManifest) -> tuple[EnvironmentManifest, CoverageAssessment]:

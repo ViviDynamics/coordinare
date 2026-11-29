@@ -1103,7 +1103,10 @@ async def test_a_reviewed_resume_refused_at_admission_repairs_it_and_can_be_gate
     whose accepted, admitted result goes through execution as usual and may be gate eligible."""
     from scripts.validate_environment_repositories import exit_status
 
-    result, executed, saved, chat, output = await _reviewed_run(tmp_path, monkeypatch, slow=True, repairs=1)
+    from tests.unit.test_376_resume_review import Chat, ClosureAuthor
+
+    result, executed, saved, chat, output = await _reviewed_run(tmp_path, monkeypatch, chat=Chat(ClosureAuthor()),
+                                                                slow=True, repairs=1)
     [offending] = [check.id for check in saved['manifest'].checks]
     assert result['status'] == 'ready' and result['gate_eligible'] is True and exit_status([result]) == 0
     assert chat.authored and result['independent_review_reached'] and result['independent_source_review_reached']
@@ -1127,12 +1130,13 @@ async def test_a_reviewed_resume_refused_at_admission_repairs_it_and_can_be_gate
 async def test_an_admission_repair_that_holds_is_recorded_and_never_gate_evidence(tmp_path, monkeypatch):
     from scripts.validate_environment_repositories import exit_status
 
-    from tests.unit.test_376_resume_review import Chat, RevisingProposal
+    from tests.unit.test_376_resume_review import Chat, ClosureAuthor
 
-    result, executed, saved, chat, _ = await _reviewed_run(tmp_path, monkeypatch, chat=Chat(RevisingProposal()),
+    # A rejected closure-limited repair with no revision left holds; it never falls back to the full repair.
+    result, executed, saved, chat, _ = await _reviewed_run(tmp_path, monkeypatch, chat=Chat(ClosureAuthor(verdict='revise')),
                                                            slow=True, repairs=1, max_coverage_revisions=0)
-    assert not executed and chat.authored
-    assert result['status'] == 'held' and result['reason_code'] == 'attempt_coverage_limit'
+    assert not executed and chat.authored and chat.proposal.full_repairs == 0
+    assert result['status'] == 'held' and result['reason_code'] == 'resume_review_held'
     assert result['gate_eligible'] is False and exit_status([result]) == 1
     resumed = result['resumed_from']
     assert resumed['began_with_admission_repair'] is True and 'fresh_review' not in resumed

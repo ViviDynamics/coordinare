@@ -183,21 +183,68 @@ class AuthorRecorder(Proposal):
         return await super().__call__(messages)
 
 
-@pytest.mark.asyncio
-async def test_an_admission_refusal_with_a_repair_left_starts_an_admission_repair(tmp_path, monkeypatch):
-    """Maintainer ruling 2026-11-29: the refusal reaches the authors as daemon feedback with the saved manifest as the
-    previous manifest; one execution repair is spent and nothing is recorded as executed."""
-    from coordinare.services.environment_discovery import ADMISSION_REPAIR_INSTRUCTION
+DOCKERD = {'id': 'docker-daemon', 'required': True, 'start': {'id': 'svc-docker-start', 'argv': ['dockerd']},
+           'health': {'id': 'svc-docker-health', 'argv': ['docker', 'info']},
+           'stop': {'id': 'svc-docker-stop', 'argv': ['pkill', 'dockerd']}}
+
+
+class ClosureAuthor(AuthorRecorder):
+    """An admission repair's delta author. It narrows each refused check under its own id (timeout 600 s) and, with
+    ``overreach``, also does what nare-review-001's low-effort author did: rewrites the saved install into an apt-get
+    the carrier cannot run, adds a dockerd service and moves activation. ``verdict`` is every reviewer's."""
+
+    def __init__(self, *, overreach: bool = False, verdict: str = 'accept') -> None:
+        super().__init__()
+        self.overreach = overreach
+        self.verdict = verdict
+        self.delta_replies = 0
+        self.full_repairs = 0
+        self.review_contexts: list[dict] = []
+
+    async def __call__(self, messages):
+        context = json.loads(messages[1]['content'])
+        if 'manifest' in context:
+            if len(messages) == 2:
+                self.review_contexts.append(context)
+            data = json.loads(await super().__call__(messages))
+            if 'assessment' in data and self.verdict == 'revise':
+                # The first review opens a finding; each later one keeps it open.
+                ledger = context.get('finding_ledger') or {}
+                open_ids = [record['id'] for record in ledger.get('records') or []]
+                data['assessment'].update(verdict='revise', findings=[] if open_ids else [{
+                    'category': 'coverage', 'sources': ['guide'],
+                    'issue': 'The narrowed payload check must still read the payload', 'affected_ids': []}],
+                    decisions=[{'finding_id': identifier, 'status': 'open', 'rationale': 'Still unproven.',
+                                'sources': ['guide'], 'duplicate_of': None} for identifier in open_ids])
+            return json.dumps(data)
+        if 'previous_manifest' in context:
+            self.full_repairs += 1
+        probing = context.get('preflight_required') and not any('probe_result' in item['content'] for item in messages)
+        if 'repair_delta' not in context or len(messages) == 2 or probing:
+            return await super().__call__(messages)
+        self.delta_replies += 1
+        records = context['repair_delta']['closure_records']
+        delta = {'checks': [{**record, 'timeout_seconds': 600} for identifier, record in records.items()
+                            if 'argv' in record and identifier in context['repair_delta']['roots']]}
+        if self.overreach:
+            delta['install'] = [{'id': 'write-payload', 'argv': ['apt-get', 'install', '-y', 'payload']},
+                                {'id': 'install-gh', 'argv': ['apt-get', 'install', '-y', 'gh']}]
+            delta['services'] = [DOCKERD]
+            delta['activation'] = {'path': ['{cache}/bin'], 'env': {'DOCKER_HOST': 'unix:///tmp/docker.sock'}}
+        revision = json.loads(messages[-1]['content']).get('delta_revision') if len(messages) > 3 else None
+        responses = [{'finding_id': record['id'], 'rationale': 'The narrowed check still reads the payload.',
+                      'sources': ['guide'], 'affected_ids': []}
+                     for record in (revision or {}).get('finding_ledger', {}).get('records', [])]
+        return json.dumps({'manifest_delta': delta, 'finding_responses': responses})
+
+
+def refusal_history(source, slow):
+    """In the source run the refused check ran and failed, so there it was fixed (and retirable). That history is the
+    source run's alone: nothing executed in this run, so it never freezes the check here."""
     from coordinare.services.environment_obligations import executed_manifests as executed
     from coordinare.services.environment_obligations import fixed_command_ids, retirable_check_ids
-    from tests.unit.test_353_bootstrap_pipeline import probe_transport
 
-    monkeypatch.setattr('coordinare.services.environment_probe_service.execute_environment_probe', probe_transport)
-    source = await source_run(tmp_path)
-    slow = over_the_ceiling(source)
     [offending] = [check.id for check in slow.checks]
-    # In the source run the refused check ran and failed, so there it was fixed (and retirable). That history is the
-    # source run's alone: nothing executed in this run, so it never freezes the check here.
     digest = slow.digest()
     source['journal']['rejected'] = [{'manifest': slow.model_dump(mode='json'), 'manifest_digest': digest,
         'report': {'manifest_digest': digest, 'results': [
@@ -208,34 +255,57 @@ async def test_an_admission_refusal_with_a_repair_left_starts_an_admission_repai
     history = source['journal']['rejected']
     assert offending in fixed_command_ids(executed(history, source_commit=slow.source_commit))
     assert offending in retirable_check_ids(history, source_commit=slow.source_commit)
-    proposal = AuthorRecorder()
+    return offending
+
+
+@pytest.mark.asyncio
+async def test_an_admission_refusal_with_a_repair_left_starts_a_closure_limited_repair(tmp_path, monkeypatch):
+    """Maintainer ruling 2026-11-29: the refusal reaches a delta author as daemon feedback with the refused records as
+    its closure; one execution repair is spent and nothing is recorded as executed."""
+    from coordinare.services.environment_discovery import ADMISSION_REPAIR_INSTRUCTION
+    from tests.unit.test_353_bootstrap_pipeline import probe_transport
+
+    monkeypatch.setattr('coordinare.services.environment_probe_service.execute_environment_probe', probe_transport)
+    source = await source_run(tmp_path)
+    slow = over_the_ceiling(source)
+    offending = refusal_history(source, slow)
+    proposal = ClosureAuthor()
     chat = Chat(proposal)
     cache = await resume(tmp_path, source, chat=chat, manifest=slow, repairs=1)
 
     accepted = accepted_environment(cache)
     assert accepted is not None and accepted.digest() != slow.digest()
-    # The refused check was replaced under its id, within the ceiling: it was never frozen as executed.
+    # The refused check was narrowed under its id, within the ceiling: it was never frozen as executed.
     [check] = [item for item in accepted.checks if item.id == offending]
-    assert check.required and check.timeout_seconds <= 900 < slow.checks[0].timeout_seconds
+    assert check.required and check.timeout_seconds == 600 < slow.checks[0].timeout_seconds
+    assert check.argv == slow.checks[0].argv
+    # Every other record is the saved manifest's.
+    for name in ('install', 'services', 'activation', 'requirements'):
+        assert getattr(accepted, name) == getattr(slow, name), name
+    assert accepted.criterion_checks == slow.criterion_checks
     assert accepted.scope_contract.definition == slow.scope_contract.definition
     review = CoverageAssessment.model_validate(cache.environment_assessment)
     assert review.verdict == 'accept' and review.manifest_digest == accepted.digest()
     assert [item.manifest_digest for item in review.finding_ledger.reviews] == [accepted.digest()]
-    # Authored through discovery's full repair, after a fresh scope review, then reviewed freshly.
-    assert chat.authored and proposal.review_starts == 1
+    # Authored as one delta, never a full repair, after a fresh scope review, then reviewed freshly.
+    assert proposal.delta_replies == 1 and proposal.full_repairs == 0 and proposal.review_starts == 1
     assert any(phase.startswith('scope') for phase in chat.phases)
-    [context] = [item for item in proposal.author_contexts if 'previous_manifest' in item]
-    assert context['previous_manifest']['checks'][0]['timeout_seconds'] == 1800
+    [context] = [item for item in proposal.author_contexts if 'repair_delta' in item]
+    assert 'previous_manifest' not in context and context['repair_instruction'] == ADMISSION_REPAIR_INSTRUCTION
+    brief = context['repair_delta']
+    assert brief['roots'] == {offending: 'admission'} and brief['consequences'] == []
+    assert sorted(brief['closure_records']) == sorted([offending, *(item.id for item in slow.requirements)])
+    assert brief['closure_records'][offending]['timeout_seconds'] == 1800
+    assert offending in brief['editable_ids'] and slow.install[0].id not in brief['editable_ids']
     refusal = context['admission_refusal']
     assert refusal['refused_manifest_digest'] == slow.digest() and refusal['stage'] == 'current_admission'
     [error] = refusal['errors']
     assert error['code'] == 'check_timeout_ceiling' and error['command_id'] == offending and error['guidance']
-    assert context['repair_instruction'] == ADMISSION_REPAIR_INSTRUCTION
-    assert context['required_ids']['checks'] == [offending]
     # No execution evidence: nothing executed in this run, so nothing is fixed, retirable or failed.
     for key in ('untrusted_execution_feedback', 'untrusted_attempt_history', 'fixed_ids', 'retirable_check_ids',
                 'install_failures_only'):
         assert key not in context
+    assert 'fixed_ids' not in brief
     journal = journal_for(cache)
     assert journal.rejected == [] and journal.generation == 0 and journal.status == 'executing'
     assert journal.execution_repairs == 1 == journal.max_execution_repairs
@@ -243,6 +313,69 @@ async def test_an_admission_refusal_with_a_repair_left_starts_an_admission_repai
     assert journal.admission_repair['check_ids'] == [offending]
     assert journal.admission_repair['refused_manifest_digest'] == slow.digest()
     assert journal.scope_reused_from is not None and journal.scope_revisions == 0
+    # The admission closure is never persisted as an execution triage, and nothing fell back.
+    assert journal.repair_triage is None and not journal.delta_fallback
+
+
+@pytest.mark.asyncio
+async def test_replay_nare_review_001_an_overreaching_author_changes_only_the_refused_check(tmp_path, monkeypatch):
+    """nare-review-001's author rewrote the saved installs into apt-get, added a dockerd service and moved activation
+    while answering the refusal. The daemon puts each back or drops it, review is told which, and only the refused
+    check changes."""
+    from tests.unit.test_353_bootstrap_pipeline import probe_transport
+
+    monkeypatch.setattr('coordinare.services.environment_probe_service.execute_environment_probe', probe_transport)
+    source = await source_run(tmp_path)
+    slow = over_the_ceiling(source)
+    [offending] = [check.id for check in slow.checks]
+    proposal = ClosureAuthor(overreach=True)
+    cache = await resume(tmp_path, source, chat=Chat(proposal), manifest=slow, repairs=1)
+
+    accepted = accepted_environment(cache)
+    assert accepted is not None
+    before = {item.id: item for item in slow.checks}
+    assert [item.id for item in accepted.checks if item != before[item.id]] == [offending]
+    assert accepted.install == slow.install and accepted.services == slow.services == []
+    assert accepted.activation == slow.activation and accepted.requirements == slow.requirements
+    [review] = proposal.review_contexts
+    assert review['daemon_restored_records'] == sorted({'write-payload', 'install-gh', 'docker-daemon', 'activation'})
+    assert proposal.delta_replies == 1 and proposal.full_repairs == 0
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_closure_limited_repair_holds_without_the_full_repair(tmp_path, monkeypatch):
+    """A reviewed resume never falls back to the full repair: after its one delta revision round a rejected
+    closure-limited repair holds."""
+    from tests.unit.test_353_bootstrap_pipeline import probe_transport
+
+    monkeypatch.setattr('coordinare.services.environment_probe_service.execute_environment_probe', probe_transport)
+    source = await source_run(tmp_path)
+    slow = over_the_ceiling(source)
+    proposal = ClosureAuthor(verdict='revise')
+    with pytest.raises(EnvironmentDiscoveryError) as held:
+        await resume(tmp_path, source, chat=Chat(proposal), manifest=slow, repairs=1)
+    assert held.value.code == 'resume_review_held'
+    assert held.value.detail.startswith('admission repair: repair_delta_rejected; delta revisions exhausted')
+    # The delta and its one revision, each reviewed; never a full repair.
+    assert proposal.delta_replies == 2 and proposal.review_starts == 2 and proposal.full_repairs == 0
+
+
+@pytest.mark.asyncio
+async def test_a_refusal_naming_no_record_holds_without_spending_a_repair(tmp_path, monkeypatch):
+    """With nothing a closure-limited repair could change, the refusal holds as before and no repair is spent."""
+    source = await source_run(tmp_path)
+    slow = over_the_ceiling(source)
+    original = resume_review.admission_repair_record
+
+    def unnamed(saved, refusal):
+        return {**original(saved, refusal), 'record_ids': [], 'check_ids': []}
+
+    monkeypatch.setattr(resume_review, 'admission_repair_record', unnamed)
+    budget = AttemptBudget(max_execution_repairs=1)
+    with pytest.raises(EnvironmentDiscoveryError) as held:
+        await resume_review._admit_or_begin_repair(slow, capabilities=capabilities(NEW_IMAGE), budget=budget)
+    assert held.value.code == 'resume_admission_refused'
+    assert budget.execution_repairs == 0 and budget.admission_repair is None
 
 
 @pytest.mark.asyncio
@@ -280,7 +413,7 @@ async def test_an_admission_repair_is_charged_once_and_restored_from_the_journal
         await resume_review._admit_or_begin_repair(slow, capabilities=capability, budget=spent)
     assert held.value.code == 'resume_admission_refused' and spent.admission_repair is None
     # The record survives the journal, as a provider resume reads it back.
-    cache = await resume(tmp_path, source, manifest=slow, repairs=1, chat=Chat(AuthorRecorder()))
+    cache = await resume(tmp_path, source, manifest=slow, repairs=1, chat=Chat(ClosureAuthor()))
     journal = journal_for(cache)
     assert _budget(journal, time.time()).admission_repair == journal.admission_repair is not None
 

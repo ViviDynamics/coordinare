@@ -148,6 +148,7 @@ from coordinare.services.environment_repair_triage import (
     GLOBAL,
     RepairTriage,
     install_only_failure,
+    is_admission,
     part_of,
 )
 from coordinare.services.environment_repair_trial import (
@@ -1417,10 +1418,10 @@ async def _initial_repair(
     if previous is not None and (previous.source_commit != commit or previous.inventory_digest != discovery.inventory_digest):
         message = "repair source identity changed"
         raise EnvironmentDiscoveryError(message, code="source_identity")
-    if previous is not None and cast("AttemptBudget", options.budget).repair_delta:
-        await _bind_delta(messages, options, discovery, previous)
-    elif previous is not None and options.admission_feedback is not None:
+    if previous is not None and options.admission_feedback is not None:
         await _bind_admission_repair(messages, options, discovery, previous)
+    elif previous is not None and cast("AttemptBudget", options.budget).repair_delta:
+        await _bind_delta(messages, options, discovery, previous)
     elif previous is not None:
         budget = cast("AttemptBudget", discovery.budget)
         async with asyncio.timeout(min(discovery.limits.phase_timeout_seconds, max(0, budget.deadline - time.monotonic()))):
@@ -1446,33 +1447,52 @@ async def _initial_repair(
     return [previous] if previous is not None else [], required_ids
 
 
+# Maintainer ruling 2026-11-29 (nare-review-001): a full repair seeded with the saved manifest let a low-effort author
+# rewrite its installs, add a dockerd service and an editable uv sync, undoing the reviewed manifest's working fixes.
+# The admission repair is closure-limited: only the refused records may change.
 ADMISSION_REPAIR_INSTRUCTION = (
-    "This is a repair of a manifest that never executed in this run. previous_manifest was accepted in an earlier run, "
-    "and the daemon's current admission refuses it: admission_refusal lists each refused rule with its code, its "
-    "guidance and the records it names. Nothing has run here, so no command is fixed: correct every named record as "
-    "its guidance says, narrowing a named check to a sample or replacing its command under the same id, and keep "
-    "every other record as previous_manifest shows it unless source evidence shows it is wrong. mandatory_evidence "
-    "indexes every previous manifest input, verified and bound by the daemon; read the files you need. Preserve "
-    "required IDs, scope and every existing requirement-to-check link: a named check keeps its id, required status "
-    "and scope and still verifies its obligation, never dropped. Never exclude failing tests or introduce retry "
-    "wrappers.")
+    'This is an admission repair of a manifest that never executed in this run. It was accepted and reviewed in an '
+    'earlier run, and the daemon\'s current admission refuses it: admission_refusal lists each refused rule with its '
+    'code, its guidance and the records it names. ONLY the records in repair_delta.editable_ids may change: the refused '
+    'records (repair_delta.closure_records) and the requirements and criterion_checks entries that list them. Every '
+    'other install, check, service, activation entry, requirement and mapping is frozen exactly as the reviewed '
+    'manifest has it, and nothing may be added: the daemon puts back any change to a frozen record and drops any added '
+    'record. Correct each refused record as its guidance says, under the same id: narrow a refused check to a sample '
+    'of the project\'s own runner (one test file, one benchmark case, one build target), change its argv and lower its '
+    'timeout_seconds as needed, and keep its id, required status and scope; it still verifies its obligation. Return '
+    '{"manifest_delta":{...},"finding_responses":[...]} listing ONLY the records you change. Nothing has run here, so '
+    'there is no execution evidence and no command is fixed. mandatory_evidence covers the criteria the refused records '
+    'serve. Never exclude failing tests or introduce retry wrappers.')
+ADMISSION_GLOBAL_INSTRUCTION = (
+    'This is an admission repair. Return manifest_delta with ONLY the global records in repair_delta.editable_ids that '
+    'you change; leave criterion_checks empty and never write check ids that start with a check-group prefix. Every '
+    'other record is frozen exactly as the reviewed manifest has it and nothing may be added: the daemon puts back any '
+    'other change and drops any addition.')
 
 
 async def _bind_admission_repair(messages: list[dict[str, str]], options: _DiscoveryOptions, discovery: _Inspection,
                                  previous: EnvironmentManifest) -> None:
-    """Issue 376 (maintainer ruling 2026-11-29): a full repair whose previous manifest current admission refused.
+    """Issue 376 (maintainer ruling 2026-11-29): a closure-limited repair of a saved manifest current admission refused.
 
-    Its authors get daemon feedback in the shape an admission correction takes (code, guidance, named ids), never
-    execution feedback or attempt history: nothing executed. The obligations are a full repair's.
+    A delta repair whose closure is the admission closure the resume put on the budget (admission_closure): its authors
+    are shown the refused records, the criteria and requirements that list them and the refusal in the shape an
+    admission correction takes (code, guidance, named ids). Never execution feedback, attempt history, fixed or
+    retirable ids: nothing executed.
     """
-    budget = cast("AttemptBudget", discovery.budget)
+    budget = cast("AttemptBudget", options.budget)
+    triage = budget.repair_triage
+    if not budget.repair_delta or triage is None or not is_admission(triage) or triage.manifest_digest != previous.digest():
+        message = "an admission repair requires the admission closure of its refused manifest"
+        raise EnvironmentDiscoveryError(message, code="repair_triage_stale")
+    plan = DeltaPlan(previous, triage)
+    criteria = budget.scope_contract.definition.criteria if budget.scope_contract is not None else []
+    cited = {path for criterion in criteria if criterion.id in triage.criterion_ids for path in criterion.sources}
     async with asyncio.timeout(min(discovery.limits.phase_timeout_seconds, max(0, budget.deadline - time.monotonic()))):
-        evidence = await discovery.bind_verified(previous.inputs, phase="repair",
-                                                 cited_by=scope_citations(budget.scope_contract))
-    messages[1]["content"] = _json({**json.loads(messages[1]["content"]),
-        "previous_manifest": _previous_for_prompt(previous), "mandatory_evidence": evidence,
-        "admission_refusal": options.admission_feedback, "probe_evidence": budget.probe_reports,
-        **repair_obligations(previous, budget), "repair_instruction": ADMISSION_REPAIR_INSTRUCTION})
+        evidence = await discovery.bind_verified({path: digest for path, digest in previous.inputs.items() if path in cited},
+                                                 phase="repair", cited_by=scope_citations(budget.scope_contract))
+    messages[1]["content"] = _json({**json.loads(messages[1]["content"]), "repair_delta": plan.brief(divided=False),
+        "admission_refusal": options.admission_feedback, "mandatory_evidence": evidence,
+        "probe_evidence": budget.probe_reports, "repair_instruction": ADMISSION_REPAIR_INSTRUCTION})
     messages[1]["content"] = _json(_dedupe_evidence(json.loads(messages[1]["content"])))
 
 
@@ -2221,10 +2241,16 @@ def _divided_construction(scope: ScopeContract, attempt: _Attempt) -> DividedCon
         identity['previous_manifest'] = global_view(identity['previous_manifest'], groups)
         identity['previous_manifest_note'] = GLOBAL_REPAIR_NOTE
     messages[1]['content'] = _json({**compact_scope_identity(identity, scope),
-        'divided_instruction': DELTA_GLOBAL_INSTRUCTION if attempt.delta is not None else GLOBAL_AUTHOR_INSTRUCTION,
+        'divided_instruction': _divided_instruction(attempt.delta),
         **({'repair_delta': attempt.delta.brief(divided=True)} if attempt.delta is not None else {}),
         'check_groups': [{'prefix': group.prefix, 'criterion_ids': sorted(group.ids)} for group in groups]})
     return build
+
+
+def _divided_instruction(plan: DeltaPlan | None) -> str:
+    if plan is None:
+        return GLOBAL_AUTHOR_INSTRUCTION
+    return ADMISSION_GLOBAL_INSTRUCTION if is_admission(plan.triage) else DELTA_GLOBAL_INSTRUCTION
 
 
 def compact_scope_identity(identity: dict[str, Any], scope: ScopeContract) -> dict[str, Any]:
