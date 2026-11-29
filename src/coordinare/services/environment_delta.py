@@ -201,6 +201,101 @@ def _lifecycle(service: Any) -> set[str]:
 
 
 @dataclass(frozen=True)
+class RetiredRewrites:
+    """What retire_rewrites made of a candidate: the candidate itself, each failed check it retired mapped to the
+    required check that replaces it, and the retirements it put back as they ran (keep_retirements)."""
+
+    candidate: dict[str, Any]
+    renamed: dict[str, str] = field(default_factory=dict)
+    restored: tuple[str, ...] = ()
+
+
+def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[str, Any], *,
+                    keep_retirements: bool = False) -> RetiredRewrites:
+    """The candidate with each failed check it rewrote in place retired as it ran and replaced by the rewrite.
+
+    ``originals`` are the executed records of the checks that may be converted: fixed by an execution and retirable
+    (failed in one and passed in none). A delta passes those inside its closure as its base has them; the full repair
+    passes every one, as fixed_commands records them.
+
+    nare-native-024: five checks failed because they were wrong, and the delta author rewrote one in place ten
+    times though each correction said to retire it (keep it exactly as it ran, required false) and add a new
+    check; the attempt ran out of schema corrections. A rewrite of a check that failed and never passed can only
+    be that retirement, so it is made here: the executed record stays, not required, and the rewrite becomes a
+    new required check under a derived id that takes over the old one's mappings and dependents. Review still
+    judges the replacement. nare-review-002: the full repair's author did the same with two failed checks until its
+    sixteen corrections ran out, so the full repair converts the same way.
+
+    With ``keep_retirements``, a check the candidate already keeps with required false is a retirement the author
+    made: only its content is put back as it ran, and no replacement is minted, since the author maps its own
+    (nare-review-002: ten of its thirteen replies retired check-uv-build with its env dropped, beside a replacement
+    the author had already mapped). The merge's restore_execution_commands treats such a retirement the same way.
+    """
+    if not originals or not isinstance(candidate.get('checks'), list):
+        return RetiredRewrites(candidate)
+    taken = {item.get('id') for key in ('install', 'checks') for item in candidate.get(key) or [] if isinstance(item, dict)}
+    taken |= {command.get('id') for service in candidate.get('services') or [] if isinstance(service, dict)
+              for command in (service.get(phase) for phase in ('init', 'start', 'health', 'stop'))
+              if isinstance(command, dict)}
+    # nare-native-026: the author both rewrote a check in place and added its own replacement with the same
+    # command; a second copy under a derived id was refused as duplicate content. That replacement takes over.
+    existing = {key: item['id'] for item in candidate['checks'] if isinstance(item, dict)
+                and item.get('id') not in originals and (key := _content(item)) is not None}
+    renamed: dict[str, str] = {}
+    restored: list[str] = []
+    checks: list[Any] = []
+    lengthened = False
+    for item in candidate['checks']:
+        original = originals.get(item.get('id')) if isinstance(item, dict) else None
+        if original is None or _same_command(item, original):
+            kept = item if original is None else _as_ran(item, original)
+            lengthened |= kept is not item
+            checks.append(kept)
+            continue
+        timeout = item.get('timeout_seconds')
+        retired = {**original, 'required': False}
+        if type(timeout) in {int, float} and timeout > original.get('timeout_seconds', 0):
+            retired['timeout_seconds'] = timeout
+        if keep_retirements and item.get('required') is False:
+            restored.append(str(original['id']))
+            checks.append(retired)
+            continue
+        if (kept := existing.get(_content(item) or '')) is not None:
+            renamed[original['id']] = kept
+            checks.append(retired)
+            continue
+        new_id = next(f"{original['id']}-r{n}" for n in range(1, len(taken) + 2) if f"{original['id']}-r{n}" not in taken)
+        taken.add(new_id)
+        renamed[original['id']] = new_id
+        checks += [retired, {**item, 'id': new_id, 'required': True}]
+    # Each replacement carries its retired check's obligations, so it is required.
+    replacements = set(renamed.values())
+    checks = [{**item, 'required': True} if isinstance(item, dict) and item.get('id') in replacements else item
+              for item in checks]
+    if not renamed:
+        changed = lengthened or bool(restored)
+        return RetiredRewrites({**candidate, 'checks': checks} if changed else candidate, restored=tuple(restored))
+    result = {**candidate, 'checks': checks}
+    if isinstance(mapping := candidate.get('criterion_checks'), dict):
+        result['criterion_checks'] = {criterion: [renamed.get(identifier, identifier) for identifier in ids]
+                                      if isinstance(ids, list) else ids for criterion, ids in mapping.items()}
+    if isinstance(requirements := candidate.get('requirements'), list):
+        result['requirements'] = [{**requirement, 'checks': [renamed.get(identifier, identifier)
+                                                             for identifier in requirement['checks']]}
+                                  if isinstance(requirement, dict) and isinstance(requirement.get('checks'), list)
+                                  else requirement for requirement in requirements]
+    for key in ('install', 'checks'):
+        if isinstance(result.get(key), list):
+            result[key] = [_redepend(item, renamed) for item in result[key]]
+    if isinstance(services := candidate.get('services'), list):
+        result['services'] = [{**service, **{phase: _redepend(service[phase], renamed)
+                                             for phase in ('init', 'start', 'health', 'stop')
+                                             if isinstance(service.get(phase), dict)}}
+                              if isinstance(service, dict) else service for service in services]
+    return RetiredRewrites(result, renamed, tuple(restored))
+
+
+@dataclass(frozen=True)
 class DeltaPlan:
     """The failed accepted manifest and the closure a repair may change, fixed before any author is called."""
 
@@ -336,74 +431,12 @@ class DeltaPlan:
         return result
 
     def retire_edited(self, base: Mapping[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
-        """The candidate with each failed check it rewrote in place retired as it ran and replaced by the rewrite.
-
-        nare-native-024: five checks failed because they were wrong, and the delta author rewrote one in place ten
-        times though each correction said to retire it (keep it exactly as it ran, required false) and add a new
-        check; the attempt ran out of schema corrections. A rewrite of a check that failed and never passed can only
-        be that retirement, so it is made here: the executed record stays, not required, and the rewrite becomes a
-        new required check under a derived id that takes over the old one's mappings and dependents. Review still
-        judges the replacement.
-        """
+        """The candidate with each failed closure check it rewrote in place retired as it ran and replaced by the
+        rewrite (retire_rewrites, given the closure's fixed retirable checks as ``base`` has them)."""
         editable = self.closure & self.fixed & self.retirable
         originals = {item['id']: item for item in base.get('checks') or []
                      if isinstance(item, dict) and item.get('id') in editable}
-        if not originals or not isinstance(candidate.get('checks'), list):
-            return candidate
-        taken = {item.get('id') for key in ('install', 'checks') for item in candidate.get(key) or [] if isinstance(item, dict)}
-        taken |= {command.get('id') for service in candidate.get('services') or [] if isinstance(service, dict)
-                  for command in (service.get(phase) for phase in ('init', 'start', 'health', 'stop'))
-                  if isinstance(command, dict)}
-        # nare-native-026: the author both rewrote a check in place and added its own replacement with the same
-        # command; a second copy under a derived id was refused as duplicate content. That replacement takes over.
-        existing = {key: item['id'] for item in candidate['checks'] if isinstance(item, dict)
-                    and item.get('id') not in originals and (key := _content(item)) is not None}
-        renamed: dict[str, str] = {}
-        checks: list[Any] = []
-        lengthened = False
-        for item in candidate['checks']:
-            original = originals.get(item.get('id')) if isinstance(item, dict) else None
-            if original is None or _same_command(item, original):
-                kept = item if original is None else _as_ran(item, original)
-                lengthened |= kept is not item
-                checks.append(kept)
-                continue
-            timeout = item.get('timeout_seconds')
-            retired = {**original, 'required': False}
-            if type(timeout) in {int, float} and timeout > original.get('timeout_seconds', 0):
-                retired['timeout_seconds'] = timeout
-            if (kept := existing.get(_content(item) or '')) is not None:
-                renamed[original['id']] = kept
-                checks.append(retired)
-                continue
-            new_id = next(f"{original['id']}-r{n}" for n in range(1, len(taken) + 2) if f"{original['id']}-r{n}" not in taken)
-            taken.add(new_id)
-            renamed[original['id']] = new_id
-            checks += [retired, {**item, 'id': new_id, 'required': True}]
-        # Each replacement carries its retired check's obligations, so it is required.
-        replacements = set(renamed.values())
-        checks = [{**item, 'required': True} if isinstance(item, dict) and item.get('id') in replacements else item
-                  for item in checks]
-        if not renamed:
-            return {**candidate, 'checks': checks} if lengthened else candidate
-        result = {**candidate, 'checks': checks}
-        if isinstance(mapping := candidate.get('criterion_checks'), dict):
-            result['criterion_checks'] = {criterion: [renamed.get(identifier, identifier) for identifier in ids]
-                                          if isinstance(ids, list) else ids for criterion, ids in mapping.items()}
-        if isinstance(requirements := candidate.get('requirements'), list):
-            result['requirements'] = [{**requirement, 'checks': [renamed.get(identifier, identifier)
-                                                                 for identifier in requirement['checks']]}
-                                      if isinstance(requirement, dict) and isinstance(requirement.get('checks'), list)
-                                      else requirement for requirement in requirements]
-        for key in ('install', 'checks'):
-            if isinstance(result.get(key), list):
-                result[key] = [_redepend(item, renamed) for item in result[key]]
-        if isinstance(services := candidate.get('services'), list):
-            result['services'] = [{**service, **{phase: _redepend(service[phase], renamed)
-                                                 for phase in ('init', 'start', 'health', 'stop')
-                                                 if isinstance(service.get(phase), dict)}}
-                                  if isinstance(service, dict) else service for service in services]
-        return result
+        return retire_rewrites(originals, candidate).candidate
 
     def guard_part(self, base: Mapping[str, Any], candidate: Mapping[str, Any]) -> None:
         """Inside an author's own phase, the merge guard's rules over the records this part owns, so the author can
