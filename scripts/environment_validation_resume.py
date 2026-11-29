@@ -6,7 +6,9 @@ run's runtime binding, and only that binding is moved here, without a fresh inde
 
 Reviewed mode (maintainer ruling 2026-11-28) may be gate evidence: the saved manifest is rebound to this run and
 accepted only through a fresh independent review of it and of its reused scope in this run
-(coordinare.services.environment_resume_review); reviewed_from_record says what that review accepted.
+(coordinare.services.environment_resume_review); reviewed_from_record says what that review accepted. A saved manifest
+current admission refuses starts an admission repair when the run allows an execution repair (maintainer ruling
+2026-11-29), and the record says so (admission_repair).
 
 In debug mode only these fields change between runs and are rebound: the manifest's runtime policy (it embeds the carrier image,
 rebuilt from the current checkout) and capabilities digest, and the assessment's capabilities digest, manifest
@@ -278,13 +280,44 @@ def resumed_from_record(source: ResumeSource, *, manifest: EnvironmentManifest, 
     }
 
 
+_ADMISSION_REPAIR_FIELDS = ('stage', 'refused_manifest_digest', 'codes', 'check_ids', 'record_ids', 'detail')
+
+
+def admission_repair_from(attempt: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Whether this run's reviewed resume began with an admission repair (maintainer ruling 2026-11-29): the refused
+    manifest, codes and named ids its journal records, and the one execution repair it spent. None when it did not."""
+    record = (attempt or {}).get('admission_repair')
+    if not isinstance(record, dict):
+        return None
+    return {**{name: record.get(name) for name in _ADMISSION_REPAIR_FIELDS}, 'execution_repairs_spent': 1}
+
+
+def admission_repair_held_record(source: ResumeSource, attempt: dict[str, Any] | None) -> dict[str, Any] | None:
+    """What result.json records about a reviewed resume that began an admission repair and then held."""
+    repair = admission_repair_from(attempt)
+    if repair is None:
+        return None
+    return {'source_dir': str(source.source_dir), 'attempt': source.attempt,
+            'source_commit': source.manifest.source_commit,
+            'original': {'manifest_digest': source.manifest.digest()},
+            'began_with_admission_repair': True, 'admission_repair': repair}
+
+
 def reviewed_from_record(source: ResumeSource, *, manifest: EnvironmentManifest, assessment: CoverageAssessment,
-                         capabilities: dict[str, Any] | None) -> dict[str, Any]:
+                         capabilities: dict[str, Any] | None, attempt: dict[str, Any] | None = None) -> dict[str, Any]:
     """What result.json records about a reviewed resume: the source, both identities, what was bound again, and the
-    assessment this run's fresh review accepted the rebound manifest with."""
+    assessment this run's fresh review accepted the rebound manifest with.
+
+    When the resume began with an admission repair (``attempt``, this run's journal, records one), the accepted
+    manifest was authored in this run in place of the refused saved one; the record says so, with the refused codes
+    and check ids."""
     journal = archived_attempt(source) or {}
     record = resumed_from_record(source, manifest=manifest, assessment=assessment, capabilities=capabilities,
                                  changed=rebound_fields(source.manifest, manifest))
+    repair = admission_repair_from(attempt)
+    record['began_with_admission_repair'] = repair is not None
+    if repair is not None:
+        record['admission_repair'] = {**repair, 'authored_manifest_digest': manifest.digest()}
     record['fresh_review'] = {
         'assessment_digest': assessment_digest(assessment),
         'manifest_digest': assessment.manifest_digest,

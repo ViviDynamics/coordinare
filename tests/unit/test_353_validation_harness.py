@@ -954,12 +954,34 @@ def test_resume_flags_refuse_scope_reuse_and_no_execution(tmp_path, monkeypatch,
     assert not output.exists()
 
 
-async def _reviewed_source(tmp_path, *, journal=True):
+class _SlowCheckProposal:
+    """A source run that predates the 900 s check ceiling, as nare-native-047's did: its check is given 1800 s."""
+
+    def __new__(cls):
+        from tests.unit.test_353_bootstrap_pipeline import Proposal
+
+        class Slow(Proposal):
+            async def __call__(self, messages):
+                data = json.loads(await super().__call__(messages))
+                if 'manifest' in data:
+                    data['manifest']['checks'][0]['timeout_seconds'] = 1800
+                return json.dumps(data)
+
+        return Slow()
+
+
+async def _reviewed_source(tmp_path, *, journal=True, slow=False):
     """A finished fixture run, discovered and reviewed through the fixture chat, written as the harness writes it."""
     from tests.unit.test_376_resume import native_capabilities, write_source
     from tests.unit.test_376_resume_review import source_run
 
-    source = await source_run(tmp_path)
+    if slow:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr('coordinare_service_inference.environment.static_rules.CHECK_TIMEOUT_CEILING', 7200.0)
+            source = await source_run(tmp_path, _SlowCheckProposal())
+        assert source['manifest'].checks[0].timeout_seconds == 1800
+    else:
+        source = await source_run(tmp_path)
     root = tmp_path / 'source-run'
     write_source(root, source['manifest'].model_dump(mode='json'), source['assessment'].model_dump(mode='json'),
                  execution_source=source['execution_source'])
@@ -970,11 +992,12 @@ async def _reviewed_source(tmp_path, *, journal=True):
     return root, source
 
 
-async def _reviewed_run(tmp_path, monkeypatch, *, chat=None, passed=True, journal=True, **profile):
+async def _reviewed_run(tmp_path, monkeypatch, *, chat=None, passed=True, journal=True, slow=False, repairs=0,
+                        **profile):
     from scripts import validate_environment_repositories as harness
 
     from coordinare.services.environment_acceptance import accepted_environment
-    from tests.unit.test_353_bootstrap_pipeline import COMMIT, Repository
+    from tests.unit.test_353_bootstrap_pipeline import COMMIT, Repository, probe_transport
     from tests.unit.test_376_resume import NEW_IMAGE
     from tests.unit.test_376_resume_review import Chat
 
@@ -998,12 +1021,13 @@ async def _reviewed_run(tmp_path, monkeypatch, *, chat=None, passed=True, journa
 
     monkeypatch.setattr('coordinare.services.environment_capabilities._docker_identity', identity)
     monkeypatch.setattr(harness, 'execute_accepted', execute)
-    source, saved = await _reviewed_source(tmp_path, journal=journal)
+    monkeypatch.setattr('coordinare.services.environment_probe_service.execute_environment_probe', probe_transport)
+    source, saved = await _reviewed_source(tmp_path, journal=journal, slow=slow)
     chat = chat or Chat()
     output = tmp_path / 'reviewed'
     result = await harness.validate_repository(FixtureSnapshot(), image=NEW_IMAGE, output=output, chat=chat,
         profile=Profile(model='fixture', base_url='http://localhost:1', execute=True, unattended=True,
-                        resume_from=source, resume_mode='reviewed', max_execution_repairs=0, **profile))
+                        resume_from=source, resume_mode='reviewed', max_execution_repairs=repairs, **profile))
     return result, executed, saved, chat, output
 
 
@@ -1059,3 +1083,57 @@ async def test_a_reviewed_resume_requires_the_source_journal(tmp_path, monkeypat
     result, executed, *_ = await _reviewed_run(tmp_path, monkeypatch, chat=no_model, journal=False)
     assert not executed and result['reason_code'] == 'resume_refused' and 'environment-attempt.json' in result['reason']
     assert result['gate_eligible'] is False
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_resume_refused_at_admission_holds_without_an_execution_repair(tmp_path, monkeypatch):
+    from scripts.validate_environment_repositories import exit_status
+
+    async def no_model(*args, **kwargs):
+        raise AssertionError('admission refuses before any model call')
+
+    result, executed, *_ = await _reviewed_run(tmp_path, monkeypatch, chat=no_model, slow=True, repairs=0)
+    assert not executed and result['status'] == 'held' and result['reason_code'] == 'resume_admission_refused'
+    assert result['gate_eligible'] is False and 'resumed_from' not in result and exit_status([result]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_resume_refused_at_admission_repairs_it_and_can_be_gate_evidence(tmp_path, monkeypatch):
+    """Maintainer ruling 2026-11-29: with an execution repair allowed, an admission refusal starts an admission repair
+    whose accepted, admitted result goes through execution as usual and may be gate eligible."""
+    from scripts.validate_environment_repositories import exit_status
+
+    result, executed, saved, chat, output = await _reviewed_run(tmp_path, monkeypatch, slow=True, repairs=1)
+    [offending] = [check.id for check in saved['manifest'].checks]
+    assert result['status'] == 'ready' and result['gate_eligible'] is True and exit_status([result]) == 0
+    assert chat.authored and result['independent_review_reached'] and result['independent_source_review_reached']
+    [manifest] = executed
+    assert manifest.digest() != saved['manifest'].digest()
+    assert [check.timeout_seconds <= 900 for check in manifest.checks] == [True]
+    resumed = result['resumed_from']
+    assert resumed['began_with_admission_repair'] is True
+    repair = resumed['admission_repair']
+    assert repair['codes'] == ['check_timeout_ceiling'] and repair['check_ids'] == [offending]
+    assert repair['refused_manifest_digest'] == saved['manifest'].digest() == resumed['original']['manifest_digest']
+    assert repair['authored_manifest_digest'] == manifest.digest() == resumed['fresh_review']['manifest_digest']
+    assert repair['execution_repairs_spent'] == 1 and repair['stage'] == 'current_admission'
+    # Nothing was executed before the repair: the journal holds no rejected execution.
+    journal = json.loads((output / 'environment-attempt.json').read_text())
+    assert journal['rejected'] == [] and journal['execution_repairs'] == 1
+    assert json.loads((output / 'result.json').read_text())['resumed_from']['admission_repair'] == repair
+
+
+@pytest.mark.asyncio
+async def test_an_admission_repair_that_holds_is_recorded_and_never_gate_evidence(tmp_path, monkeypatch):
+    from scripts.validate_environment_repositories import exit_status
+
+    from tests.unit.test_376_resume_review import Chat, RevisingProposal
+
+    result, executed, saved, chat, _ = await _reviewed_run(tmp_path, monkeypatch, chat=Chat(RevisingProposal()),
+                                                           slow=True, repairs=1, max_coverage_revisions=0)
+    assert not executed and chat.authored
+    assert result['status'] == 'held' and result['reason_code'] == 'attempt_coverage_limit'
+    assert result['gate_eligible'] is False and exit_status([result]) == 1
+    resumed = result['resumed_from']
+    assert resumed['began_with_admission_repair'] is True and 'fresh_review' not in resumed
+    assert resumed['admission_repair']['check_ids'] == [saved['manifest'].checks[0].id]

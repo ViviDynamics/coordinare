@@ -32,6 +32,7 @@ from scripts.environment_validation_image import candidate_image, verify_image_c
 from scripts.environment_validation_resume import (
     ResumeRefusedError,
     ResumeSource,
+    admission_repair_held_record,
     archived_attempt,
     load_source,
     rebind,
@@ -882,7 +883,9 @@ async def _review_resumed(service: EnvCacheService, snapshot: Snapshot, cache: E
     """Generation 0 of a reviewed resume: the saved manifest, rebound to this run, accepted only by a fresh review.
 
     gate_eligible becomes true only here, after current admission passed and this run's fresh scope and executable
-    reviews accepted; every refusal or non-accepting verdict raises before it.
+    reviews accepted; every refusal or non-accepting verdict raises before it. A saved manifest current admission
+    refuses starts an admission repair when the profile allows an execution repair (maintainer ruling 2026-11-29): the
+    authored replacement meets the same gate, and resumed_from records the repair, held or accepted.
     """
     from coordinare_service_inference.environment.models import CoverageAssessment
     from coordinare_service_inference.environment.models import EnvironmentManifest as Manifest
@@ -893,15 +896,21 @@ async def _review_resumed(service: EnvCacheService, snapshot: Snapshot, cache: E
         cache_mount_path="/devenv/" + cache.sanitised_name, performer_mounts=(output,))
     saved = SavedContract(manifest=resume.manifest, assessment=resume.assessment,
                           source_execution=resume.execution_source)
-    await service.review_saved_contract(target, saved, reviewer)
+    try:
+        await service.review_saved_contract(target, saved, reviewer)
+    except EnvironmentDiscoveryError:
+        if (held := admission_repair_held_record(resume, cache.environment_attempt)) is not None:
+            result["resumed_from"] = held
+        raise
     result["resumed_from"] = reviewed_from_record(
         resume, manifest=Manifest.model_validate(cache.environment_manifest),
         assessment=CoverageAssessment.model_validate(cache.environment_assessment),
-        capabilities=cache.environment_capabilities,
+        capabilities=cache.environment_capabilities, attempt=cache.environment_attempt,
     )
     result["gate_eligible"] = True
     _event(repository=snapshot.name, stage="resume_review", status="accepted",
-           assessment_digest=result["resumed_from"]["fresh_review"]["assessment_digest"])
+           assessment_digest=result["resumed_from"]["fresh_review"]["assessment_digest"],
+           admission_repair=result["resumed_from"]["began_with_admission_repair"])
 
 
 async def validate_repository(
