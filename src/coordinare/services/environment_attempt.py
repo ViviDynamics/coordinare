@@ -199,6 +199,10 @@ class AttemptBudget:
     fallback_estimate_seconds: float | None = None
     # Revision rounds a review-rejected delta has had before the full repair takes over (persisted).
     delta_revisions: int = 0
+    # Issue 376, maintainer ruling 2026-11-29: a reviewed resume whose saved manifest failed current admission and that
+    # spent an execution repair on authoring a replacement. The refused codes and record ids and the correction its
+    # authors receive; nothing executed. Persisted once and never removed, so a provider resume never charges twice.
+    admission_repair: dict[str, Any] | None = field(default=None, repr=False)
     agent_usage_receipts: set[str] = field(default_factory=set, repr=False)
     agent_usage_unknown: int = 0
     agent_compactions: int = 0

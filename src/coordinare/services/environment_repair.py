@@ -263,6 +263,10 @@ class RepairJournal(BaseModel):
     delta_revisions: int = Field(default=0, ge=0)
     # Triage was impossible (no failed result): the full repair runs for this generation.
     repair_triage_unavailable: bool = False
+    # Issue 376 (maintainer ruling 2026-11-29): a reviewed resume spent an execution repair authoring a replacement for
+    # a saved manifest current admission refused. Codes, record ids and the authors' correction only; never execution
+    # evidence, which ``rejected`` alone holds. Absent in journals written earlier.
+    admission_repair: dict[str, Any] | None = None
     last_error: str | None = None
     diagnostics: dict[str, Any] = Field(default_factory=dict)
     # Wall-clock marks for the time gate (2026-11-04): when this generation began discovering and began executing, and
@@ -666,8 +670,7 @@ def _budget(journal: RepairJournal, now: float) -> AttemptBudget:
     budget.coverage_manifest = journal.coverage_manifest.model_copy(deep=True) if journal.coverage_manifest is not None else None
     budget.executed_manifests = executed_manifests(journal.rejected, source_commit=journal.source_commit)
     budget.retirable_checks = retirable_check_ids(journal.rejected, source_commit=journal.source_commit)
-    budget.repair_triage = repair_triage_for(journal)
-    _restore_delta(budget, journal)
+    _restore_repair(budget, journal)
     budget.execution_review_evidence = execution_review_evidence(journal.rejected)
     budget.execution_attempt_history = repair_attempt_history(journal.rejected)
     budget.calls, budget.reads = journal.calls, journal.reads
@@ -686,6 +689,23 @@ def _budget(journal: RepairJournal, now: float) -> AttemptBudget:
     budget.scope_revisions = journal.scope_revisions
     budget.execution_repairs = journal.execution_repairs
     return budget
+
+
+def _restore_repair(budget: AttemptBudget, journal: RepairJournal) -> None:
+    """What the pending repair repairs: an execution's triage and delta state, or the admission refusal a reviewed
+    resume's admission repair began with (issue 376)."""
+    budget.repair_triage = repair_triage_for(journal)
+    budget.admission_repair = (json.loads(json.dumps(journal.admission_repair))
+                               if journal.admission_repair is not None else None)
+    _restore_delta(budget, journal)
+
+
+def _save_repair(journal: RepairJournal, budget: AttemptBudget) -> None:
+    """An admission repair's record is written once and kept: it is why an execution repair was spent."""
+    if journal.admission_repair is not None and budget.admission_repair != journal.admission_repair:
+        _refuse('an admission repair record cannot be removed or replaced', code='execution_history_invalid')
+    journal.admission_repair = budget.admission_repair
+    _save_delta(journal, budget)
 
 
 def _restore_delta(budget: AttemptBudget, journal: RepairJournal) -> None:
@@ -801,7 +821,7 @@ def save_attempt(cache: EnvCacheState, budget: AttemptBudget, *, executing: bool
     journal.coverage_revisions = max(journal.coverage_revisions, budget.coverage_revisions)
     journal.scope_revisions = max(journal.scope_revisions, budget.scope_revisions)
     journal.execution_repairs = max(journal.execution_repairs, budget.execution_repairs)
-    _save_delta(journal, budget)
+    _save_repair(journal, budget)
     if executing:
         capabilities = ExecutionCapabilities.model_validate(cache.environment_capabilities)
         if journal.target is not None and (
