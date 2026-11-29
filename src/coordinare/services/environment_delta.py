@@ -57,7 +57,8 @@ DELTA_FALLBACK = frozenset({"attempt_schema_limit", "repair_delta_rejected", "ex
                             "execution_command_changed", "criterion_mapping_invalid", "inherited_mapping_missing"})
 # Proposal fields a manifest's standing review depends on; provenance and cache-only facts never change a judgment.
 STANDING_EXCLUDED = frozenset({"manifest_digest", "probe_evidence", "untrusted_execution_history",
-                               "untrusted_trial_observations", "daemon_restored_records", "fixed_ids",
+                               "untrusted_trial_observations", "daemon_restored_records", "daemon_retired_checks",
+                               "daemon_retired_checks_note", "fixed_ids",
                                "execution_capabilities", "capabilities_digest"})
 _PROPOSAL_FIELDS = ("runtime_endpoints", "criterion_checks", "requirements", "install", "checks", "activation", "services",
                     "empty_reason", "local_credentials")
