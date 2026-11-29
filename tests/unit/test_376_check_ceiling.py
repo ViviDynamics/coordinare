@@ -44,3 +44,20 @@ def test_admission_judges_every_check_including_executed_ones():
     assert [check.id for check in rules['all_checks']] == ['c-ran', 'c-new']
     assert str(int(CHECK_TIMEOUT_CEILING)) in TIMEOUT_CEILINGS
     assert TIMEOUT_CEILINGS in discovery.EXECUTABLE_REVIEW_CRITERIA
+
+
+def test_the_refusal_reaches_authors_with_its_rule_and_every_named_check():
+    """Without a guidance entry the ceiling refusal was a bare invalid_contract_value naming no rule and no check."""
+    from pydantic import ValidationError
+
+    from coordinare.services.environment_admission import _validation_feedback
+
+    checks = [_command('c-suite', 1800), _command('c-bench', 3600)]
+    with pytest.raises(PydanticCustomError) as refused:
+        validate_static_rules([], Activation(), all_checks=checks)
+    error = ValidationError.from_exception_data('EnvironmentManifestProposal',
+                                                [{'type': refused.value, 'loc': (), 'input': None}])
+    [feedback] = _validation_feedback(error)
+    assert feedback['code'] == 'check_timeout_ceiling'
+    assert feedback['command_ids'] == ['c-suite', 'c-bench']
+    assert str(int(CHECK_TIMEOUT_CEILING)) in feedback['guidance']
