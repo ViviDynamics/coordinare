@@ -933,7 +933,27 @@ def save_part(budget: AttemptBudget, kind: str, name: str, key: str, **record: A
     budget.executable_parts = parts
 
 
-EXECUTION_FEEDBACK_KEYS = frozenset({'untrusted_execution_failures', 'rejected_manifest_digest'})
+# Feedback a part keeps until the next execution, whatever the review rounds route: an execution's failures, and the
+# admission refusal of a saved manifest a gating resume repairs (issue 376), which no review round answers.
+EXECUTION_FEEDBACK_KEYS = frozenset({'untrusted_execution_failures', 'rejected_manifest_digest', 'admission_refusal'})
+
+
+def _named_ids(error: Mapping[str, Any]) -> list[str]:
+    named = error.get('command_ids') or ([error['command_id']] if isinstance(error.get('command_id'), str) else [])
+    return [identifier for identifier in named if isinstance(identifier, str)]
+
+
+def admission_feedback_by_group(feedback: Mapping[str, Any], groups: Sequence[CheckGroup]) -> dict[str, Any]:
+    """An admission refusal of a saved manifest (issue 376) reaches each check group owning a record it names, with
+    only that group's ids; the global author is shown the whole refusal."""
+    routed: dict[str, Any] = {}
+    for group in groups:
+        errors = [{**error, 'command_ids': own, 'command_id': own[0]} for error in feedback.get('errors') or []
+                  if isinstance(error, dict) and (own := [identifier for identifier in _named_ids(error)
+                                                          if owns(group.prefix, identifier)])]
+        if errors:
+            routed[group.prefix] = {'admission_refusal': {**feedback, 'errors': errors}}
+    return routed
 
 
 def execution_feedback_by_group(feedback: Mapping[str, Any], groups: Sequence[CheckGroup]) -> dict[str, Any]:
@@ -1148,6 +1168,7 @@ __all__ = [
     'GlobalRules',
     'Inheritance',
     'ReviewIds',
+    'admission_feedback_by_group',
     'base_prefix',
     'check_groups',
     'combine_review',

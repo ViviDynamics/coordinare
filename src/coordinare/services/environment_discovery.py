@@ -184,6 +184,7 @@ from coordinare.services.environment_shard_construction import (
     DividedConstruction,
     FoldPolicy,
     ReviewIds,
+    admission_feedback_by_group,
     check_groups,
     combine_review,
     delta_part_key,
@@ -929,6 +930,7 @@ class _DiscoveryOptionKeywords(TypedDict):
     limits: NotRequired[DiscoveryLimits | None]
     previous_manifest: NotRequired[EnvironmentManifest | None]
     execution_feedback: NotRequired[dict[str, Any] | None]
+    admission_feedback: NotRequired[dict[str, Any] | None]
     probe_executor: NotRequired[ProbeExecutor | None]
     trial_executor: NotRequired[TrialExecutor | None]
     require_preflight: NotRequired[bool]
@@ -950,6 +952,11 @@ class _DiscoveryOptions:
     limits: DiscoveryLimits | None = None
     previous_manifest: EnvironmentManifest | None = None
     execution_feedback: dict[str, Any] | None = None
+    # Issue 376: current admission's refusal of a saved manifest no run executed (admission_repair_feedback).
+    admission_feedback: dict[str, Any] | None = None
+    # Replaces the attempt's reviewed construction of its scope, as a gating resume's admission repair reviews a reused
+    # scope without authoring it (issue 376). Never a caller's keyword: only that repair sets it.
+    construction: ReviewedConstruction | None = None
     probe_executor: ProbeExecutor | None = None
     # Repair trials on the failed generation's trial disk; only an executor owner that keeps one supplies this.
     trial_executor: TrialExecutor | None = None
@@ -1412,6 +1419,8 @@ async def _initial_repair(
         raise EnvironmentDiscoveryError(message, code="source_identity")
     if previous is not None and cast("AttemptBudget", options.budget).repair_delta:
         await _bind_delta(messages, options, discovery, previous)
+    elif previous is not None and options.admission_feedback is not None:
+        await _bind_admission_repair(messages, options, discovery, previous)
     elif previous is not None:
         budget = cast("AttemptBudget", discovery.budget)
         async with asyncio.timeout(min(discovery.limits.phase_timeout_seconds, max(0, budget.deadline - time.monotonic()))):
@@ -1435,6 +1444,36 @@ async def _initial_repair(
         if previous is not None else set() for group in ("requirements", "install", "checks", "services")}
 
     return [previous] if previous is not None else [], required_ids
+
+
+ADMISSION_REPAIR_INSTRUCTION = (
+    "This is a repair of a manifest that never executed in this run. previous_manifest was accepted in an earlier run, "
+    "and the daemon's current admission refuses it: admission_refusal lists each refused rule with its code, its "
+    "guidance and the records it names. Nothing has run here, so no command is fixed: correct every named record as "
+    "its guidance says, narrowing a named check to a sample or replacing its command under the same id, and keep "
+    "every other record as previous_manifest shows it unless source evidence shows it is wrong. mandatory_evidence "
+    "indexes every previous manifest input, verified and bound by the daemon; read the files you need. Preserve "
+    "required IDs, scope and every existing requirement-to-check link: a named check keeps its id, required status "
+    "and scope and still verifies its obligation, never dropped. Never exclude failing tests or introduce retry "
+    "wrappers.")
+
+
+async def _bind_admission_repair(messages: list[dict[str, str]], options: _DiscoveryOptions, discovery: _Inspection,
+                                 previous: EnvironmentManifest) -> None:
+    """Issue 376 (maintainer ruling 2026-11-29): a full repair whose previous manifest current admission refused.
+
+    Its authors get daemon feedback in the shape an admission correction takes (code, guidance, named ids), never
+    execution feedback or attempt history: nothing executed. The obligations are a full repair's.
+    """
+    budget = cast("AttemptBudget", discovery.budget)
+    async with asyncio.timeout(min(discovery.limits.phase_timeout_seconds, max(0, budget.deadline - time.monotonic()))):
+        evidence = await discovery.bind_verified(previous.inputs, phase="repair",
+                                                 cited_by=scope_citations(budget.scope_contract))
+    messages[1]["content"] = _json({**json.loads(messages[1]["content"]),
+        "previous_manifest": _previous_for_prompt(previous), "mandatory_evidence": evidence,
+        "admission_refusal": options.admission_feedback, "probe_evidence": budget.probe_reports,
+        **repair_obligations(previous, budget), "repair_instruction": ADMISSION_REPAIR_INSTRUCTION})
+    messages[1]["content"] = _json(_dedupe_evidence(json.loads(messages[1]["content"])))
 
 
 INSTALL_FAILURES_ONLY = (
@@ -1689,8 +1728,10 @@ async def _discover_attempt(
     budget = cast("AttemptBudget", options.budget)
     bounds = options.limits or DiscoveryLimits()
     inventory = _checked_inventory(paths, bounds)
-    construction = ReviewedConstruction(source_identity, inventory, fetch, chat, bounds, budget, capabilities,
-                                        entries=options.entries)
+    construction = options.construction
+    if construction is None:
+        construction = ReviewedConstruction(source_identity, inventory, fetch, chat, bounds, budget, capabilities,
+                                            entries=options.entries)
     scope = await construction.prepare(options.previous_manifest.inputs if options.previous_manifest is not None else None)
     discovery = _Inspection("discovery", options.entries or inventory, fetch, bounds, budget)
     scope_evidence = await discovery.bind_verified(scope.all_inputs, phase="construction", cited_by=scope_citations(scope))
@@ -2170,6 +2211,8 @@ def _divided_construction(scope: ScopeContract, attempt: _Attempt) -> DividedCon
     build.retirable = attempt.budget.retirable_checks
     if options.execution_feedback is not None:
         build.feedback = execution_feedback_by_group(options.execution_feedback, groups)
+    elif options.admission_feedback is not None:
+        build.feedback = admission_feedback_by_group(options.admission_feedback, groups)
     messages = attempt.messages
     identity = json.loads(messages[1]['content'])
     if isinstance(identity.get('previous_manifest'), dict):
