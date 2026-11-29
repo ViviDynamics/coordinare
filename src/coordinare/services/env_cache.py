@@ -164,6 +164,9 @@ if TYPE_CHECKING:
     # Moves a saved accepted contract onto the current capabilities: (manifest, assessment, changed binding fields).
     Rebinder = Callable[[EnvironmentManifest, CoverageAssessment, ExecutionCapabilities],
                         tuple[EnvironmentManifest, CoverageAssessment, list[str]]]
+    # A gating resume's review (environment_resume_review.review_rebound_manifest): the rebound manifest and the
+    # assessment its fresh independent review accepted it with.
+    ContractReviewer = Callable[..., Awaitable[tuple[EnvironmentManifest, CoverageAssessment]]]
 
 logger = structlog.get_logger(__name__)
 
@@ -191,11 +194,56 @@ class ContractTarget:
 
 @dataclass(frozen=True)
 class SavedContract:
-    """An earlier run's accepted contract and the execution source it was accepted for (debug resume only)."""
+    """An earlier run's accepted contract and the execution source it was accepted for (harness resume only)."""
 
     manifest: EnvironmentManifest
     assessment: CoverageAssessment
     source_execution: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class ResumeReviewer:
+    """A gating resume's fresh independent review, and the model it calls (a chat, or the native agent's model)."""
+
+    review: ContractReviewer
+    llm_chat: ChatJson | None = None
+    agent_model: Callable[[], AgentModelConfig] | None = None
+
+
+def _saved_execution_source(cache_state: EnvCacheState, saved: SavedContract) -> ExecutionSourceIdentity:
+    """The saved contract's execution source, refused unless it was accepted at this commit."""
+    if not cache_state.bootstrap_commit_sha or saved.manifest.source_commit != cache_state.bootstrap_commit_sha:
+        message = "saved accepted contract was reviewed at a different source commit"
+        raise EnvironmentDiscoveryError(message, code="resume_source_mismatch")
+    try:
+        return ExecutionSourceIdentity.model_validate(dict(saved.source_execution))
+    except ValueError:
+        message = "saved execution source identity is missing or invalid"
+        raise EnvironmentDiscoveryError(message, code="resume_source_mismatch") from None
+
+
+def _require_saved_source(paths: Sequence[str], bundle: ExecutionSourceBundle, manifest: EnvironmentManifest,
+                          saved_source: ExecutionSourceIdentity) -> None:
+    """The current source inventory and execution source equal the ones the saved contract was accepted against."""
+    if source_inventory_digest(paths) != manifest.inventory_digest:
+        message = "current source inventory differs from the saved accepted contract's"
+        raise EnvironmentDiscoveryError(message, code="resume_source_mismatch")
+    if bundle.identity.digest() != saved_source.digest():
+        message = "current execution source differs from the saved accepted run's"
+        raise EnvironmentDiscoveryError(message, code="resume_source_mismatch")
+
+
+def _require_admitted(cache_state: EnvCacheState, manifest: EnvironmentManifest, assessment: CoverageAssessment,
+                      capabilities: ExecutionCapabilities) -> None:
+    """The acceptance check execution applies, before anything is published or the attempt executes."""
+    trial = cache_state.model_copy(update={
+        "environment_manifest": manifest.model_dump(mode="json"),
+        "environment_assessment": assessment.model_dump(mode="json"),
+        "environment_capabilities": capabilities.model_dump(mode="json")})
+    if (accepted_environment(trial) is None or manifest.capabilities_digest != capabilities.digest()
+            or (manifest.runtime.policy if manifest.runtime is not None else None) != capabilities.runtime):
+        message = "rebound contract is not accepted by the current acceptance check"
+        raise EnvironmentDiscoveryError(message, code="resume_rebind_refused")
 
 
 def _reset_environment_contract(cache_state: EnvCacheState) -> None:
@@ -2821,14 +2869,7 @@ class EnvCacheService:
         """
         cache_state = target.cache_state
         manifest, assessment = saved.manifest, saved.assessment
-        if not cache_state.bootstrap_commit_sha or manifest.source_commit != cache_state.bootstrap_commit_sha:
-            message = "saved accepted contract was reviewed at a different source commit"
-            raise EnvironmentDiscoveryError(message, code="resume_source_mismatch")
-        try:
-            saved_source = ExecutionSourceIdentity.model_validate(dict(saved.source_execution))
-        except ValueError:
-            message = "saved execution source identity is missing or invalid"
-            raise EnvironmentDiscoveryError(message, code="resume_source_mismatch") from None
+        saved_source = _saved_execution_source(cache_state, saved)
         _reset_environment_contract(cache_state)
         limits, outer_budget = self._discovery_limits()
         budget = begin_attempt(cache_state, limits, outer_seconds=outer_budget)
@@ -2841,31 +2882,61 @@ class EnvCacheService:
             source_bundle, paths, _entries, capabilities = await self._prepare_execution_target(
                 target, budget, limits, capabilities, source_root)
             budget.stage = "resume"
-            if source_inventory_digest(paths) != manifest.inventory_digest:
-                message = "current source inventory differs from the saved accepted contract's"
-                raise EnvironmentDiscoveryError(message, code="resume_source_mismatch")
-            if source_bundle.identity.digest() != saved_source.digest():
-                message = "current execution source differs from the saved accepted run's"
-                raise EnvironmentDiscoveryError(message, code="resume_source_mismatch")
+            _require_saved_source(paths, source_bundle, manifest, saved_source)
             try:
                 manifest, assessment, changed = rebind(manifest, assessment, capabilities)
             except ValueError as exc:
                 message = f"saved accepted contract cannot be rebound: {exc}"
                 raise EnvironmentDiscoveryError(message, code="resume_rebind_refused") from None
             # Checked here as well as by the rebinder, before anything is published or the attempt executes.
-            trial = cache_state.model_copy(update={
-                "environment_manifest": manifest.model_dump(mode="json"),
-                "environment_assessment": assessment.model_dump(mode="json"),
-                "environment_capabilities": capabilities.model_dump(mode="json")})
-            if (accepted_environment(trial) is None or manifest.capabilities_digest != capabilities.digest()
-                    or (manifest.runtime.policy if manifest.runtime is not None else None) != capabilities.runtime):
-                message = "rebound contract is not accepted by the current acceptance check"
-                raise EnvironmentDiscoveryError(message, code="resume_rebind_refused")
+            _require_admitted(cache_state, manifest, assessment, capabilities)
             # As after an accepted review: the established candidate and its closed findings are the attempt's.
             budget.coverage_manifest = manifest
             budget.finding_ledger = assessment.finding_ledger
         await self._publish_accepted_contract(target, budget, manifest, assessment, capabilities)
         return list(changed)
+
+    async def review_saved_contract(self, target: ContractTarget, saved: SavedContract, reviewer: ResumeReviewer,
+                                    *, capabilities: Any = None) -> None:
+        """Gating harness resume (issue 376): rebind an earlier run's accepted manifest and accept it only through a
+        fresh independent review in this attempt.
+
+        The attempt begins and the target is prepared exactly as in discovery. The saved manifest is refused unless
+        its commit, inventory and execution source equal the current ones; ``reviewer.review`` then binds it to this
+        run (capabilities, a freshly reviewed reuse of the source run's scope, current admission) and returns it with
+        the assessment a fresh review accepted it with. The saved assessment is never published: only the new one,
+        after the acceptance check execution applies. Nothing is authored, so a refusal or a non-accepting verdict
+        holds with its code. Never called by the daemon.
+        """
+        cache_state = target.cache_state
+        saved_source = _saved_execution_source(cache_state, saved)
+        _reset_environment_contract(cache_state)
+        limits, outer_budget = self._discovery_limits()
+        budget = begin_attempt(cache_state, limits, outer_seconds=outer_budget)
+        commit = target.commit
+
+        async def checkpoint() -> None:
+            await self._checkpoint_environment_attempt(cache_state, budget)
+
+        async def fetch(path: str) -> str | None:
+            return await _bootstrap_file_content(target.github_service, target.github_org, target.repo, path, commit)
+
+        budget.checkpoint = checkpoint
+        async with self._guarded_attempt(cache_state, budget, target.symphony_name) as source_root:
+            if reviewer.agent_model is not None:
+                budget.agent_context = bootstrap_agent_context(model=reviewer.agent_model(), cache=cache_state,
+                    state=self._kubernetes_state, config=self._coordinare_config.global_config,
+                    performer_mounts=self._performer_mounts())
+            source_bundle, paths, entries, capabilities = await self._prepare_execution_target(
+                target, budget, limits, capabilities, source_root)
+            budget.stage = "resume_review"
+            _require_saved_source(paths, source_bundle, saved.manifest, saved_source)
+            manifest, assessment = await reviewer.review(
+                saved=saved.manifest, source_identity=(target.symphony_name, commit), paths=paths, fetch=fetch,
+                chat=reviewer.llm_chat, capabilities=capabilities, limits=limits, budget=budget, entries=entries,
+                execution_source_digest=source_bundle.identity.digest(), url_checker=missing_install_urls)
+            _require_admitted(cache_state, manifest, assessment, capabilities)
+        await self._publish_accepted_contract(target, budget, manifest, assessment, capabilities)
 
     def mark_runtime_health_failed(
         self,

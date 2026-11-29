@@ -1,0 +1,205 @@
+"""Gating resume: a saved accepted manifest is rebound to this run and accepted only through a fresh independent review.
+
+The source run is a real fixture discovery (scope, probe, construction and review through the fixture chat); the
+resumed run reviews its manifest again with new chats. Synthetic fixtures only; saved acceptance runs are never read.
+"""
+from __future__ import annotations
+
+import json
+import platform
+
+import pytest
+from coordinare_service_inference.environment.models import (
+    CoverageAssessment,
+    EnvironmentManifest,
+    ExecutionCapabilities,
+)
+
+from coordinare.services import environment_resume_review as resume_review
+from coordinare.services.env_cache import ContractTarget, ResumeReviewer, SavedContract
+from coordinare.services.environment_acceptance import accepted_environment
+from coordinare.services.environment_attempt import AttemptBudget, EnvironmentDiscoveryError
+from coordinare.services.environment_repair import journal_for
+from tests.unit.scope_chat_fixture import ScopeChatFixture
+from tests.unit.test_353_bootstrap_pipeline import Proposal, Repository, publish, setup
+
+NEW_IMAGE = 'trusted/resumed@sha256:' + 'b' * 64
+
+
+def capabilities(image: str) -> ExecutionCapabilities:
+    return ExecutionCapabilities(schema_version=1, image_ref=image,
+        platform=platform.system().lower() + '/' + platform.machine().lower(), cache_mount_path='/devenv/suite',
+        install_network='enabled', verify_network='disabled')
+
+
+async def source_run(tmp_path):
+    """A finished fixture run: its accepted manifest and assessment, execution source and journal."""
+    (tmp_path / 'source').mkdir()
+    service, cache, state, capability = setup(tmp_path / 'source')
+    await publish(service, cache, state, capability, Proposal())
+    manifest = accepted_environment(cache)
+    assert manifest is not None
+    return {'manifest': manifest, 'assessment': CoverageAssessment.model_validate(cache.environment_assessment),
+            'execution_source': dict(cache.environment_execution_source), 'journal': json.loads(json.dumps(cache.environment_attempt))}
+
+
+class RevisingProposal(Proposal):
+    """An executable reviewer that asks for a revision with one finding."""
+
+    async def __call__(self, messages):
+        data = json.loads(await super().__call__(messages))
+        if 'assessment' in data:
+            data['assessment'].update(verdict='revise', findings=[{'category': 'coverage', 'sources': ['guide'],
+                'issue': 'The payload check must run in a fresh consumer', 'affected_ids': []}])
+        return json.dumps(data)
+
+
+class Chat:
+    """A fresh fixture chat that records every phase it is asked for."""
+
+    def __init__(self, proposal: Proposal | None = None) -> None:
+        self.proposal = proposal or Proposal()
+        self.fixture = ScopeChatFixture(self.proposal, 'guide')
+        self.phases: list[str] = []
+
+    async def __call__(self, messages, *, response_schema, max_context_bytes=None, context_phase='discovery'):
+        self.phases.append(context_phase)
+        return await self.fixture(messages, response_schema=response_schema, max_context_bytes=max_context_bytes,
+                                  context_phase=context_phase)
+
+    @property
+    def authored(self) -> bool:
+        systems = [messages[0]['content'] for messages in self.fixture.scope_messages]
+        return any('Author source-defined obligations' in system for system in systems) or 'discovery' in self.phases
+
+
+async def resume(tmp_path, source, *, chat=None, manifest=None, review=resume_review.review_rebound_manifest,
+                 archive=True):
+    (tmp_path / 'resumed').mkdir()
+    service, cache, state, _ = setup(tmp_path / 'resumed')
+    service.bind_kubernetes_state(state)
+    if archive:
+        cache.environment_attempt_archive = [source['journal']]
+    target = ContractTarget(symphony_name='suite', repo='suite', github_org='org', github_service=Repository(),
+        cache_state=cache, cache_dir=cache.cache_dir, cache_mount_path='/devenv/suite',
+        performer_mounts=(cache.cache_dir.parent,))
+    saved = SavedContract(manifest=manifest or source['manifest'], assessment=source['assessment'],
+                          source_execution=source['execution_source'])
+    await service.review_saved_contract(target, saved, ResumeReviewer(review=review, llm_chat=chat or Chat()),
+                                        capabilities=capabilities(NEW_IMAGE))
+    return cache
+
+
+@pytest.mark.asyncio
+async def test_an_accepted_fresh_review_publishes_the_rebound_manifest_with_its_new_assessment(tmp_path):
+    source = await source_run(tmp_path)
+    chat = Chat()
+    cache = await resume(tmp_path, source, chat=chat)
+    accepted = accepted_environment(cache)
+    saved = source['manifest']
+    assert accepted is not None and accepted.capabilities_digest == capabilities(NEW_IMAGE).digest()
+    assert accepted.capabilities_digest != saved.capabilities_digest
+    # The model-owned records and the reviewed scope's definition are the saved ones; only the binding moved.
+    kept = set(resume_review.REBOUND_FIELDS)
+    assert accepted.model_dump(mode='json', exclude=kept) == saved.model_dump(mode='json', exclude=kept)
+    assert accepted.scope_contract.definition == saved.scope_contract.definition
+    # A fresh scope review reaching the fixture's identical judgment yields the identical, content-addressed contract.
+    assert 'capabilities_digest' in resume_review.rebound_fields(saved, accepted)
+    # The published assessment is this run's: a one-review ledger on the rebound manifest, never the saved one.
+    review = CoverageAssessment.model_validate(cache.environment_assessment)
+    assert review.manifest_digest == accepted.digest() != source['assessment'].manifest_digest
+    assert [item.manifest_digest for item in review.finding_ledger.reviews] == [accepted.digest()]
+    assert resume_review.assessment_digest(review) != resume_review.assessment_digest(source['assessment'])
+    # Reviewed, never authored: one fresh scope review and one executable review.
+    assert not chat.authored and chat.proposal.review_starts == 1
+    assert any(phase.startswith('scope') for phase in chat.phases)
+    journal = journal_for(cache)
+    assert journal.status == 'executing' and journal.scope_reused_from is not None
+    assert journal.coverage_revisions == 0 and journal.scope_revisions == 0
+
+
+@pytest.mark.asyncio
+async def test_the_reviewer_starts_fresh_on_the_rebound_manifest_without_the_source_probes(tmp_path, monkeypatch):
+    source = await source_run(tmp_path)
+    assert source['journal']['probe_reports'], 'the source run observed its carrier'
+    seen = []
+    original = resume_review._review
+
+    async def observed(attempt, build, manifest):
+        budget = attempt.budget
+        seen.append({'records': list(budget.finding_ledger.records), 'reviews': list(budget.finding_ledger.reviews),
+                     'parts': budget.executable_parts, 'probes': list(budget.probe_reports),
+                     'digest': manifest.digest(), 'capabilities': manifest.capabilities_digest,
+                     'identity': attempt.identity['capabilities_digest']})
+        return await original(attempt, build, manifest)
+
+    monkeypatch.setattr(resume_review, '_review', observed)
+    cache = await resume(tmp_path, source)
+    assert len(seen) == 1
+    fresh = seen[0]
+    assert fresh['records'] == [] and fresh['reviews'] == [] and not fresh['parts'] and fresh['probes'] == []
+    assert fresh['digest'] == accepted_environment(cache).digest() != source['manifest'].digest()
+    assert fresh['capabilities'] == fresh['identity'] == capabilities(NEW_IMAGE).digest()
+
+
+@pytest.mark.asyncio
+async def test_a_check_over_the_ceiling_holds_before_any_model_call(tmp_path):
+    source = await source_run(tmp_path)
+    data = source['manifest'].model_dump(mode='json')
+    data['checks'][0]['timeout_seconds'] = 1800
+    slow = EnvironmentManifest.model_validate(data)  # Saved manifests still load; admission refuses them.
+
+    async def no_model(*args, **kwargs):
+        pytest.fail('admission must refuse before any model call')
+
+    with pytest.raises(EnvironmentDiscoveryError) as held:
+        await resume(tmp_path, source, chat=no_model, manifest=slow)
+    assert held.value.code == 'resume_admission_refused'
+    assert held.value.detail == 'check_timeout_ceiling: ' + data['checks'][0]['id']
+
+
+@pytest.mark.asyncio
+async def test_a_non_accepting_fresh_review_holds_without_a_revision(tmp_path):
+    source = await source_run(tmp_path)
+    chat = Chat(RevisingProposal())
+    with pytest.raises(EnvironmentDiscoveryError) as held:
+        await resume(tmp_path, source, chat=chat)
+    assert held.value.code == 'resume_review_held'
+    assert held.value.detail == 'executable review: revise; open F0001'
+    assert not chat.authored and chat.proposal.review_starts == 1
+
+
+@pytest.mark.asyncio
+async def test_without_the_source_scope_the_resume_holds_before_any_model_call(tmp_path):
+    source = await source_run(tmp_path)
+
+    async def no_model(*args, **kwargs):
+        pytest.fail('no scope may be authored for a gating resume')
+
+    with pytest.raises(EnvironmentDiscoveryError) as held:
+        await resume(tmp_path, source, chat=no_model, archive=False)
+    assert held.value.code == 'resume_scope_unavailable'
+
+
+@pytest.mark.asyncio
+async def test_a_target_of_another_kind_is_refused(tmp_path):
+    from tests.unit.test_376_resume import runtime_capabilities
+
+    source = await source_run(tmp_path)
+    budget = AttemptBudget()
+    with pytest.raises(EnvironmentDiscoveryError) as refused:
+        resume_review.admit_rebound(source['manifest'], scope=source['manifest'].scope_contract,
+                                    capabilities=runtime_capabilities(NEW_IMAGE), budget=budget)
+    assert refused.value.code == 'resume_rebind_refused'
+
+
+def test_a_review_asking_for_a_revision_holds_and_the_limits_are_restored():
+    budget = AttemptBudget(max_scope_revisions=8, max_coverage_revisions=8)
+    with pytest.raises(EnvironmentDiscoveryError) as held, resume_review._no_revisions(budget):
+        budget.reserve_repair('scope')
+    assert held.value.code == 'resume_review_held' and held.value.detail == 'scope review: revise'
+    with pytest.raises(EnvironmentDiscoveryError) as limited, resume_review._no_revisions(budget):
+        budget.reserve_repair('coverage')
+    assert limited.value.code == 'attempt_coverage_limit'
+    assert (budget.max_scope_revisions, budget.max_coverage_revisions) == (8, 8)
+    assert (budget.scope_revisions, budget.coverage_revisions) == (0, 0)
