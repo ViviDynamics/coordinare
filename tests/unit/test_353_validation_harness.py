@@ -938,6 +938,9 @@ def test_exit_status_never_passes_a_resumed_run():
     ['--resume-from', 'source', '--reuse-scope-from', 'scope', '--execute'],
     ['--resume-from', 'source'],
     ['--resume-attempt', '1', '--execute'],
+    ['--resume-mode', 'reviewed', '--execute'],
+    ['--resume-from', 'source', '--resume-mode', 'reviewed'],
+    ['--resume-from', 'source', '--resume-mode', 'gating', '--execute'],
 ])
 def test_resume_flags_refuse_scope_reuse_and_no_execution(tmp_path, monkeypatch, extra):
     from scripts.validate_environment_repositories import main
@@ -949,3 +952,110 @@ def test_resume_flags_refuse_scope_reuse_and_no_execution(tmp_path, monkeypatch,
               '--model', 'fixture', '--base-url', 'http://localhost:1', *extra])
     assert raised.value.code == 2
     assert not output.exists()
+
+
+async def _reviewed_source(tmp_path, *, journal=True):
+    """A finished fixture run, discovered and reviewed through the fixture chat, written as the harness writes it."""
+    from tests.unit.test_376_resume import native_capabilities, write_source
+    from tests.unit.test_376_resume_review import source_run
+
+    source = await source_run(tmp_path)
+    root = tmp_path / 'source-run'
+    write_source(root, source['manifest'].model_dump(mode='json'), source['assessment'].model_dump(mode='json'),
+                 execution_source=source['execution_source'])
+    (root / 'suite' / 'attempt-000' / 'execution-capabilities.json').write_text(
+        json.dumps(native_capabilities().model_dump(mode='json')))
+    if journal:
+        (root / 'suite' / 'environment-attempt.json').write_text(json.dumps(source['journal']))
+    return root, source
+
+
+async def _reviewed_run(tmp_path, monkeypatch, *, chat=None, passed=True, journal=True, **profile):
+    from scripts import validate_environment_repositories as harness
+
+    from coordinare.services.environment_acceptance import accepted_environment
+    from tests.unit.test_353_bootstrap_pipeline import COMMIT, Repository
+    from tests.unit.test_376_resume import NEW_IMAGE
+    from tests.unit.test_376_resume_review import Chat
+
+    class FixtureSnapshot(Repository):
+        name, org, commit = 'suite', 'fixture', COMMIT
+
+        async def verify(self):
+            return None
+
+    async def identity(image):
+        return image, 'linux/aarch64'
+
+    executed = []
+
+    async def execute(snapshot, service, state, *, target, result, **kwargs):
+        executed.append(accepted_environment(state['env_cache'][snapshot.name]))
+        if passed:
+            result.update(status='ready', stage='readiness', ready_at_validation=True)
+        else:
+            result.update(status='held', stage='installer', reason_code='installer_failed')
+
+    monkeypatch.setattr('coordinare.services.environment_capabilities._docker_identity', identity)
+    monkeypatch.setattr(harness, 'execute_accepted', execute)
+    source, saved = await _reviewed_source(tmp_path, journal=journal)
+    chat = chat or Chat()
+    output = tmp_path / 'reviewed'
+    result = await harness.validate_repository(FixtureSnapshot(), image=NEW_IMAGE, output=output, chat=chat,
+        profile=Profile(model='fixture', base_url='http://localhost:1', execute=True, unattended=True,
+                        resume_from=source, resume_mode='reviewed', max_execution_repairs=0, **profile))
+    return result, executed, saved, chat, output
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('passed', [True, False])
+async def test_a_reviewed_resume_is_gate_evidence_once_its_fresh_review_accepts(tmp_path, monkeypatch, passed):
+    from coordinare_service_inference.environment.models import CoverageAssessment
+    from scripts.validate_environment_repositories import exit_status
+
+    from coordinare.services.environment_resume_review import assessment_digest
+
+    result, executed, saved, chat, output = await _reviewed_run(tmp_path, monkeypatch, passed=passed)
+    assert len(executed) == 1 and executed[0].digest() != saved['manifest'].digest()
+    assert executed[0].checks == saved['manifest'].checks
+    assert result['mode'] == 'resume_reviewed' and result['gate_eligible'] is True
+    assert result['model_calls'] > 0 and result['independent_review_reached'] is True
+    assert result['independent_source_review_reached'] is True and not chat.authored
+    resumed = result['resumed_from']
+    published = json.loads((output / 'attempt-000' / 'accepted-assessment.json').read_text())
+    assert resumed['fresh_review']['assessment_digest'] == assessment_digest(CoverageAssessment.model_validate(published))
+    assert resumed['fresh_review']['verdict'] == 'accept'
+    assert resumed['fresh_review']['source_probe_reports_dropped'] == len(saved['journal']['probe_reports']) > 0
+    assert resumed['original']['manifest_digest'] == saved['manifest'].digest() != resumed['rebound']['manifest_digest']
+    assert 'capabilities_digest' in resumed['changed_binding_fields']
+    assert json.loads((output / 'result.json').read_text())['gate_eligible'] is True
+    if passed:
+        assert result['status'] == 'ready' and result['ready_at_validation'] is True
+        assert exit_status([result]) == 0
+    else:
+        assert result['status'] == 'held' and result['reason_code'] == 'installer_failed'
+        assert exit_status([result]) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_resume_whose_fresh_review_does_not_accept_holds_unexecuted(tmp_path, monkeypatch):
+    from scripts.validate_environment_repositories import exit_status
+
+    from tests.unit.test_376_resume_review import Chat, RevisingProposal
+
+    result, executed, _, chat, output = await _reviewed_run(tmp_path, monkeypatch, chat=Chat(RevisingProposal()))
+    assert not executed and not chat.authored
+    assert result['status'] == 'held' and result['reason_code'] == 'resume_review_held'
+    assert result['gate_eligible'] is False and result['mode'] == 'resume_reviewed'
+    assert 'resumed_from' not in result and exit_status([result]) == 1
+    assert not (output / 'attempt-000' / 'accepted-manifest.json').exists()
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_resume_requires_the_source_journal(tmp_path, monkeypatch):
+    async def no_model(*args, **kwargs):
+        raise AssertionError('a refused resume called a model')
+
+    result, executed, *_ = await _reviewed_run(tmp_path, monkeypatch, chat=no_model, journal=False)
+    assert not executed and result['reason_code'] == 'resume_refused' and 'environment-attempt.json' in result['reason']
+    assert result['gate_eligible'] is False
