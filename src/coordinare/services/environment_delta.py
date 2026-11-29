@@ -13,7 +13,13 @@ import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from coordinare_service_inference.environment.models import Command, content_key
+from coordinare_service_inference.environment.models import (
+    Activation,
+    Command,
+    Requirement,
+    Service,
+    content_key,
+)
 from pydantic import ValidationError
 
 from coordinare.services.environment_delta_schema import RECORD_GROUPS
@@ -29,6 +35,7 @@ from coordinare.services.environment_repair_triage import (
     GLOBAL,
     RepairTriage,
     depends_on_closure,
+    is_admission,
     part_of,
 )
 from coordinare.services.environment_shard_construction import (
@@ -96,6 +103,26 @@ def _content(item: Mapping[str, Any]) -> str | None:
         return str(content_key(Command.model_validate(item)))
     except ValidationError:
         return None
+
+
+def _same_record(model: type[Command | Service | Requirement], item: Any, original: Any) -> bool:
+    """Whether a submitted record is its original as admission reads it, defaults filled in; raw equality when either
+    does not parse."""
+    try:
+        return bool(model.model_validate(item).model_dump(mode='json') == model.model_validate(original).model_dump(mode='json'))
+    except ValidationError:
+        return bool(item == original)
+
+
+def _same_field(name: str, value: Any, original: Any) -> bool:
+    """Whether a submitted top-level field is the original; activation is compared as admission reads it."""
+    if name != 'activation':
+        return bool(value == original)
+    try:
+        return bool(Activation.model_validate(value or {}).model_dump(mode='json')
+                    == Activation.model_validate(original or {}).model_dump(mode='json'))
+    except ValidationError:
+        return bool(value == original)
 
 
 def _restore_activation(base: Mapping[str, Any], candidate: Any) -> dict[str, Any]:
@@ -210,7 +237,8 @@ class DeltaPlan:
                 'criterion_ids': list(self.triage.criterion_ids), 'requirement_ids': list(self.triage.requirement_ids),
                 'closure_records': self.closure_global() if divided else self.closure_records(),
                 'closure_criteria': self.closure_criteria(),
-                **({'fixed_ids': fixed} if (fixed := sorted(self.closure & self.fixed)) else {})}
+                **({'fixed_ids': fixed} if (fixed := sorted(self.closure & self.fixed)) else {}),
+                **({'editable_ids': sorted(self.editable)} if is_admission(self.triage) else {})}
 
     def restore_frozen(self, base: Mapping[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
         """The candidate part with every frozen install or check record it changed or dropped put back as it was.
@@ -221,7 +249,12 @@ class DeltaPlan:
         exactly the correction; the author's closure changes stand. Frozen activation is put back the same way, keeping
         the growth the guard allows. Service, requirement and mapping changes are still corrected by the guard. An
         unparsable part is returned unchanged for admission to report.
+
+        An admission closure (issue 376) puts back every record, mapping and field outside it exactly and drops every
+        addition (restore_admission).
         """
+        if is_admission(self.triage):
+            return self.restore_admission(base, candidate)
         try:
             before = part_records(base)
             frozen = frozen_records(before, part_records(candidate), self.triage)
@@ -241,6 +274,66 @@ class DeltaPlan:
             self.restored.update(identifier for identifier, record in originals.items() if submitted.get(identifier) != record)
             restored[key] = [*items, *(record for identifier, record in originals.items() if identifier not in present)]
         return self.retire_edited(base, restored)
+
+    @property
+    def editable(self) -> frozenset[str]:
+        """What an admission closure's authors may change: the refused records, the services whose lifecycle they
+        belong to, and the requirements and criterion mappings that list them."""
+        services = {service.id for service in self.base.services if self.closure.intersection(_lifecycle(service))}
+        return self.closure | services | set(self.triage.requirement_ids) | set(self.triage.criterion_ids)
+
+    def restore_admission(self, base: Mapping[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
+        """The candidate part exactly as ``base`` outside the admission closure (maintainer ruling 2026-11-29).
+
+        nare-review-001: the admission repair's author rewrote the saved manifest's installs into apt-get commands the
+        carrier cannot run, added a dockerd service and an editable uv sync, undoing the reviewed manifest's working
+        fixes. Only the refused records may change: each record, criterion mapping, activation and top-level field
+        outside the closure is put back as the saved manifest has it, every added record or mapping is dropped, and
+        each id put back or dropped is recorded in ``restored`` for review. A closure record the author omitted is kept
+        as it was; nothing is removed. An unparsable record is left for admission to report.
+        """
+        editable = self.editable
+        result = dict(candidate)
+        for key, model in (('install', Command), ('checks', Command), ('services', Service), ('requirements', Requirement)):
+            if key not in candidate and key not in base:
+                continue
+            submitted = {item['id']: item for item in candidate.get(key) or [] if isinstance(item, dict) and isinstance(item.get('id'), str)}
+            kept: list[Any] = []
+            for item in base.get(key) or []:
+                identifier = item.get('id') if isinstance(item, dict) else None
+                new = submitted.get(identifier) if isinstance(identifier, str) else None
+                if new is not None and identifier in editable:
+                    kept.append(new)
+                    continue
+                if new is not None and not _same_record(model, new, item):
+                    self.restored.add(str(identifier))
+                kept.append(item)
+            originals = {item.get('id') for item in base.get(key) or [] if isinstance(item, dict)}
+            self.restored.update(identifier for identifier in submitted if identifier not in originals)
+            if key in candidate or kept:
+                result[key] = kept
+        if 'criterion_checks' in candidate or 'criterion_checks' in base:
+            before, after = dict(base.get('criterion_checks') or {}), candidate.get('criterion_checks') or {}
+            mapping: dict[str, Any] = {}
+            for criterion, identifiers in before.items():
+                if criterion in editable and isinstance(after.get(criterion), list):
+                    mapping[criterion] = after[criterion]
+                    continue
+                if criterion in after and after[criterion] != identifiers:
+                    self.restored.add(criterion)
+                mapping[criterion] = identifiers
+            self.restored.update(criterion for criterion in after if criterion not in before)
+            result['criterion_checks'] = mapping
+        for name in TOP_LEVEL:
+            if name == ACTIVATION and ACTIVATION in self.closure:
+                continue
+            if name not in base and name not in candidate:
+                continue
+            original = base.get(name, TOP_LEVEL_DEFAULTS[name])
+            if name in candidate and not _same_field(name, candidate[name], original):
+                self.restored.add(name)
+            result[name] = original
+        return result
 
     def retire_edited(self, base: Mapping[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
         """The candidate with each failed check it rewrote in place retired as it ran and replaced by the rewrite.
