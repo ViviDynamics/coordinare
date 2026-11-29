@@ -1187,10 +1187,25 @@ class _CandidateValidator:
             kept = {item["id"] for item in entries if isinstance(item, dict) and item.get("id") in self.budget.retirable_checks
                     } if group == "checks" and isinstance(entries, list) else set()
             if not previous <= current | kept:
-                problems.append((f"required obligation removed during repair: {', '.join(sorted(previous - current - kept))}",
-                                 False))
+                removed = previous - current - kept
+                problems.append((f"required obligation removed during repair: {', '.join(sorted(removed))}"
+                                 + (self._retire_instead(removed) if group == "checks" else ""), False))
             previous.update(current)
         raise_obligations(problems)
+
+    def _retire_instead(self, removed: set[str]) -> str:
+        """How to retire, naming the ids, when a removed check is one that may be retired (maintainer ruling
+        2026-11-29: a plain removal is still refused). nare-review-002's author removed two failed checks and was told
+        only to restore them, so it went back to rewriting them in place."""
+        retire = sorted(identifier for identifier in removed
+                        if identifier in self.budget.retirable_checks and identifier in self.obligation_ledger.fixed)
+        if not retire:
+            return ""
+        return (f". {', '.join(_safe_id(identifier) for identifier in retire)} failed in an execution and never passed, "
+                "so retire each instead of removing it: keep it in checks exactly as it ran with required false, and "
+                f"add a new required check under a new id (such as {_safe_id(retire[0] + '-r1')}) that takes its place "
+                "in criterion_checks, in every requirement and in every depends_on. Rewriting such a check in place "
+                "does the same: the daemon keeps the executed record, retired, and adds the rewrite as the new check")
 
     def __call__(self, data: dict[str, Any]) -> EnvironmentManifest:
         # Dettmore e2e-94: a refused correction added a pgvector-postgres service, the lock then required it in every
