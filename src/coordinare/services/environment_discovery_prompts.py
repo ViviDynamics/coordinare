@@ -345,6 +345,15 @@ EXECUTION_RULES = (
     "A check uses the environment the installs built directly (its interpreter, binaries, or a run command that does "
     "not sync) and verifies installed state without installer-only prerequisites; it never resolves, downloads or "
     "re-syncs dependencies, not even offline, since a re-sync must write a cache, lock or environment. "
+    # nare-review-002 and 004: checks that built a container image or a package passed in the installer and failed in
+    # the offline clean consumer (base image pull, build backend fetch); a repair then moved the tool cache into the
+    # read-only {cache} and every check using that tool failed.
+    "A check that builds something (a container image, a package or a distribution) must find every input already "
+    "in place: the installs pull or build each image and fetch each build-time dependency (a base image, a build "
+    "backend or plugin) into the environment or {cache}, and the check uses only those: it runs or inspects the image "
+    "an install built, and builds with the installed backend without an isolated or networked build environment "
+    "(for example a no-build-isolation option). A tool's cache, lock and temporary files go under {scratch}, never "
+    "{cache}: a tool that locks or writes its cache in the read-only {cache} fails in every check that uses it. "
     "Use {repo}/{cache}/{scratch} roots literally: the runner expands ${NAME} before starting the command, only for "
     "runtime environment variables, so the lowercase ${repo}, ${cache} and ${scratch} are not defined, and a "
     "variable a command assigns inside bash -c is $name, not ${name}. "
