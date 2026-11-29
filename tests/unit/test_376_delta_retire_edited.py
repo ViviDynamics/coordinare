@@ -93,6 +93,39 @@ async def test_a_rewrite_the_author_also_added_under_its_own_id_reuses_that_repl
     assert all("version-quiet" in ids and "version" not in ids for ids in manifest.criterion_checks.values())
 
 
+@pytest.mark.asyncio
+async def test_a_retirement_with_changed_content_is_put_back_as_it_ran_beside_the_authors_replacement() -> None:
+    """Maintainer ruling (2026-11-29), as in the full repair: a delta author that retires a failed check but changes
+    it (nare-review-002 dropped check-uv-build's env) beside a mapped replacement of its own gets the retirement put
+    back exactly as it ran. No derived replacement is minted, which would run the edited command, unmapped."""
+    from tests.unit.test_353_discovery_repair import assessment, candidate
+
+    async def chat(messages: Any) -> str:
+        context = json.loads(messages[1]["content"])
+        if "manifest" in context:
+            return json.dumps(assessment(candidate()))
+        mapping = {criterion["id"]: ["version-offline"] for criterion in context["scope_contract"]["definition"]["criteria"]}
+        return json.dumps({"manifest_delta": {"criterion_checks": mapping, "checks": [
+            {"id": "version", "argv": ["zog", "--version"], "env": {"ZOG_HOME": "{cache}"}, "required": False},
+            {"id": "version-offline", "argv": ["zog", "--version", "--offline"]}],
+            "requirements": [{"id": "tool", "description": "zog version 7", "source": context["scope_contract"][
+                "definition"]["criteria"][0]["sources"][0], "checks": ["version-offline"]}]},
+            "finding_responses": []})
+
+    budget = AttemptBudget()
+    budget.retirable_checks = frozenset({"version"})
+    manifest, _review = await delta_run(chat, budget=budget, executed=True)
+
+    assert budget.schema_repairs == 0 and budget.delta_fallback is False and budget.repair_delta is True
+    checks = {check.id: check for check in manifest.checks}
+    assert checks["version"].required is False and checks["version"].argv == ["zog", "--version"]
+    assert checks["version"].env == {}
+    assert not any(identifier.startswith("version-r") for identifier in checks)
+    assert checks["version-offline"].required is True
+    assert all(ids == ["version-offline"] for ids in manifest.criterion_checks.values())
+    assert "retirement_restored" in budget.validation_codes
+
+
 def test_the_global_part_keeps_a_retired_check_without_counting_it_removed() -> None:
     """nare-native-026: the divided build's global rules counted a retired, still declared check as a removed
     required record, though the candidate validator's lock keeps it; every global retirement was refused."""

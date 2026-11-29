@@ -227,10 +227,12 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
     judges the replacement. nare-review-002: the full repair's author did the same with two failed checks until its
     sixteen corrections ran out, so the full repair converts the same way.
 
-    With ``keep_retirements``, a check the candidate already keeps with required false is a retirement the author
-    made: only its content is put back as it ran, and no replacement is minted, since the author maps its own
-    (nare-review-002: ten of its thirteen replies retired check-uv-build with its env dropped, beside a replacement
-    the author had already mapped). The merge's restore_execution_commands treats such a retirement the same way.
+    With ``keep_retirements``, a check the candidate already keeps with required false, and no longer maps any
+    criterion or requirement to, is a retirement the author made: only its content is put back as it ran, and no
+    replacement is minted, since the author maps its own (nare-review-002: ten of its thirteen replies retired
+    check-uv-build with its env dropped, beside a replacement the author had already mapped; a derived -r2 would have
+    run the edited command, unmapped). The merge's restore_execution_commands treats such a retirement the same way.
+    Both the delta and the full repair pass it (maintainer ruling 2026-11-29).
     """
     if not originals or not isinstance(candidate.get('checks'), list):
         return RetiredRewrites(candidate)
@@ -242,6 +244,13 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
     # command; a second copy under a derived id was refused as duplicate content. That replacement takes over.
     existing = {key: item['id'] for item in candidate['checks'] if isinstance(item, dict)
                 and item.get('id') not in originals and (key := _content(item)) is not None}
+    # Ids the candidate still maps a criterion or requirement to: a retirement left holding them is no retirement the
+    # author finished, and its rewrite is converted as before (nare-native-024's author marked the check retired and
+    # kept every mapping on it).
+    mapped = {identifier for ids in (candidate.get('criterion_checks') or {}).values() if isinstance(ids, list)
+              for identifier in ids}
+    mapped |= {identifier for requirement in candidate.get('requirements') or [] if isinstance(requirement, dict)
+               and isinstance(requirement.get('checks'), list) for identifier in requirement['checks']}
     renamed: dict[str, str] = {}
     restored: list[str] = []
     checks: list[Any] = []
@@ -258,7 +267,7 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
         retired = {**original, 'required': False}
         if type(timeout) in {int, float} and timeout > original.get('timeout_seconds', 0):
             retired['timeout_seconds'] = timeout
-        if keep_retirements and item.get('required') is False:
+        if keep_retirements and item.get('required') is False and original['id'] not in mapped:
             restored.append(str(original['id']))
             checks.append(retired)
             continue
@@ -310,6 +319,8 @@ class DeltaPlan:
     # Frozen records an author changed or dropped that restore_frozen put back, for review to see (nare-native-045: a
     # revision's rewrite of c-guards, outside the closure, was undone silently and review read it as unanswered).
     restored: set[str] = field(default_factory=set, compare=False, hash=False)
+    # The attempt's validation codes (the budget's own list), where a retirement put back as it ran is recorded.
+    validation_codes: list[str] = field(default_factory=list, compare=False, hash=False)
 
     @property
     def closure(self) -> frozenset[str]:
@@ -434,11 +445,15 @@ class DeltaPlan:
 
     def retire_edited(self, base: Mapping[str, Any], candidate: dict[str, Any]) -> dict[str, Any]:
         """The candidate with each failed closure check it rewrote in place retired as it ran and replaced by the
-        rewrite (retire_rewrites, given the closure's fixed retirable checks as ``base`` has them)."""
+        rewrite, and each one it retired with its content changed put back as it ran (retire_rewrites, given the
+        closure's fixed retirable checks as ``base`` has them)."""
         editable = self.closure & self.fixed & self.retirable
         originals = {item['id']: item for item in base.get('checks') or []
                      if isinstance(item, dict) and item.get('id') in editable}
-        return retire_rewrites(originals, candidate).candidate
+        result = retire_rewrites(originals, candidate, keep_retirements=True)
+        if result.restored:
+            self.validation_codes.append('retirement_restored')
+        return result.candidate
 
     def guard_part(self, base: Mapping[str, Any], candidate: Mapping[str, Any]) -> None:
         """Inside an author's own phase, the merge guard's rules over the records this part owns, so the author can
