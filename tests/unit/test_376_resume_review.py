@@ -32,11 +32,11 @@ def capabilities(image: str) -> ExecutionCapabilities:
         install_network='enabled', verify_network='disabled')
 
 
-async def source_run(tmp_path):
+async def source_run(tmp_path, proposal=None):
     """A finished fixture run: its accepted manifest and assessment, execution source and journal."""
     (tmp_path / 'source').mkdir()
     service, cache, state, capability = setup(tmp_path / 'source')
-    await publish(service, cache, state, capability, Proposal())
+    await publish(service, cache, state, capability, proposal or Proposal())
     manifest = accepted_environment(cache)
     assert manifest is not None
     return {'manifest': manifest, 'assessment': CoverageAssessment.model_validate(cache.environment_assessment),
@@ -74,9 +74,13 @@ class Chat:
 
 
 async def resume(tmp_path, source, *, chat=None, manifest=None, review=resume_review.review_rebound_manifest,
-                 archive=True):
+                 archive=True, repairs=None):
     (tmp_path / 'resumed').mkdir()
     service, cache, state, _ = setup(tmp_path / 'resumed')
+    if repairs is not None:
+        from coordinare.config import EnvCacheConfig
+
+        state['config'].env_cache = EnvCacheConfig(manifest_max_execution_repairs=repairs)
     service.bind_kubernetes_state(state)
     if archive:
         cache.environment_attempt_archive = [source['journal']]
@@ -116,6 +120,8 @@ async def test_an_accepted_fresh_review_publishes_the_rebound_manifest_with_its_
     journal = journal_for(cache)
     assert journal.status == 'executing' and journal.scope_reused_from is not None
     assert journal.coverage_revisions == 0 and journal.scope_revisions == 0
+    # An admitted saved manifest spends no execution repair, though the default configuration allows them.
+    assert journal.execution_repairs == 0 and journal.admission_repair is None and journal.max_execution_repairs > 0
 
 
 @pytest.mark.asyncio
@@ -142,20 +148,162 @@ async def test_the_reviewer_starts_fresh_on_the_rebound_manifest_without_the_sou
     assert fresh['capabilities'] == fresh['identity'] == capabilities(NEW_IMAGE).digest()
 
 
-@pytest.mark.asyncio
-async def test_a_check_over_the_ceiling_holds_before_any_model_call(tmp_path):
-    source = await source_run(tmp_path)
+def over_the_ceiling(source) -> EnvironmentManifest:
+    """The source run's manifest with its check over the 900 s ceiling, as nare-native-047 attempt-002 saved two."""
     data = source['manifest'].model_dump(mode='json')
     data['checks'][0]['timeout_seconds'] = 1800
-    slow = EnvironmentManifest.model_validate(data)  # Saved manifests still load; admission refuses them.
+    return EnvironmentManifest.model_validate(data)  # Saved manifests still load; admission refuses them.
+
+
+@pytest.mark.asyncio
+async def test_a_check_over_the_ceiling_holds_before_any_model_call_without_an_execution_repair(tmp_path):
+    source = await source_run(tmp_path)
+    slow = over_the_ceiling(source)
 
     async def no_model(*args, **kwargs):
         pytest.fail('admission must refuse before any model call')
 
     with pytest.raises(EnvironmentDiscoveryError) as held:
-        await resume(tmp_path, source, chat=no_model, manifest=slow)
+        await resume(tmp_path, source, chat=no_model, manifest=slow, repairs=0)
     assert held.value.code == 'resume_admission_refused'
-    assert held.value.detail == 'check_timeout_ceiling: ' + data['checks'][0]['id']
+    assert held.value.detail == 'check_timeout_ceiling: ' + slow.checks[0].id
+
+
+class AuthorRecorder(Proposal):
+    """Records what each author is given when it starts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.author_contexts: list[dict] = []
+
+    async def __call__(self, messages):
+        context = json.loads(messages[1]['content'])
+        if len(messages) == 2 and 'manifest' not in context:
+            self.author_contexts.append(context)
+        return await super().__call__(messages)
+
+
+@pytest.mark.asyncio
+async def test_an_admission_refusal_with_a_repair_left_starts_an_admission_repair(tmp_path, monkeypatch):
+    """Maintainer ruling 2026-11-29: the refusal reaches the authors as daemon feedback with the saved manifest as the
+    previous manifest; one execution repair is spent and nothing is recorded as executed."""
+    from coordinare.services.environment_discovery import ADMISSION_REPAIR_INSTRUCTION
+    from coordinare.services.environment_obligations import executed_manifests as executed
+    from coordinare.services.environment_obligations import fixed_command_ids, retirable_check_ids
+    from tests.unit.test_353_bootstrap_pipeline import probe_transport
+
+    monkeypatch.setattr('coordinare.services.environment_probe_service.execute_environment_probe', probe_transport)
+    source = await source_run(tmp_path)
+    slow = over_the_ceiling(source)
+    [offending] = [check.id for check in slow.checks]
+    # In the source run the refused check ran and failed, so there it was fixed (and retirable). That history is the
+    # source run's alone: nothing executed in this run, so it never freezes the check here.
+    digest = slow.digest()
+    source['journal']['rejected'] = [{'manifest': slow.model_dump(mode='json'), 'manifest_digest': digest,
+        'report': {'manifest_digest': digest, 'results': [
+            {'id': slow.install[0].id, 'status': 'pass', 'required': True, 'exit_code': 0, 'duration_seconds': 1,
+             'manifest_digest': digest},
+            {'id': offending, 'status': 'fail', 'required': True, 'exit_code': 1, 'duration_seconds': 1700,
+             'manifest_digest': digest}]}}]
+    history = source['journal']['rejected']
+    assert offending in fixed_command_ids(executed(history, source_commit=slow.source_commit))
+    assert offending in retirable_check_ids(history, source_commit=slow.source_commit)
+    proposal = AuthorRecorder()
+    chat = Chat(proposal)
+    cache = await resume(tmp_path, source, chat=chat, manifest=slow, repairs=1)
+
+    accepted = accepted_environment(cache)
+    assert accepted is not None and accepted.digest() != slow.digest()
+    # The refused check was replaced under its id, within the ceiling: it was never frozen as executed.
+    [check] = [item for item in accepted.checks if item.id == offending]
+    assert check.required and check.timeout_seconds <= 900 < slow.checks[0].timeout_seconds
+    assert accepted.scope_contract.definition == slow.scope_contract.definition
+    review = CoverageAssessment.model_validate(cache.environment_assessment)
+    assert review.verdict == 'accept' and review.manifest_digest == accepted.digest()
+    assert [item.manifest_digest for item in review.finding_ledger.reviews] == [accepted.digest()]
+    # Authored through discovery's full repair, after a fresh scope review, then reviewed freshly.
+    assert chat.authored and proposal.review_starts == 1
+    assert any(phase.startswith('scope') for phase in chat.phases)
+    [context] = [item for item in proposal.author_contexts if 'previous_manifest' in item]
+    assert context['previous_manifest']['checks'][0]['timeout_seconds'] == 1800
+    refusal = context['admission_refusal']
+    assert refusal['refused_manifest_digest'] == slow.digest() and refusal['stage'] == 'current_admission'
+    [error] = refusal['errors']
+    assert error['code'] == 'check_timeout_ceiling' and error['command_id'] == offending and error['guidance']
+    assert context['repair_instruction'] == ADMISSION_REPAIR_INSTRUCTION
+    assert context['required_ids']['checks'] == [offending]
+    # No execution evidence: nothing executed in this run, so nothing is fixed, retirable or failed.
+    for key in ('untrusted_execution_feedback', 'untrusted_attempt_history', 'fixed_ids', 'retirable_check_ids',
+                'install_failures_only'):
+        assert key not in context
+    journal = journal_for(cache)
+    assert journal.rejected == [] and journal.generation == 0 and journal.status == 'executing'
+    assert journal.execution_repairs == 1 == journal.max_execution_repairs
+    assert journal.admission_repair['codes'] == ['check_timeout_ceiling']
+    assert journal.admission_repair['check_ids'] == [offending]
+    assert journal.admission_repair['refused_manifest_digest'] == slow.digest()
+    assert journal.scope_reused_from is not None and journal.scope_revisions == 0
+
+
+@pytest.mark.asyncio
+async def test_an_admission_repair_is_charged_once_and_restored_from_the_journal(tmp_path, monkeypatch):
+    """A provider resume re-enters the reviewed resume with the journal's budget: it neither admits nor charges again."""
+    import time
+
+    from coordinare.services.environment_repair import _budget
+    from tests.unit.test_353_bootstrap_pipeline import probe_transport
+
+    monkeypatch.setattr('coordinare.services.environment_probe_service.execute_environment_probe', probe_transport)
+    source = await source_run(tmp_path)
+    slow = over_the_ceiling(source)
+    budget = AttemptBudget(max_execution_repairs=1)
+    flushed = []
+
+    async def checkpoint():
+        flushed.append(budget.execution_repairs)
+
+    budget.checkpoint = checkpoint
+    capability = capabilities(NEW_IMAGE)
+    await resume_review._admit_or_begin_repair(slow, capabilities=capability, budget=budget)
+    record = budget.admission_repair
+    assert budget.execution_repairs == 1 and flushed == [1]
+    assert record['codes'] == ['check_timeout_ceiling'] and record['check_ids'] == [slow.checks[0].id]
+    await resume_review._admit_or_begin_repair(slow, capabilities=capability, budget=budget)
+    assert budget.execution_repairs == 1 and flushed == [1] and budget.admission_repair is record
+    with pytest.raises(EnvironmentDiscoveryError) as other:
+        await resume_review._admit_or_begin_repair(source['manifest'], capabilities=capability, budget=budget)
+    assert other.value.code == 'resume_source_mismatch'
+    # Spent: with no repair left the next refusal holds as before.
+    spent = AttemptBudget(max_execution_repairs=1)
+    spent.execution_repairs = 1
+    with pytest.raises(EnvironmentDiscoveryError) as held:
+        await resume_review._admit_or_begin_repair(slow, capabilities=capability, budget=spent)
+    assert held.value.code == 'resume_admission_refused' and spent.admission_repair is None
+    # The record survives the journal, as a provider resume reads it back.
+    cache = await resume(tmp_path, source, manifest=slow, repairs=1, chat=Chat(AuthorRecorder()))
+    journal = journal_for(cache)
+    assert _budget(journal, time.time()).admission_repair == journal.admission_repair is not None
+
+
+def test_an_admission_refusal_reaches_only_the_check_groups_owning_its_ids():
+    from types import SimpleNamespace
+
+    from coordinare.services.environment_shard_construction import (
+        EXECUTION_FEEDBACK_KEYS,
+        admission_feedback_by_group,
+    )
+
+    feedback = {'refused_manifest_digest': 'd' * 64, 'stage': 'current_admission',
+                'errors': [{'code': 'check_timeout_ceiling', 'location': [], 'command_id': 'c00-bench',
+                            'command_ids': ['c00-bench', 'c01-build', 'check-global'], 'guidance': 'narrow'}]}
+    groups = [SimpleNamespace(prefix=prefix) for prefix in ('c00-', 'c01-', 'c02-')]
+    routed = admission_feedback_by_group(feedback, groups)
+    assert set(routed) == {'c00-', 'c01-'}
+    assert routed['c01-']['admission_refusal']['errors'][0]['command_ids'] == ['c01-build']
+    assert routed['c01-']['admission_refusal']['errors'][0]['command_id'] == 'c01-build'
+    assert routed['c00-']['admission_refusal']['refused_manifest_digest'] == 'd' * 64
+    # Kept for every review round of the repair, as an execution's failures are.
+    assert 'admission_refusal' in EXECUTION_FEEDBACK_KEYS
 
 
 @pytest.mark.asyncio
