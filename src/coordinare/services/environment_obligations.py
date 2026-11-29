@@ -20,7 +20,7 @@ from coordinare_service_inference.environment.runner import stopped_at_limit
 from pydantic import ValidationError
 
 from coordinare.services.environment_attempt import REPAIR_LIMITS, EnvironmentDiscoveryError
-from coordinare.services.environment_repair_triage import ACTIVATION
+from coordinare.services.environment_repair_triage import ACTIVATION, is_admission
 from coordinare.services.environment_scope import preserve_scope, released_criteria
 
 if TYPE_CHECKING:
@@ -521,10 +521,16 @@ def frozen_records(before: RecordSet, after: RecordSet, triage: RepairTriage,
 
     Growth stays allowed: a requirement's or criterion's check list may gain added checks, and activation may gain
     PATH entries and environment keys while keeping its existing ones. Only records ``before`` holds are judged.
+
+    An admission closure (issue 376, maintainer ruling 2026-11-29) allows no growth: every record, mapping and
+    activation entry outside it stays exactly as ``before`` has it, and an added install, check, service, requirement
+    or criterion mapping is frozen too.
     """
     aliases = aliases or {}
     closure = set(triage.closure_ids)
     added = set(after.commands) - set(before.commands)
+    if is_admission(triage):
+        return _admission_frozen(before, after, triage, aliases)
     # A dropped command that an identical kept one replaces is not a frozen record that changed or vanished.
     frozen = {identifier for identifier, command in before.commands.items() if identifier not in closure and (
         (identifier not in after.commands and aliases.get(identifier) not in after.commands)
@@ -556,6 +562,26 @@ def frozen_records(before: RecordSet, after: RecordSet, triage: RepairTriage,
         if (new_activation is None or new_activation.path[:len(old.path)] != old.path
                 or any(new_activation.env.get(key) != value for key, value in old.env.items())):
             frozen.add(ACTIVATION)
+    return frozen
+
+
+def _admission_frozen(before: RecordSet, after: RecordSet, triage: RepairTriage, aliases: Mapping[str, str]) -> set[str]:
+    """frozen_records for an admission closure: no growth, and every addition (a renamed copy included) is frozen."""
+    frozen = frozen_records(before, after, triage.model_copy(update={"roots": {}}), aliases)
+    frozen |= set(after.commands) - set(before.commands)
+    services = {service.id for service in before.services}
+    frozen |= {service.id for service in after.services if service.id not in services}
+    requirements = {requirement.id: requirement for requirement in before.requirements}
+    # A closure requirement may change its check list only: what it requires is the saved manifest's.
+    frozen |= {requirement.id for requirement in after.requirements if requirement.id not in requirements or (
+        requirement.model_dump(mode="json", exclude={"checks"})
+        != requirements[requirement.id].model_dump(mode="json", exclude={"checks"})) or (
+        requirement.id not in triage.requirement_ids and set(requirement.checks) != set(requirements[requirement.id].checks))}
+    frozen |= {criterion for criterion, identifiers in after.criterion_checks.items()
+               if criterion not in before.criterion_checks or (
+                   criterion not in triage.criterion_ids and set(identifiers) != set(before.criterion_checks[criterion]))}
+    if ACTIVATION not in triage.closure_ids and before.activation is not None and after.activation != before.activation:
+        frozen.add(ACTIVATION)
     return frozen
 
 
@@ -624,5 +650,19 @@ def guard_repair_diff(candidate: EnvironmentManifest, previous: EnvironmentManif
     if previous.digest() != triage.manifest_digest:
         message = "repair triage was computed for another manifest"
         raise EnvironmentDiscoveryError(message, code=REPAIR_TRIAGE_STALE)
-    refuse_frozen(frozen_records(manifest_records(previous), manifest_records(candidate), triage,
-                                 duplicate_aliases(previous, candidate)))
+    frozen = frozen_records(manifest_records(previous), manifest_records(candidate), triage,
+                            duplicate_aliases(previous, candidate))
+    if is_admission(triage):
+        frozen |= _admission_fields(previous, candidate)
+    refuse_frozen(frozen)
+
+
+def _admission_fields(previous: EnvironmentManifest, candidate: EnvironmentManifest) -> set[str]:
+    """The model-owned fields outside every record an admission closure keeps exactly: forwards, local credentials and
+    the empty reason."""
+    def endpoints(manifest: EnvironmentManifest) -> list[Any]:
+        return [endpoint.model_dump(mode="json") for endpoint in manifest.runtime.endpoints] if manifest.runtime is not None else []
+
+    changed = {name for name in ("local_credentials", "empty_reason")
+               if candidate.model_dump(mode="json", include={name}) != previous.model_dump(mode="json", include={name})}
+    return changed | ({"runtime_endpoints"} if endpoints(candidate) != endpoints(previous) else set())

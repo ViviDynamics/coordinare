@@ -11,6 +11,12 @@ the owners of the closure's records only; a linked criterion belongs to the grou
 Clean-phase roots (checks, services, activation) and roots of class capability, service or activation_path cannot
 depend on install commands, so depends_on never names the installer that produced what they read. For those roots every
 install command joins the closure as a candidate producer. Any other install-rooted failure keeps the depends_on closure.
+
+An admission closure (issue 376, maintainer ruling 2026-11-29) is the same shape built from no execution: a reviewed
+resume's saved manifest that current admission refuses is repaired closure-limited. Its roots are only the records the
+refusal names (class ``admission``), with their service lifecycle units and the criteria and requirements that list
+them; no dependency is followed and nothing is a consequence, because nothing ran. Every other record stays exactly as
+the saved, previously reviewed manifest has it, and nothing may be added.
 """
 
 from __future__ import annotations
@@ -35,7 +41,7 @@ if TYPE_CHECKING:
         VerificationReport,
     )
 
-RootClass = Literal["command", "activation_path", "service", "capability", "network_gate", "provenance"]
+RootClass = Literal["command", "activation_path", "service", "capability", "network_gate", "provenance", "admission"]
 GLOBAL = "global"
 ACTIVATION = "activation"
 # The daemon's provenance freeze refused the passed cache (Dettmore e2e-92): its installs wrote what it refused.
@@ -197,6 +203,50 @@ def triage_failure(manifest: EnvironmentManifest, report: VerificationReport) ->
     return RepairTriage(manifest_digest=manifest.digest(), roots=dict(sorted(roots.items())), consequences=tuple(consequences),
                         closure_ids=tuple(sorted(closure)), criterion_ids=tuple(criteria), requirement_ids=tuple(requirements),
                         touched_parts=tuple(touched), digest=digest)
+
+
+def is_admission(triage: RepairTriage) -> bool:
+    """An admission closure (admission_closure): no execution, only refused records; every other record is frozen
+    exactly, additions included. Read from the roots alone, which every triage carries."""
+    roots = triage.roots
+    return bool(roots) and all(root == "admission" for root in roots.values())
+
+
+def admission_closure(manifest: EnvironmentManifest, refusal: Mapping[str, Any]) -> RepairTriage:
+    """The closure of a saved manifest's admission refusal (issue 376): the refused records, never what they relate to.
+
+    ``refusal`` is the reviewed resume's admission repair record (its ``record_ids``, ``codes`` and the refused
+    manifest's digest). Roots are the named records the manifest holds, of class ``admission``; a named service
+    command brings its lifecycle unit, so the service may change with it. The criteria and requirements that list a
+    closure record may change their mappings, so a refused check can be narrowed under its own id. No depends_on edge
+    is followed and there are no consequences: nothing executed. The digest binds the refused manifest, the refused
+    codes and the closure. Raises ValueError when the refusal names no record of ``manifest`` (nothing a
+    closure-limited repair could change) or was recorded for another manifest.
+    """
+    if refusal.get("refused_manifest_digest") != manifest.digest():
+        message = "admission refusal was recorded for another manifest"
+        raise ValueError(message)
+    records = _records(manifest)
+    named = {str(identifier) for identifier in refusal.get("record_ids") or [] if str(identifier) in records}
+    if not named:
+        message = "admission refusal names no record of the refused manifest"
+        raise ValueError(message)
+    closure = set(named)
+    for identifier in named:
+        if (service := records[identifier][1]) is not None:
+            closure |= {member for member, (_command, owner, _kind) in records.items() if owner == service}
+    roots: dict[str, RootClass] = dict.fromkeys(sorted(named), "admission")
+    criteria = sorted(criterion for criterion, identifiers in manifest.criterion_checks.items() if set(identifiers) & closure)
+    requirements = sorted(requirement.id for requirement in manifest.requirements if set(requirement.checks) & closure)
+    touched = sorted({part_of(identifier) if records[identifier][2] == "check" else GLOBAL for identifier in closure})
+    payload = {"source": "admission", "manifest_digest": manifest.digest(), "roots": roots,
+               "codes": sorted(str(code) for code in refusal.get("codes") or []),
+               "closure": {identifier: records[identifier][0].model_dump(mode="json") for identifier in sorted(closure)},
+               "criteria": criteria, "requirements": requirements, "touched": touched}
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+    return RepairTriage(manifest_digest=manifest.digest(), roots=roots, consequences=(), closure_ids=tuple(sorted(closure)),
+                        criterion_ids=tuple(criteria), requirement_ids=tuple(requirements), touched_parts=tuple(touched),
+                        digest=digest)
 
 
 def install_only_failure(triage: RepairTriage, manifest: EnvironmentManifest) -> bool:
