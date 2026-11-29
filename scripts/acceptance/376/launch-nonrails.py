@@ -25,12 +25,13 @@ with no discovery. --resume-mode picks how it is accepted:
   that review accepted; a pass is status "ready". Three-hour attempt.
   A saved manifest current admission refuses (maintainer ruling 2026-11-29: nare-native-047 attempt-002's checks over
   the 900 s ceiling) holds as resume_admission_refused with --resume-max-repairs 0. With 1 or more, the resume spends
-  one on an admission repair instead: the authors replace the refused manifest from the refusal, the saved manifest
-  and the freshly reviewed scope, and the replacement meets the same admission, fresh review and execution gates.
-  result.json's resumed_from.admission_repair records the refused codes and check ids.
+  one on an admission repair instead. It is closure-limited (ruling 2026-11-29, after nare-review-001): only the
+  refused checks and the mappings that list them may change, every other record stays exactly as saved, and the
+  result meets the same admission, fresh review and execution gates. A rejected admission repair holds; it never
+  falls back to a full repair. result.json's resumed_from.admission_repair records the refused codes and check ids.
 
 Either mode adds one hour per raised repair (--resume-max-repairs, default 0) and takes --resume-seconds instead. A
-resume's model call allowance is 512, plus 256 per raised repair (an admission repair authors a whole manifest).
+resume's model call allowance is 512, plus 256 per raised repair (an execution repair authors again).
 """
 from __future__ import annotations
 
