@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, get_args
 
 from coordinare_service_inference.environment.models import MAX_DUPLICATE_PAIRS
 from coordinare_service_inference.environment.scope_revision import MAX_SCOPE_REVISION_CHANGES
+from coordinare_service_inference.environment.static_rules import CHECK_TIMEOUT_CEILING
 from coordinare_service_inference.environment.system_packages import (
     COMMAND as SYSTEM_PACKAGES_COMMAND,
 )
@@ -217,6 +218,14 @@ GRAPH_GUIDANCE = {
     'activation_path_uncreated': ('Each listed activation path entry (its 0-based position in activation.path) is not '
                                   'created or populated by any install command. Have an install command create that '
                                   'path or a directory it lives in, or remove the entry.'),
+    # Maintainer ruling 2026-11-28 (nare-native-047). Without an entry here the refusal reached authors as a bare
+    # invalid_contract_value that named neither the rule nor the checks.
+    'check_timeout_ceiling': (f'Each named check is given more than {int(CHECK_TIMEOUT_CEILING)} seconds, the most a '
+                              'check may have. A check runs one small sample through the project\'s own runner: narrow '
+                              'each named check to such a sample (one test file, one benchmark case, one build target) '
+                              f'and set its timeout_seconds to at most {int(CHECK_TIMEOUT_CEILING)}. A whole suite, every '
+                              'shard of one, a full build or a benchmark tier is never a check. Keep each check\'s id, '
+                              'required status, scope and every criterion and requirement that lists it.'),
 }
 GLOBAL_PART_GUIDANCE_DETAIL = {'guidance': GLOBAL_PART_GUIDANCE}
 
