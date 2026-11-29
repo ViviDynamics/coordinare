@@ -334,8 +334,10 @@ RETIRED_IN_PLACE_REVIEW = (
 
 def retired_in_place(budget: AttemptBudget, manifest: EnvironmentManifest) -> dict[str, Any]:
     """The review packet's daemon-made retirements, present only while the candidate still holds them."""
+    if not (retired := getattr(budget, 'retired_in_place', {})):
+        return {}
     checks = {check.id: check for check in manifest.checks}
-    pairs = {old: new for old, new in sorted(getattr(budget, 'retired_in_place', {}).items())
+    pairs = {old: new for old, new in sorted(retired.items())
              if old in checks and not checks[old].required and new in checks and checks[new].required}
     return {'daemon_retired_checks': pairs, 'daemon_retired_checks_note': RETIRED_IN_PLACE_REVIEW} if pairs else {}
 
