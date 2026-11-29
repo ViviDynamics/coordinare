@@ -9,15 +9,22 @@ scripts/validate_environment_repositories.main with unchanged gates. Budgets: 8 
 CPU's guest as alternate.
 
 usage: 353-launch.py REPO LABEL --base sha256:IMAGE --head SHA [--reuse-scope-from DIR] [--no-execute] [--unattended]
-       [--resume-from DIR [--resume-attempt N] [--resume-max-repairs N] [--resume-seconds S]]
+       [--resume-from DIR [--resume-mode debug|reviewed] [--resume-attempt N] [--resume-max-repairs N]
+        [--resume-seconds S]]
 
 --unattended (Jason, 2026-11-01): probes and execution run without operator approval, as in the daemon.
 
---resume-from (maintainer ruling 2026-11-27) is a DEBUG mode that never counts toward the ship gate: it starts at the
-installer from a finished run's accepted contract, rebound to this run's image, with no discovery, review or model
-call. Its result.json says gate_eligible false, a pass is status "resume_ready" (never "ready") and the launcher exits
-non-zero. It uses a one-hour attempt (one more hour per raised repair) and no execution repairs unless --resume-max-repairs
-raises them.
+--resume-from (maintainer ruling 2026-11-27) starts from a finished run's accepted contract, rebound to this run's image,
+with no discovery. --resume-mode picks how it is accepted:
+
+- debug (the default) never counts toward the ship gate: no review or model call. Its result.json says gate_eligible
+  false, a pass is status "resume_ready" (never "ready") and the launcher exits non-zero. One-hour attempt.
+- reviewed (maintainer ruling 2026-11-28) may count: the rebound manifest must pass current admission, then a fresh
+  independent review of it and of the source run's reused scope in this run, before any execution; no revision is
+  authored, so a non-accepting review holds. result.json says mode resume_reviewed and gate_eligible true only after
+  that review accepted; a pass is status "ready". Three-hour attempt.
+
+Either mode adds one hour per raised repair (--resume-max-repairs, default 0) and takes --resume-seconds instead.
 """
 from __future__ import annotations
 
@@ -43,7 +50,10 @@ parser.add_argument('--reuse-scope-from', type=Path, default=None)
 parser.add_argument('--no-execute', action='store_true', help='discovery and review only (Monorepo scope lane)')
 parser.add_argument('--unattended', action='store_true', help='no operator approval gates (daemon path)')
 parser.add_argument('--resume-from', type=Path, default=None,
-                    help='DEBUG ONLY, never gate evidence: a finished run directory whose accepted contract is executed')
+                    help='a finished run directory whose accepted contract is executed; see --resume-mode')
+parser.add_argument('--resume-mode', choices=['debug', 'reviewed'], default='debug',
+                    help='debug (default, never gate evidence): no review. reviewed: gate evidence only after a fresh '
+                         'independent review of the rebound contract accepts it in this run')
 parser.add_argument('--resume-attempt', type=int, default=None, help='the source attempt-00N (default: the last accepted)')
 parser.add_argument('--resume-max-repairs', type=int, default=0, help='execution repairs for a resumed run (default 0)')
 # Maintainer ruling 2026-11-28: one trial at normal (medium) effort, compared against nare-native-043 (effort low).
@@ -53,9 +63,11 @@ parser.add_argument('--effort', choices=['low', 'medium', 'high'], default='low'
 parser.add_argument('--request-timeout', type=float, default=None,
                     help="per-request model read timeout in seconds (default: the transport's 600; at most 3600)")
 parser.add_argument('--resume-seconds', type=int, default=None,
-                    help='attempt seconds for a resumed run (default one hour, plus one per raised repair; at most 8 h)')
+                    help='attempt seconds for a resumed run (default one hour debug or three reviewed, plus one per '
+                         'raised repair; at most 8 h)')
 args = parser.parse_args()
-RESUME_ATTEMPT_SECONDS = 3600
+# A reviewed resume's fresh scope merge review and divided executable review run before its installer.
+RESUME_ATTEMPT_SECONDS = {'debug': 3600, 'reviewed': 10800}[args.resume_mode]
 RESUME_MODEL_CALLS = 512
 
 from dotenv import dotenv_values
@@ -103,9 +115,13 @@ if args.resume_from is not None:
     require((args.resume_from/args.repo/'result.json').is_file(), 'resume source has no result.json (unfinished run)')
     require(0 <= args.resume_max_repairs <= 8, '--resume-max-repairs must be between 0 and 8')
     require(args.resume_seconds is None or 600 <= args.resume_seconds <= 28800, '--resume-seconds must be 600 to 28800')
+    if args.resume_mode == 'reviewed':
+        require((args.resume_from/args.repo/'environment-attempt.json').is_file(),
+                'a reviewed resume reviews the source run\'s scope afresh; its environment-attempt.json is missing')
 else:
-    require(args.resume_attempt is None and args.resume_max_repairs == 0 and args.resume_seconds is None,
-            '--resume-attempt, --resume-max-repairs and --resume-seconds require --resume-from')
+    require(args.resume_attempt is None and args.resume_max_repairs == 0 and args.resume_seconds is None
+            and args.resume_mode == 'debug',
+            '--resume-mode, --resume-attempt, --resume-max-repairs and --resume-seconds require --resume-from')
 space = subprocess.run(['docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--read-only', '--cap-drop',
     'ALL', '--security-opt', 'no-new-privileges', '--entrypoint', 'python', args.base,
     '-c', 'import os; s=os.statvfs("/"); print(s.f_bavail*s.f_frsize)'], capture_output=True, text=True, check=True,
@@ -183,9 +199,10 @@ def annotated_write(path, value):
                  'validated_head': head}
         if args.resume_from is not None:
             value['resumed_from'] = {'source_dir': str(args.resume_from.resolve()), 'attempt': args.resume_attempt,
-                                     'max_execution_repairs': args.resume_max_repairs,
+                                     'mode': args.resume_mode, 'max_execution_repairs': args.resume_max_repairs,
                                      'attempt_seconds': args.resume_seconds}
-            value['gate_eligible'] = False
+            if args.resume_mode == 'debug':
+                value['gate_eligible'] = False  # A reviewed resume's result.json decides, after its fresh review.
     original_write(path, value)
 
 
@@ -228,8 +245,9 @@ with candidate_image(args.base, IMAGE_OUTPUT, allow_local_image_id=True) as imag
           ['--max-model-calls', str(RESUME_MODEL_CALLS),
            # Each raised repair needs its own discovery and execution time; the product caps an attempt at 8 h.
            '--attempt-timeout', str(args.resume_seconds if args.resume_seconds is not None
-                                    else min(28800, RESUME_ATTEMPT_SECONDS * (1 + args.resume_max_repairs))),
+                                    else min(28800, RESUME_ATTEMPT_SECONDS + 3600 * args.resume_max_repairs)),
            '--max-execution-repairs', str(args.resume_max_repairs), '--resume-from', str(args.resume_from.resolve()),
+           '--resume-mode', args.resume_mode,
            *(['--resume-attempt', str(args.resume_attempt)] if args.resume_attempt is not None else [])]),
         *(['--reuse-scope-from', str(args.reuse_scope_from)] if args.reuse_scope_from is not None else []),
         *([] if args.no_execute else ['--execute']),
