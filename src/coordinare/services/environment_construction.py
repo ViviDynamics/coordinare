@@ -110,15 +110,24 @@ class ReviewedConstruction:
         if not inspected or any(requirement.source not in inspected for requirement in proposal.requirements):
             message = 'discovery requirement cites unread source'
             raise EnvironmentDiscoveryError(message, code='source_identity')
-        runtime = None
-        if self.capabilities.runtime is not None:
-            runtime = RuntimeSpec(schema_version=1, policy=self.capabilities.runtime, endpoints=proposal.runtime_endpoints)
-        elif proposal.runtime_endpoints:
-            message = 'private runtime endpoints require a configured platform policy'
-            raise EnvironmentDiscoveryError(message, code='required_capability_unavailable')
-        return EnvironmentManifest.model_validate({**proposal.model_dump(exclude={'runtime_endpoints'}),
-            'schema_version': 3, 'policy_version': SCOPE_POLICY_VERSION,
-            'scope_contract': scope.model_dump(mode='json'), 'scope_contract_digest': scope.digest(),
-            'symphony_name': self.source_identity[0], 'source_commit': self.source_identity[1],
-            'inventory_digest': scope.definition.inventory_digest, 'inputs': dict(inspected),
-            'capabilities_digest': self.capabilities.digest(), 'runtime': runtime.model_dump(mode='json') if runtime else None})
+        return assemble_manifest(proposal, scope=scope, capabilities=self.capabilities,
+                                 source_identity=self.source_identity, inspected=inspected)
+
+
+def assemble_manifest(proposal: EnvironmentManifestProposal, *, scope: ScopeContract,
+                      capabilities: ExecutionCapabilities, source_identity: tuple[str, str],
+                      inspected: Mapping[str, str]) -> EnvironmentManifest:
+    """The daemon-owned binding of a model-owned proposal: reviewed scope, source identity, inputs and the runtime and
+    capabilities this run executes on. A gating resume (issue 376) binds a saved manifest's proposal the same way."""
+    runtime = None
+    if capabilities.runtime is not None:
+        runtime = RuntimeSpec(schema_version=1, policy=capabilities.runtime, endpoints=proposal.runtime_endpoints)
+    elif proposal.runtime_endpoints:
+        message = 'private runtime endpoints require a configured platform policy'
+        raise EnvironmentDiscoveryError(message, code='required_capability_unavailable')
+    return EnvironmentManifest.model_validate({**proposal.model_dump(exclude={'runtime_endpoints'}),
+        'schema_version': 3, 'policy_version': SCOPE_POLICY_VERSION,
+        'scope_contract': scope.model_dump(mode='json'), 'scope_contract_digest': scope.digest(),
+        'symphony_name': source_identity[0], 'source_commit': source_identity[1],
+        'inventory_digest': scope.definition.inventory_digest, 'inputs': dict(inspected),
+        'capabilities_digest': capabilities.digest(), 'runtime': runtime.model_dump(mode='json') if runtime else None})
