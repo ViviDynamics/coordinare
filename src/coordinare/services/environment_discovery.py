@@ -325,6 +325,21 @@ def restored_records(plan: DeltaPlan | None) -> dict[str, Any]:
     return {'daemon_restored_records': sorted(plan.restored)} if plan is not None and plan.restored else {}
 
 
+RETIRED_IN_PLACE_REVIEW = (
+    'daemon_retired_checks maps each failed check the repair author rewrote in place to the new required check the '
+    'daemon made of that rewrite: the executed check is kept exactly as it ran with required false (retired), and the '
+    'replacement took over its criteria, requirements and dependents. Judge each as a retirement the author made.'
+)
+
+
+def retired_in_place(budget: AttemptBudget, manifest: EnvironmentManifest) -> dict[str, Any]:
+    """The review packet's daemon-made retirements, present only while the candidate still holds them."""
+    checks = {check.id: check for check in manifest.checks}
+    pairs = {old: new for old, new in sorted(getattr(budget, 'retired_in_place', {}).items())
+             if old in checks and not checks[old].required and new in checks and checks[new].required}
+    return {'daemon_retired_checks': pairs, 'daemon_retired_checks_note': RETIRED_IN_PLACE_REVIEW} if pairs else {}
+
+
 def trial_observations(budget: AttemptBudget) -> dict[str, Any]:
     """The review packet's trial results, present only once a repair has run one."""
     return {'untrusted_trial_observations': budget.trial_observations} if budget.trial_observations else {}
@@ -2187,6 +2202,7 @@ async def _review(attempt: _Attempt, build: DividedConstruction | None,
             "declared_services": attempt.options.declared_services,
             "untrusted_execution_history": budget.execution_review_evidence,
             **trial_observations(budget), **restored_records(getattr(attempt, "delta", None)),
+            **retired_in_place(budget, manifest),
             "fixed_ids": sorted(fixed_command_ids(budget.executed_manifests)),
             "retirable_check_ids": sorted(budget.retirable_checks),
             "finding_ledger": cast("FindingLedger", budget.finding_ledger).model_dump(mode='json'),
@@ -2762,7 +2778,7 @@ async def _divided_review(build: DividedConstruction, attempt: _Attempt, manifes
                   else SOURCE_TOOLS + REVIEW_PART_PREAMBLE + EXECUTABLE_REVIEW_INSTRUCTIONS)
         shared = {**base, 'manifest_digest': manifest.digest(), 'global_part': summary, 'probe_evidence': budget.probe_reports,
                   'untrusted_execution_history': budget.execution_review_evidence, **trial_observations(budget),
-                  **restored_records(getattr(attempt, "delta", None)),
+                  **restored_records(getattr(attempt, "delta", None)), **retired_in_place(budget, manifest),
                   'fixed_ids': sorted(fixed_command_ids(budget.executed_manifests)),
                   'retirable_check_ids': sorted(budget.retirable_checks)}
         own: dict[str, Any] = {'part': part_manifest_view(manifest, group, groups=groups), 'mandatory_evidence': index, 'assigned_findings': mine,
