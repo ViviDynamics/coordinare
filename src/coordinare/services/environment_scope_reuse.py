@@ -64,6 +64,17 @@ def reusable_scope(archive: Sequence[Any], commit: str) -> dict[str, Any] | None
     return None
 
 
+# What a seed carries of an earlier acceptance's review: its readers' digests and the criteria each shard reviewed.
+EARLIER_REVIEW_STATE = frozenset({REUSED_REVIEWER_INPUTS, 'reviewed_criteria'})
+
+
+def without_reused_reviews(seed: dict[str, Any]) -> dict[str, Any]:
+    """A seed whose review must stand on the new attempt alone (a gating resume, issue 376): its definition, inputs
+    and authoring progress, with no earlier review state, so every shard and the merge review are reviewed afresh."""
+    shards = {key: value for key, value in (seed.get('shards') or {}).items() if key not in EARLIER_REVIEW_STATE}
+    return {**seed, 'shards': shards or None}
+
+
 def adopt_reused_scope(budget: AttemptBudget, *, commit: str, paths: Sequence[str]) -> None:
     """Start a fresh attempt at independent review of a reused definition when its source is unchanged."""
     seed, budget.scope_reuse = budget.scope_reuse, None

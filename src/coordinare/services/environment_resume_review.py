@@ -13,8 +13,10 @@ What the fresh reviewers do not see:
   rebuilt; select_current_probe_reports refuses a report whose runtime differs, and rewriting its binding would claim
   observations no guest made on this run's image. They are dropped, so the reviewers judge without probe evidence.
 
-The reused scope is reviewed as an operator restart reviews it (environment_scope_reuse): its definition is not authored
-again, a shard is reviewed again when its criteria or an input changed, and the merge review always runs afresh.
+The source run's scope definition is reused, never authored again, but its review is not: maintainer ruling 2026-11-28,
+all scope gate evidence comes from the resumed run. The seed drops every earlier reviewer's reads and reviewed-criteria
+record (environment_scope_reuse.without_reused_reviews), so every scope part and the merge review run afresh here.
+An operator restart and --reuse-scope-from still carry them.
 """
 from __future__ import annotations
 
@@ -57,7 +59,7 @@ from coordinare.services.environment_discovery import (
     attempt_identity,
     attempt_outcome,
 )
-from coordinare.services.environment_scope_reuse import adopt_reused_scope
+from coordinare.services.environment_scope_reuse import adopt_reused_scope, without_reused_reviews
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -192,6 +194,9 @@ class _FixedScopeConstruction(ReviewedConstruction):
 def _require_reused_scope(budget: AttemptBudget, saved: EnvironmentManifest, *, commit: str,
                           paths: Sequence[str]) -> str:
     """The source run's accepted scope, offered for a fresh review; its definition digest. Never authored here."""
+    if budget.scope_reuse is not None:
+        # Unconsumed, so not yet reviewed in this attempt: no earlier part review may stand for this run's.
+        budget.scope_reuse = without_reused_reviews(budget.scope_reuse)
     adopt_reused_scope(budget, commit=commit, paths=paths)
     current = budget.scope_contract.definition if budget.scope_contract is not None else budget.scope_definition
     if saved.scope_contract is None or current is None:
