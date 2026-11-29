@@ -82,6 +82,7 @@ from coordinare.services.environment_delta import (
     dependency_digest,
     proposal_of,
     renamed_part,
+    retire_rewrites,
     retirement_renames,
     standing_view,
 )
@@ -1208,9 +1209,38 @@ class _CandidateValidator:
             self.obligation_ledger.lifecycle, self.obligation_ledger.coverage = lifecycle, coverage
             raise
 
+    def retire_rewrites(self, data: dict[str, Any]) -> None:
+        """Retire, in place, each failed executed check the candidate rewrote in place, as a delta repair does
+        (maintainer ruling 2026-11-29).
+
+        nare-review-002: the full repair's author rewrote two failed checks in place (execution_command_changed) or
+        retired them with their content changed (obligation_removed), alternating until its sixteen corrections ran
+        out. A check that ran and failed and never passed keeps its executed record, retired; its in-place rewrite
+        becomes a new required check that takes over its mappings and dependents, and a retirement the author made is
+        put back as it ran. Any other fixed command is still refused when it changes. Retirement rules and review
+        still judge the result."""
+        retirable, executed = self.budget.retirable_checks, self.budget.executed_manifests
+        # A delta converts only inside its closure (DeltaPlan.retire_edited); the closure guard judges the rest.
+        if not retirable or not executed or self.budget.repair_delta:
+            return
+        checks = {check.id for manifest in executed for check in manifest.checks}
+        originals = {identifier: record for identifier, record in fixed_commands(executed).items()
+                     if identifier in retirable and identifier in checks}
+        result = retire_rewrites(originals, data, keep_retirements=True)
+        if result.candidate is data:
+            return
+        data.update(result.candidate)
+        if result.renamed:
+            self.budget.validation_codes.append("retired_in_place")
+            self.budget.retired_in_place.update(result.renamed)
+        if result.restored:
+            self.budget.validation_codes.append("retirement_restored")
+
     def _admit(self, data: dict[str, Any]) -> EnvironmentManifest:
         if strip_install_dependencies(data):
             self.budget.validation_codes.append("install_dependency_stripped")
+        # Before the lock and every preservation rule, which would refuse the rewrite the conversion makes legal.
+        self.retire_rewrites(data)
         try:
             self.lock(data)
         except EnvironmentDiscoveryError as exc:
@@ -2313,6 +2343,9 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
             merged = merge_parts(global_data, [part for _group, part in parts.values()], folded=folded,
                                  policy=FoldPolicy(executed, attempt.obligation_ledger.checks, prior_checks))
             _carry_folds(attempt, folded, authored_responses)
+            if isinstance(validate, _CandidateValidator):
+                # A rewritten failed check is retired and replaced before restoration would put it back as it ran.
+                validate.retire_rewrites(merged)
             restore_execution_commands(merged, budget.executed_manifests, budget.retirable_checks)
             validate(merged)
         except (EnvironmentDiscoveryError, ValidationError) as exc:

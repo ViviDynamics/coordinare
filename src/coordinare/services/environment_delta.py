@@ -246,7 +246,8 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
     checks: list[Any] = []
     lengthened = False
     for item in candidate['checks']:
-        original = originals.get(item.get('id')) if isinstance(item, dict) else None
+        identifier = item.get('id') if isinstance(item, dict) else None
+        original = originals.get(identifier) if isinstance(identifier, str) else None
         if original is None or _same_command(item, original):
             kept = item if original is None else _as_ran(item, original)
             lengthened |= kept is not item
