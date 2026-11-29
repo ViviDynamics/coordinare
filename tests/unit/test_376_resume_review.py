@@ -203,3 +203,43 @@ def test_a_review_asking_for_a_revision_holds_and_the_limits_are_restored():
     assert limited.value.code == 'attempt_coverage_limit'
     assert (budget.max_scope_revisions, budget.max_coverage_revisions) == (8, 8)
     assert (budget.scope_revisions, budget.coverage_revisions) == (0, 0)
+
+
+@pytest.mark.asyncio
+async def test_a_reviewed_resume_reviews_every_scope_part_afresh_while_scope_reuse_carries_them():
+    """Maintainer ruling 2026-11-28: all of a reviewed resume's scope gate evidence comes from the resumed run."""
+    from types import SimpleNamespace
+
+    from coordinare_service_inference.environment.scope import ScopeDefinition
+
+    from coordinare.services.environment_scope_reuse import REUSED_REVIEWER_INPUTS, reusable_scope
+    from tests.unit.test_353_scope_reuse import accepted_journal, fresh_budget
+    from tests.unit.test_353_shard_scope import COMMIT, SOURCES, Router, run
+
+    fresh = Router()
+    await run(fresh, budget=fresh_budget())
+    fresh_reviews = [role for role, _messages in fresh.conversations].count('review')
+    assert fresh_reviews >= 2, 'the fixture scope is sharded'
+    seed = reusable_scope([await accepted_journal()], COMMIT)
+    assert seed['shards'][REUSED_REVIEWER_INPUTS] and seed['shards']['reviewed_criteria']
+
+    # --reuse-scope-from (and an operator restart): unchanged parts keep their earlier review; only the merge runs.
+    reused, budget = Router(), fresh_budget()
+    budget.scope_reuse = seed
+    await run(reused, budget=budget)
+    roles = [role for role, _messages in reused.conversations]
+    assert roles.count('review') == 0 and roles.count('merge') == 1
+
+    # A reviewed resume: the same seed, adopted by the gating path, reviews every part and the merge afresh.
+    resumed, budget = Router(), fresh_budget()
+    budget.scope_reuse = seed
+    definition = ScopeDefinition.model_validate(seed['definition'])
+    saved = SimpleNamespace(scope_contract=SimpleNamespace(definition=definition))
+    assert resume_review._require_reused_scope(budget, saved, commit=COMMIT, paths=list(SOURCES)) == definition.digest()
+    assert not set(budget.scope_shards or {}) & {REUSED_REVIEWER_INPUTS, 'reviewed_criteria'}
+    contract = await run(resumed, budget=budget)
+    roles = [role for role, _messages in resumed.conversations]
+    assert 'author' not in roles and 'triage' not in roles
+    assert roles.count('review') == fresh_reviews and roles.count('merge') == 1
+    assert contract.definition == definition and budget.scope_reused_from == seed['from']
+    assert seed['shards'][REUSED_REVIEWER_INPUTS], 'the source seed itself is left as it was'
