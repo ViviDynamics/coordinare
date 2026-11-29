@@ -183,6 +183,9 @@ class AttemptBudget:
     execution_attempt_history: list[dict[str, Any]] = field(default_factory=list, repr=False)
     # This repair's trial results (environment_repair_trial), shown to its reviewers as untrusted observations.
     trial_observations: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    # Failed checks the full repair's author rewrote in place, each mapped to the required check the daemon made of
+    # the rewrite (retire_rewrites), so review is told which retirements the daemon made.
+    retired_in_place: dict[str, str] = field(default_factory=dict, repr=False)
     # The failed execution's triage while a repair is pending; its closure is the only part a repair may change.
     repair_triage: RepairTriage | None = field(default=None, repr=False)
     # Whether this attempt authors a delta, and whether a delta already fell back to the full repair (persisted).
