@@ -212,6 +212,8 @@ ChatJson = Callable[[list[dict[str, str]]], Awaitable[str | DiscoveryChatReply]]
 __all__ = ["DiscoveryLimits", "EnvironmentDiscoveryError", "discover_and_review"]
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncIterator
+
     from coordinare_service_inference.environment.inventory import InventoryEntry
     from coordinare_service_inference.environment.scope import ScopeContract
 
@@ -1338,35 +1340,47 @@ async def discover_and_review(
         max_calls=bounds.max_model_calls, max_reads=bounds.max_total_reads, max_schema_repairs=bounds.max_schema_repairs,
         max_coverage_revisions=bounds.max_coverage_revisions, max_scope_revisions=bounds.max_scope_revisions,
         max_execution_repairs=bounds.max_execution_repairs)
+    async with attempt_outcome(budget, configured.diagnostics):
+        history = list(budget.probe_reports)
+        budget.repair_delta = _delta_repair(configured, bounds, budget)
+        install_only = _install_only_repair(configured, budget, paths)
+        # Journal history remains append-only. A prepared execution repair retires old-cache observations and keeps
+        # those no command reads, unless a capability failed; an install-only repair keeps them even then (Dettmore
+        # e2e-54 spent four probe batches on an unchanged inventory). Maintainer ruling 2026-11-24: a full repair keeps
+        # them too. nare-native-034's full repair dropped every base-image observation on the cache move, its
+        # required preflight then needed a fresh batch, and the attempt's two were spent: it held.
+        reuse = not _capability_root(budget.repair_triage) or install_only
+        budget.probe_reports = select_current_probe_reports(history, commit, capabilities,
+            allow_cache_relocation=_execution_repair(configured), reuse_unreferenced=reuse)
+        selected = len(budget.probe_reports)
+        try:
+            result = await _discover_attempt(source_identity=(symphony_name, commit), paths=paths,
+                fetch=fetch, chat=chat, options=replace(configured, budget=budget))
+        except EnvironmentDiscoveryError as exc:
+            if not budget.repair_delta or exc.code not in DELTA_FALLBACK:
+                raise
+            # The delta could not be admitted or reviewed: the full repair is the backstop while budget remains.
+            _fall_back(budget, exc.code, exc.detail)
+            # The full repair reselects from the whole history, including the delta's own probe batches, by the same rule.
+            budget.probe_reports = select_current_probe_reports(history + budget.probe_reports[selected:], commit,
+                capabilities, allow_cache_relocation=_execution_repair(configured), reuse_unreferenced=reuse)
+            result = await _discover_attempt(source_identity=(symphony_name, commit), paths=paths,
+                fetch=fetch, chat=chat, options=replace(configured, budget=budget))
+        budget.outcome = "accepted"
+    return result
+
+
+@contextlib.asynccontextmanager
+async def attempt_outcome(budget: AttemptBudget,
+                          diagnostics: Callable[[dict[str, Any]], None] | None) -> AsyncIterator[None]:
+    """One attempt's deadline, and the hold code each way it can end without acceptance is recorded under.
+
+    No partial result escapes: a deadline, malformed contract or cancellation is recorded on the budget and raised as
+    the hold it is. Shared by discovery and a gating resume's review (issue 376).
+    """
     try:
         async with asyncio.timeout_at(budget.deadline):
-            history = list(budget.probe_reports)
-            budget.repair_delta = _delta_repair(configured, bounds, budget)
-            install_only = _install_only_repair(configured, budget, paths)
-            # Journal history remains append-only. A prepared execution repair retires old-cache observations and keeps
-            # those no command reads, unless a capability failed; an install-only repair keeps them even then (Dettmore
-            # e2e-54 spent four probe batches on an unchanged inventory). Maintainer ruling 2026-11-24: a full repair keeps
-            # them too. nare-native-034's full repair dropped every base-image observation on the cache move, its
-            # required preflight then needed a fresh batch, and the attempt's two were spent: it held.
-            reuse = not _capability_root(budget.repair_triage) or install_only
-            budget.probe_reports = select_current_probe_reports(history, commit, capabilities,
-                allow_cache_relocation=_execution_repair(configured), reuse_unreferenced=reuse)
-            selected = len(budget.probe_reports)
-            try:
-                result = await _discover_attempt(source_identity=(symphony_name, commit), paths=paths,
-                    fetch=fetch, chat=chat, options=replace(configured, budget=budget))
-            except EnvironmentDiscoveryError as exc:
-                if not budget.repair_delta or exc.code not in DELTA_FALLBACK:
-                    raise
-                # The delta could not be admitted or reviewed: the full repair is the backstop while budget remains.
-                _fall_back(budget, exc.code, exc.detail)
-                # The full repair reselects from the whole history, including the delta's own probe batches, by the same rule.
-                budget.probe_reports = select_current_probe_reports(history + budget.probe_reports[selected:], commit,
-                    capabilities, allow_cache_relocation=_execution_repair(configured), reuse_unreferenced=reuse)
-                result = await _discover_attempt(source_identity=(symphony_name, commit), paths=paths,
-                    fetch=fetch, chat=chat, options=replace(configured, budget=budget))
-            budget.outcome = "accepted"
-            return result
+            yield
     except TimeoutError:
         budget.error_code = "attempt_deadline"
         message = "environment discovery budget deadline exceeded"
@@ -1385,8 +1399,8 @@ async def discover_and_review(
         budget.error_code = "attempt_cancelled"
         raise
     finally:
-        if configured.diagnostics is not None:
-            configured.diagnostics(budget.summary())
+        if diagnostics is not None:
+            diagnostics(budget.summary())
 
 
 async def _initial_repair(
@@ -1670,7 +1684,7 @@ async def _discover_attempt(
     *, source_identity: tuple[str, str], paths: Sequence[str], fetch: Fetch, chat: ChatJson,
     options: _DiscoveryOptions,
 ) -> tuple[EnvironmentManifest, CoverageAssessment]:
-    symphony_name, commit = source_identity
+    commit = source_identity[1]
     capabilities = cast("ExecutionCapabilities", options.capabilities)
     budget = cast("AttemptBudget", options.budget)
     bounds = options.limits or DiscoveryLimits()
@@ -1681,18 +1695,7 @@ async def _discover_attempt(
     discovery = _Inspection("discovery", options.entries or inventory, fetch, bounds, budget)
     scope_evidence = await discovery.bind_verified(scope.all_inputs, phase="construction", cited_by=scope_citations(scope))
     discovery.observe_sources, discovery.scope_refusal = construction.observe_sources, construction.delta_scope_refusal
-    identity = {**construction.context(), "bound_scope_inputs": scope_evidence, "evidence_rule": evidence_navigation(budget),
-                "symphony_name": symphony_name, "source_commit": commit,
-                "requested_coverage_scope": {"environment": "whole documented development/test environment",
-                                             "operator_authorized_exclusions": []},
-                "root_directory": discovery.list_directory(),
-                "inventory_digest": hashlib.sha256(_json(inventory).encode()).hexdigest(),
-                "execution_capabilities": capabilities.model_dump(), "capabilities_digest": capabilities.digest(),
-                "platform_roles": platform_roles(capabilities),
-                **({"runtime_docker": RUNTIME_DOCKER} if capabilities.runtime is not None else {}),
-                "execution_rules": EXECUTION_RULES}
-    if (process_policy := carrier_process_policy(capabilities)) is not None:
-        identity["carrier_process_policy"] = process_policy
+    identity = attempt_identity(construction, discovery, source_identity, inventory, scope_evidence=scope_evidence)
     messages = [
                 {"role": "system", "content": legacy_discovery_system()},
                 {"role": "user", "content": _json({**identity, "declared_services": options.declared_services,
@@ -1740,6 +1743,28 @@ async def _discover_attempt(
     except Exception:
         message = "environment discovery/review model or source request failed"
         raise EnvironmentDiscoveryError(message, code="request_failed") from None
+
+
+def attempt_identity(construction: ReviewedConstruction, discovery: _Inspection, source_identity: tuple[str, str],
+                     inventory: Sequence[str], *, scope_evidence: list[dict[str, str]] | None = None) -> dict[str, Any]:
+    """What every author and reviewer of one attempt is told about its source, scope and carrier, with the scope
+    evidence discovery's authors were bound to (reviewers are never shown it)."""
+    symphony_name, commit = source_identity
+    capabilities = construction.capabilities
+    bound = {"bound_scope_inputs": scope_evidence} if scope_evidence is not None else {}
+    identity = {**construction.context(), **bound, "evidence_rule": evidence_navigation(cast("AttemptBudget", discovery.budget)),
+                "symphony_name": symphony_name, "source_commit": commit,
+                "requested_coverage_scope": {"environment": "whole documented development/test environment",
+                                             "operator_authorized_exclusions": []},
+                "root_directory": discovery.list_directory(),
+                "inventory_digest": hashlib.sha256(_json(inventory).encode()).hexdigest(),
+                "execution_capabilities": capabilities.model_dump(), "capabilities_digest": capabilities.digest(),
+                "platform_roles": platform_roles(capabilities),
+                **({"runtime_docker": RUNTIME_DOCKER} if capabilities.runtime is not None else {}),
+                "execution_rules": EXECUTION_RULES}
+    if (process_policy := carrier_process_policy(capabilities)) is not None:
+        identity["carrier_process_policy"] = process_policy
+    return identity
 
 
 @dataclass
