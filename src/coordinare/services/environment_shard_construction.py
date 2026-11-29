@@ -46,6 +46,7 @@ from coordinare.services.environment_discovery_prompts import (
 from coordinare.services.environment_findings import BARE_INDETERMINATE, MAX_FINDINGS
 from coordinare.services.environment_inspection import SourceInspection
 from coordinare.services.environment_obligations import RETIRE_FAILED_CHECK
+from coordinare.services.environment_repair_triage import is_admission
 from coordinare.services.environment_scope import _ResponseReferenceError, released_criteria
 from coordinare.services.environment_shard_scope import (
     MIN_SPLIT,
@@ -147,6 +148,16 @@ DELTA_CHECK_INSTRUCTION = (
     'the checks you change or add, and only the criterion_checks entries whose mapping you change. Omit every other check; '
     'they are kept unchanged. Add a new id only for a new obligation. fixed_check_ids are fixed and retirable_check_ids '
     'may be retired, as your instructions describe. '
+)
+# Issue 376 (maintainer ruling 2026-11-29): a reviewed resume's admission repair changes only the refused checks.
+ADMISSION_CHECK_INSTRUCTION = (
+    'This is an admission repair: nothing executed in this run. The daemon\'s current admission refused the '
+    'closure_checks as untrusted_feedback.admission_refusal says, and only those checks and the closure_criteria '
+    'mappings may change. Return {"shard_checks":{"checks":[...],"criterion_checks":{...}}} listing ONLY the checks you '
+    'change, each under its own id, and only the criterion_checks entries whose mapping you change. Narrow each refused '
+    'check to a sample of the project\'s own runner and lower its timeout_seconds as the guidance says, keeping its id, '
+    'required status and scope. Every other check and mapping is frozen exactly as it is and nothing may be added: the '
+    'daemon puts back any other change and drops any addition. '
 )
 REVIEW_PART_PREAMBLE = (
     'You independently review ONE part of a divided executable manifest: for a check group, its assigned criteria and '
@@ -766,7 +777,8 @@ class DividedConstruction:
             'check_id_prefix': group.prefix,
             # Check authors were never told where checks run (read-only {cache}, writes under {scratch}).
             'execution_rules': EXECUTION_RULES,
-            'delta_instruction': source_tool_guidance(self.context.budget, DELTA_CHECK_INSTRUCTION),
+            'delta_instruction': source_tool_guidance(self.context.budget, ADMISSION_CHECK_INSTRUCTION
+                                                      if is_admission(plan.triage) else DELTA_CHECK_INSTRUCTION),
             **({'carrier_process_policy': self.carrier_process_policy} if self.carrier_process_policy is not None else {}),
             'closure_checks': plan.closure_checks(group), 'closure_criteria': plan.closure_criteria(frozenset(group.ids)),
             **({'fixed_check_ids': fixed} if (fixed := sorted(identifier for identifier in plan.closure & plan.fixed
