@@ -23,8 +23,14 @@ with no discovery. --resume-mode picks how it is accepted:
   independent review of it and of the source run's reused scope in this run, before any execution; no revision is
   authored, so a non-accepting review holds. result.json says mode resume_reviewed and gate_eligible true only after
   that review accepted; a pass is status "ready". Three-hour attempt.
+  A saved manifest current admission refuses (maintainer ruling 2026-11-29: nare-native-047 attempt-002's checks over
+  the 900 s ceiling) holds as resume_admission_refused with --resume-max-repairs 0. With 1 or more, the resume spends
+  one on an admission repair instead: the authors replace the refused manifest from the refusal, the saved manifest
+  and the freshly reviewed scope, and the replacement meets the same admission, fresh review and execution gates.
+  result.json's resumed_from.admission_repair records the refused codes and check ids.
 
-Either mode adds one hour per raised repair (--resume-max-repairs, default 0) and takes --resume-seconds instead.
+Either mode adds one hour per raised repair (--resume-max-repairs, default 0) and takes --resume-seconds instead. A
+resume's model call allowance is 512, plus 256 per raised repair (an admission repair authors a whole manifest).
 """
 from __future__ import annotations
 
@@ -68,7 +74,8 @@ parser.add_argument('--resume-seconds', type=int, default=None,
 args = parser.parse_args()
 # A reviewed resume's fresh scope merge review and divided executable review run before its installer.
 RESUME_ATTEMPT_SECONDS = {'debug': 3600, 'reviewed': 10800}[args.resume_mode]
-RESUME_MODEL_CALLS = 512
+# An admission repair or execution repair authors again; a fresh run allows 2048 calls for eight repairs.
+RESUME_MODEL_CALLS = min(2048, 512 + 256 * args.resume_max_repairs)
 
 from dotenv import dotenv_values
 
