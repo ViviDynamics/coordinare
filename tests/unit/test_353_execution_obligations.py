@@ -291,11 +291,16 @@ async def test_discovery_rejects_waiver_before_fresh_review(tmp_path):
             previous_manifest=previous,
             capabilities=ExecutionCapabilities.model_validate(cache.environment_capabilities),
         )
-    # The changed executed check is refused before any review, as a correction the author can act on (Dettmore
-    # e2e-73 held when this refusal was fatal); this fixture has no second reply.
+    # The executed check failed and never passed, so its in-place rewrite is no waiver: the daemon keeps it as it ran,
+    # retired, and the rewrite becomes a new required check (maintainer ruling 2026-11-29, nare-review-002). The fresh
+    # review is told so and judges the replacement; this fixture has no review reply.
     assert exc.value.code == "request_failed"
     assert len(replies.messages) == 2
-    assert "execution_command_changed" in replies.messages[1][-1]["content"]
+    review = json.loads(replies.messages[1][1]["content"])
+    assert review["daemon_retired_checks"] == {"baseline": "baseline-r1"}
+    checks = {check["id"]: check for check in review["manifest"]["checks"]}
+    assert checks["baseline"]["required"] is False and checks["baseline"]["argv"] != ["replacement-pass"]
+    assert checks["baseline-r1"]["required"] is True and checks["baseline-r1"]["argv"] == ["replacement-pass"]
 
 
 def test_every_changed_fixed_command_is_named_in_one_correction():
