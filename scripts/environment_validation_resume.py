@@ -1,10 +1,14 @@
-"""Debug-only resume of the validation harness from an earlier run's accepted contract (issue 376).
+"""Resume of the validation harness from an earlier run's accepted contract (issue 376).
 
-A resumed run starts at the installer with zero model calls, so installer, repair, clean-consumer and provenance
-fixes can be proven quickly. It is never gate evidence: the saved contract was reviewed against another run's
-runtime binding, and only that binding is moved here, without a fresh independent review.
+Debug mode (the default) starts at the installer with zero model calls, so installer, repair, clean-consumer and
+provenance fixes can be proven quickly. It is never gate evidence: the saved contract was reviewed against another
+run's runtime binding, and only that binding is moved here, without a fresh independent review.
 
-Only these fields change between runs and are rebound: the manifest's runtime policy (it embeds the carrier image,
+Reviewed mode (maintainer ruling 2026-11-28) may be gate evidence: the saved manifest is rebound to this run and
+accepted only through a fresh independent review of it and of its reused scope in this run
+(coordinare.services.environment_resume_review); reviewed_from_record says what that review accepted.
+
+In debug mode only these fields change between runs and are rebound: the manifest's runtime policy (it embeds the carrier image,
 rebuilt from the current checkout) and capabilities digest, and the assessment's capabilities digest, manifest
 digest, finding ledger digest and the last ledger review's manifest digest. The source commit, inventory, inputs,
 reviewed scope, symphony and execution source must match, and anything else that differs refuses the resume.
@@ -29,6 +33,11 @@ from coordinare_service_inference.environment.runtime import RuntimeSpec
 
 from coordinare.models.env_cache import EnvCacheState
 from coordinare.services.environment_acceptance import accepted_environment
+from coordinare.services.environment_resume_review import (
+    added_inputs,
+    assessment_digest,
+    rebound_fields,
+)
 
 _ATTEMPT = re.compile(r'attempt-(\d{3})')
 # The manifest fields a rebind may change; every other field must be identical.
@@ -267,3 +276,23 @@ def resumed_from_record(source: ResumeSource, *, manifest: EnvironmentManifest, 
         },
         'changed_binding_fields': list(changed),
     }
+
+
+def reviewed_from_record(source: ResumeSource, *, manifest: EnvironmentManifest, assessment: CoverageAssessment,
+                         capabilities: dict[str, Any] | None) -> dict[str, Any]:
+    """What result.json records about a reviewed resume: the source, both identities, what was bound again, and the
+    assessment this run's fresh review accepted the rebound manifest with."""
+    journal = archived_attempt(source) or {}
+    record = resumed_from_record(source, manifest=manifest, assessment=assessment, capabilities=capabilities,
+                                 changed=rebound_fields(source.manifest, manifest))
+    record['fresh_review'] = {
+        'assessment_digest': assessment_digest(assessment),
+        'manifest_digest': assessment.manifest_digest,
+        'finding_ledger_digest': assessment.finding_ledger_digest,
+        'verdict': assessment.verdict,
+        'scope_contract_digest': manifest.scope_contract_digest,
+        'added_inputs': sorted(added_inputs(source.manifest, manifest)),
+        # Bound to the source run's carrier image; never shown to this run's reviewers.
+        'source_probe_reports_dropped': len(journal.get('probe_reports') or []),
+    }
+    return record

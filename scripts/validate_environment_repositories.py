@@ -36,6 +36,7 @@ from scripts.environment_validation_resume import (
     load_source,
     rebind,
     resumed_from_record,
+    reviewed_from_record,
 )
 
 from coordinare.config import ConductingConfig, EnvCacheConfig, TranscriptsConfig
@@ -46,6 +47,7 @@ from coordinare.services.conductor_calls import ConductorCallLog
 from coordinare.services.env_cache import (
     ContractTarget,
     EnvCacheService,
+    ResumeReviewer,
     SavedContract,
     sanitise_symphony_name,
     verify_env_cache_clean,
@@ -68,6 +70,7 @@ from coordinare.services.environment_repair import (
     remaining_seconds,
     resumable_attempt,
 )
+from coordinare.services.environment_resume_review import review_rebound_manifest
 from coordinare.services.environment_runtime import (
     admit_installer_runtime,
     guest_expiry,
@@ -121,10 +124,12 @@ class Profile:
     private_service_runtime: dict[str, Any] | None = None
     # An earlier run's output directory: its accepted scope is offered to a fresh independent review.
     reuse_scope_from: Path | None = None
-    # Debug only, never gate evidence: an earlier finished run whose accepted contract is rebound to this run's
-    # target and executed without discovery or review. resume_attempt picks its attempt-00N (default: the last).
+    # An earlier finished run whose accepted contract is rebound to this run's target and executed without discovery.
+    # resume_attempt picks its attempt-00N (default: the last). resume_mode "debug" (never gate evidence) executes it
+    # with no review or model call; "reviewed" accepts it only through a fresh independent review in this run.
     resume_from: Path | None = None
     resume_attempt: int | None = None
+    resume_mode: str = "debug"
 
 
 def _profile_record(profile: Profile) -> dict[str, Any]:
@@ -841,8 +846,11 @@ async def _cleanup_roots(roots: list[Path], image: str) -> bool:
     return True
 
 
+RESUME_MODES = {"debug": "resume_debug", "reviewed": "resume_reviewed"}
+
+
 def _never_ready(result: dict[str, Any]) -> None:
-    """A resumed run is debug evidence: a pass is "resume_ready", never "ready", and never ready at validation."""
+    """A debug resume is debug evidence: a pass is "resume_ready", never "ready", and never ready at validation."""
     result["gate_eligible"] = False
     if result.get("status") == "ready" or result.get("ready_at_validation"):
         result.update(status="resume_ready", resume_passed=True, ready_at_validation=False)
@@ -869,6 +877,33 @@ async def _adopt_resumed(service: EnvCacheService, snapshot: Snapshot, cache: En
     _event(repository=snapshot.name, stage="resume", status="adopted", changed_binding_fields=changed)
 
 
+async def _review_resumed(service: EnvCacheService, snapshot: Snapshot, cache: EnvCacheState, resume: ResumeSource, *,
+                          output: Path, result: dict[str, Any], reviewer: ResumeReviewer) -> None:
+    """Generation 0 of a reviewed resume: the saved manifest, rebound to this run, accepted only by a fresh review.
+
+    gate_eligible becomes true only here, after current admission passed and this run's fresh scope and executable
+    reviews accepted; every refusal or non-accepting verdict raises before it.
+    """
+    from coordinare_service_inference.environment.models import CoverageAssessment
+    from coordinare_service_inference.environment.models import EnvironmentManifest as Manifest
+
+    _event(repository=snapshot.name, stage="resume_review", status="reviewing", source=str(resume.attempt_dir))
+    target = ContractTarget(symphony_name=snapshot.name, repo=snapshot.name, github_org=snapshot.org,
+        github_service=snapshot, cache_state=cache, cache_dir=cache.cache_dir,
+        cache_mount_path="/devenv/" + cache.sanitised_name, performer_mounts=(output,))
+    saved = SavedContract(manifest=resume.manifest, assessment=resume.assessment,
+                          source_execution=resume.execution_source)
+    await service.review_saved_contract(target, saved, reviewer)
+    result["resumed_from"] = reviewed_from_record(
+        resume, manifest=Manifest.model_validate(cache.environment_manifest),
+        assessment=CoverageAssessment.model_validate(cache.environment_assessment),
+        capabilities=cache.environment_capabilities,
+    )
+    result["gate_eligible"] = True
+    _event(repository=snapshot.name, stage="resume_review", status="accepted",
+           assessment_digest=result["resumed_from"]["fresh_review"]["assessment_digest"])
+
+
 async def validate_repository(
     snapshot: Snapshot, *, image: str, output: Path, profile: Profile, chat: ChatJson | None = None,
 ) -> dict[str, Any]:
@@ -876,8 +911,11 @@ async def validate_repository(
     started = time.monotonic()
     resume: ResumeSource | None = None
     resume_refusal = None
+    reviewed = profile.resume_from is not None and profile.resume_mode == "reviewed"
     if profile.resume_from is not None:
-        if profile.reuse_scope_from is not None:
+        if profile.resume_mode not in RESUME_MODES:
+            resume_refusal = "unknown resume mode"
+        elif profile.reuse_scope_from is not None:
             resume_refusal = "a resumed run cannot also reuse a scope for review"
         elif not profile.execute:
             resume_refusal = "a resumed run exists only to execute; it requires execution"
@@ -886,6 +924,9 @@ async def validate_repository(
                 resume = load_source(profile.resume_from, snapshot.name, profile.resume_attempt)
             except ResumeRefusedError as exc:
                 resume_refusal = str(exc)
+        if resume is not None and reviewed and archived_attempt(resume) is None:
+            resume_refusal = "a reviewed resume reviews the source run's scope afresh; its environment-attempt.json is missing"
+            resume = None
     cache = EnvCacheState(
         symphony_name=snapshot.name,
         sanitised_name=sanitise_symphony_name(snapshot.name),
@@ -899,9 +940,10 @@ async def validate_repository(
             # As after an operator restart: the earlier attempt is archived, and begin_attempt offers its
             # accepted scope for a fresh review when the commit and protocol match.
             cache.environment_attempt_archive = [json.loads(prior.read_text())]
-    if resume is not None and profile.max_execution_repairs and (journal := archived_attempt(resume)) is not None:
-        # A raised repair budget repairs through the normal path; as with --reuse-scope-from, the source run's
-        # accepted scope is offered to that repair's fresh review.
+    if (resume is not None and (reviewed or profile.max_execution_repairs)
+            and (journal := archived_attempt(resume)) is not None):
+        # As with --reuse-scope-from, the source run's accepted scope is offered for a fresh review: a reviewed
+        # resume's, and that of a repair a raised repair budget runs through the normal path.
         cache.environment_attempt_archive = [journal]
     settings = EnvCacheConfig(
         manifest_phase_timeout_seconds=profile.phase_timeout,
@@ -960,12 +1002,13 @@ async def validate_repository(
         "profile": _profile_record(profile),
     }
     if profile.resume_from is not None:
-        # Debug evidence only: the contract had no fresh independent review in this run.
-        result.update(gate_eligible=False, mode="resume_debug", stage="resume")
+        # Not gate evidence unless a reviewed resume's fresh review accepts the rebound contract in this run.
+        result.update(gate_eligible=False, mode=RESUME_MODES.get(profile.resume_mode, "resume_debug"),
+                      stage="resume_review" if reviewed else "resume")
     native_model = None
     native_calls = None
-    # A resumed run without repairs makes no model call, so it needs no model credential.
-    if chat is None and (profile.resume_from is None or profile.max_execution_repairs):
+    # A debug resume without repairs makes no model call, so it needs no model credential.
+    if chat is None and (profile.resume_from is None or reviewed or profile.max_execution_repairs):
         native_model = resolve_conducting(ConductingConfig(backend='openai_api',
             model=profile.model, base_url=profile.base_url, api_key_env=profile.api_key_env,
             max_tokens=profile.max_tokens, effort=profile.effort, request_timeout=profile.request_timeout),
@@ -1069,19 +1112,26 @@ async def validate_repository(
             attempt_target = output / f"attempt-{generation:03}"
             new_profile_directory(attempt_target)
             result["stage"] = "repair_discovery" if generation else "discovery"
-            if resume is not None and generation == 0:
+            if resume is not None and generation == 0 and not reviewed:
                 result["stage"] = "resume"
                 await _adopt_resumed(service, snapshot, cache, resume, output=output, result=result)
             else:
+                agent_model = (lambda: native_model) if native_model is not None else None
+                llm_chat = recorded if native_model is None else None
                 for provider_resume in range(MAX_PROVIDER_RESUMES + 1):
                     try:
+                        if resume is not None and generation == 0:
+                            result["stage"] = "resume_review"
+                            await _review_resumed(service, snapshot, cache, resume, output=output, result=result,
+                                reviewer=ResumeReviewer(review=review_rebound_manifest, llm_chat=llm_chat,
+                                                        agent_model=agent_model))
+                            break
                         await service._build_manifest_artifacts(
                             performer_mounts=(output,), symphony_name=snapshot.name, repo=snapshot.name,
                             github_org=snapshot.org, github_service=snapshot, readme_contents={},
                             current_sha=snapshot.commit, cache_dir=cache.cache_dir,
                             cache_mount_path="/devenv/" + cache.sanitised_name,
-                            llm_chat=recorded if native_model is None else None, cache_state=cache,
-                            agent_model=(lambda: native_model) if native_model is not None else None,
+                            llm_chat=llm_chat, cache_state=cache, agent_model=agent_model,
                         )
                         break
                     except EnvironmentDiscoveryError as exc:
@@ -1114,7 +1164,7 @@ async def validate_repository(
                 async with asyncio.timeout(remaining_seconds(cache)):
                     await execute_accepted(snapshot, service, state, image=image,
                         target=attempt_target, profile=profile, result=result)
-            if resume is not None:
+            if resume is not None and not reviewed:
                 _never_ready(result)
             attempts.append(dict(result))
             _write(attempt_target / "result.json", result)
@@ -1152,7 +1202,8 @@ async def validate_repository(
         if isinstance(cache.environment_attempt, dict):
             diagnostics = cache.environment_attempt.get("diagnostics", {})
             result["diagnostics"] = diagnostics
-            if result["stage"] in {"discovery", "repair_discovery", "resume"} and diagnostics.get("stage"):
+            if (result["stage"] in {"discovery", "repair_discovery", "resume", "resume_review"}
+                    and diagnostics.get("stage")):
                 result["stage"] = diagnostics["stage"]
         result.update(
             seconds=round(time.monotonic() - started, 2),
@@ -1172,7 +1223,7 @@ async def validate_repository(
         except Exception:
             result.update(snapshot_unchanged=False, status="held", ready_at_validation=False,
                           reason_code="snapshot_integrity_changed")
-        if profile.resume_from is not None:
+        if profile.resume_from is not None and not reviewed:
             _never_ready(result)
         _write(output / "result.json", result)
         _event(
@@ -1236,8 +1287,13 @@ RESUME_PASSED_EXIT = 3
 
 
 def exit_status(results: list[dict[str, Any]]) -> int:
-    """0 only for gate-eligible readiness. A resumed run never exits 0: 3 when every resumed repository passed."""
-    if any(result.get("gate_eligible") is False or "resumed_from" in result for result in results):
+    """0 only for gate-eligible readiness. A debug resume never exits 0: 3 when every resumed repository passed.
+
+    A reviewed resume is gate evidence only with gate_eligible true (its fresh review accepted in this run); it then
+    exits as a fresh run does.
+    """
+    if any(result.get("gate_eligible") is False or result.get("mode") == "resume_debug"
+           or ("resumed_from" in result and result.get("gate_eligible") is not True) for result in results):
         return RESUME_PASSED_EXIT if results and all(result.get("status") == "resume_ready" for result in results) else 1
     return 0 if results and all(result["ready_at_validation"] for result in results) else 1
 
@@ -1284,8 +1340,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="Earlier run output whose accepted scope is reviewed afresh instead of authored again")
     parser.add_argument('--runtime-policy', type=Path, help='Explicit private-service platform policy JSON; image contents are verified')
     parser.add_argument("--resume-from", type=Path, default=None,
-                        help="DEBUG ONLY, never gate evidence: a finished run's output whose accepted contract is rebound "
-                             "to this run's target and executed with no discovery or review")
+                        help="a finished run's output whose accepted contract is rebound to this run's target and "
+                             "executed with no discovery; see --resume-mode")
+    parser.add_argument("--resume-mode", choices=sorted(RESUME_MODES), default="debug",
+                        help="debug (default; never gate evidence): no review and no model call. reviewed: gate "
+                             "evidence only if a fresh independent review of the rebound manifest and its reused scope "
+                             "accepts it in this run; no revision is authored")
     parser.add_argument("--resume-attempt", type=int, default=None,
                         help="the source run's attempt-00N to resume from (default: its last accepted attempt)")
     args = parser.parse_args(argv)
@@ -1296,8 +1356,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--resume-from cannot be combined with --reuse-scope-from")
         if not args.execute:
             parser.error("--resume-from requires --execute: a resumed run exists only to execute")
-    elif args.resume_attempt is not None:
-        parser.error("--resume-attempt requires --resume-from")
+    elif args.resume_attempt is not None or args.resume_mode != "debug":
+        parser.error("--resume-attempt and --resume-mode require --resume-from")
     if args.max_execution_repairs is None:
         # A resumed run's failure holds with its real reason code unless repairs are asked for.
         args.max_execution_repairs = 0 if args.resume_from is not None else REPAIR_LIMITS["execution"]
@@ -1330,6 +1390,7 @@ def main(argv: list[str] | None = None) -> int:
         reuse_scope_from=args.reuse_scope_from,
         resume_from=args.resume_from,
         resume_attempt=args.resume_attempt,
+        resume_mode=args.resume_mode,
     )
     revision = subprocess.check_output([shutil.which("git") or "/usr/bin/git", "rev-parse", "HEAD"], text=True).strip()
     _write(
