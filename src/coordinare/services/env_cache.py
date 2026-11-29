@@ -2835,17 +2835,7 @@ class EnvCacheService:
                     performer_mounts=self._performer_mounts())
             source_bundle, paths, entries, capabilities = await self._prepare_execution_target(
                 target, budget, limits, capabilities, source_root)
-            from coordinare.services.environment_probe_service import (
-                ProbeServiceContext,
-                run_owned_probe,
-            )
-
-            probe_state = {**self._kubernetes_state,
-                "probe_backend": "docker" if daemon_sees_performer_cache(self._kubernetes_state) else "kubernetes"}
-
-            async def probe_executor(plan: ProbePlan) -> ProbeReport:
-                return await run_owned_probe(plan, context=ProbeServiceContext(cache_state, probe_state, fetch, budget, limits, source_bundle))
-
+            probe_executor = self._probe_executor(cache_state, fetch, budget, limits, source_bundle)
             manifest, assessment = await discover_and_review(
                 symphony_name=symphony_name, commit=commit, paths=paths,
                 fetch=fetch, chat=llm_chat, capabilities=capabilities, declared_services=declared_services,
@@ -2856,6 +2846,22 @@ class EnvCacheService:
             )
         text = await self._publish_accepted_contract(target, budget, manifest, assessment, capabilities)
         return text, True, True
+
+    def _probe_executor(self, cache_state: EnvCacheState, fetch: Callable[[str], Awaitable[str | None]], budget: Any,
+                        limits: Any, source_bundle: ExecutionSourceBundle) -> Callable[[ProbePlan], Awaitable[ProbeReport]]:
+        """Run an approved probe plan on this attempt's guest, owned and journaled as discovery owns it."""
+        from coordinare.services.environment_probe_service import (
+            ProbeServiceContext,
+            run_owned_probe,
+        )
+
+        probe_state = {**self._kubernetes_state,
+            "probe_backend": "docker" if daemon_sees_performer_cache(self._kubernetes_state) else "kubernetes"}
+
+        async def probe_executor(plan: ProbePlan) -> ProbeReport:
+            return await run_owned_probe(plan, context=ProbeServiceContext(cache_state, probe_state, fetch, budget, limits, source_bundle))
+
+        return probe_executor
 
     async def adopt_accepted_artifacts(self, target: ContractTarget, saved: SavedContract, rebind: Rebinder,
                                        *, capabilities: Any = None) -> list[str]:
@@ -2906,7 +2912,9 @@ class EnvCacheService:
         run (capabilities, a freshly reviewed reuse of the source run's scope, current admission) and returns it with
         the assessment a fresh review accepted it with. The saved assessment is never published: only the new one,
         after the acceptance check execution applies. Nothing is authored, so a refusal or a non-accepting verdict
-        holds with its code. Never called by the daemon.
+        holds with its code, except that a saved manifest current admission refuses may be repaired by authoring when
+        the attempt allows an execution repair (maintainer ruling 2026-11-29): the reviewer is given this attempt's
+        probe executor for that. Never called by the daemon.
         """
         cache_state = target.cache_state
         saved_source = _saved_execution_source(cache_state, saved)
@@ -2934,7 +2942,9 @@ class EnvCacheService:
             manifest, assessment = await reviewer.review(
                 saved=saved.manifest, source_identity=(target.symphony_name, commit), paths=paths, fetch=fetch,
                 chat=reviewer.llm_chat, capabilities=capabilities, limits=limits, budget=budget, entries=entries,
-                execution_source_digest=source_bundle.identity.digest(), url_checker=missing_install_urls)
+                execution_source_digest=source_bundle.identity.digest(), url_checker=missing_install_urls,
+                probe_executor=self._probe_executor(cache_state, fetch, budget, limits, source_bundle),
+                require_preflight=True)
             _require_admitted(cache_state, manifest, assessment, capabilities)
         await self._publish_accepted_contract(target, budget, manifest, assessment, capabilities)
 

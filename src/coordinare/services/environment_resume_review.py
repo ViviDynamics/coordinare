@@ -7,6 +7,15 @@ afresh in this run, and the inputs that scope rests on. The rebound manifest the
 manifest that a current rule refuses, such as the 900 s check ceiling, holds before any model call) and a fresh,
 independent coverage review. Nothing is authored: a scope or coverage review that does not accept holds.
 
+Admission repair (maintainer ruling 2026-11-29): when current admission refuses the saved manifest (nare-native-047
+attempt-002 gave two checks 3600 s and 1800 s, over the 900 s ceiling) and the run allows an execution repair, the
+resume spends one on authoring a replacement instead of holding. It is discovery's full repair: the saved manifest is
+its previous manifest, the reused scope reviewed afresh (and still never authored) is its scope, and its authors
+receive the refusal as an admission correction (code, guidance, named ids). Nothing executed in this run, so nothing
+is recorded as executed and no command is fixed: a refused check may be narrowed or replaced while the obligation
+ledger keeps every required obligation. The candidate then meets current admission and a fresh executable review, as
+in discovery. With no execution repair allowed the resume holds as resume_admission_refused.
+
 What the fresh reviewers do not see:
 - the source run's finding ledger and review parts (this run's attempt starts with none), and
 - the source run's probe reports. Each binds the capabilities its plan ran on, including the carrier image this run
@@ -23,7 +32,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
-from typing import TYPE_CHECKING, Unpack, cast
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Unpack, cast
 
 from coordinare_service_inference.environment.findings import FindingLedger
 from coordinare_service_inference.environment.models import (
@@ -35,7 +45,7 @@ from coordinare_service_inference.environment.static_rules import validate_stati
 from pydantic import ValidationError
 from pydantic_core import PydanticCustomError
 
-from coordinare.services.environment_admission import _checked_inventory
+from coordinare.services.environment_admission import _checked_inventory, _validation_feedback
 from coordinare.services.environment_attempt import HOLD_CODES, EnvironmentDiscoveryError
 from coordinare.services.environment_construction import (
     ReviewedConstruction,
@@ -46,6 +56,7 @@ from coordinare.services.environment_discovery import (
     DiscoveryLimits,
     _Attempt,
     _carrier_rules,
+    _discover_attempt,
     _DiscoveryOptionKeywords,
     _DiscoveryOptions,
     _divided_construction,
@@ -59,6 +70,7 @@ from coordinare.services.environment_discovery import (
     attempt_identity,
     attempt_outcome,
 )
+from coordinare.services.environment_probes import select_current_probe_reports
 from coordinare.services.environment_scope_reuse import adopt_reused_scope, without_reused_reviews
 
 if TYPE_CHECKING:
@@ -105,6 +117,31 @@ def _admission_detail(exc: Exception) -> str:
     return getattr(exc, 'code', type(exc).__name__)
 
 
+def _admission_corrections(exc: Exception) -> list[dict[str, Any]]:
+    """The refusal as an admission correction reaches authors (code, guidance, named ids); never model text."""
+    if isinstance(exc, PydanticCustomError):
+        exc = ValidationError.from_exception_data('EnvironmentManifestProposal', [{'type': exc, 'loc': (), 'input': None}])
+    if isinstance(exc, ValidationError):
+        return _validation_feedback(exc)
+    return [{'location': [], 'code': getattr(exc, 'code', 'invalid_contract_value')}]
+
+
+def admission_repair_record(saved: EnvironmentManifest, refusal: EnvironmentDiscoveryError) -> dict[str, Any]:
+    """What an admission repair records and its authors receive: the refused manifest, codes and named record ids.
+
+    Daemon-composed only. It is not execution evidence: nothing in the refused manifest ran in this run.
+    """
+    errors = [dict(error) for error in refusal.extra_feedback]
+    named = list(dict.fromkeys(_safe_id(str(identifier)) for error in errors
+                               for identifier in (error.get('command_ids') or ([error['command_id']]
+                                                                               if error.get('command_id') else []))))
+    checks = {check.id for check in saved.checks}
+    return {'refused_manifest_digest': saved.digest(), 'stage': 'current_admission', 'detail': refusal.detail,
+            'codes': sorted({str(error['code']) for error in errors}), 'record_ids': named,
+            'check_ids': [identifier for identifier in named if identifier in checks],
+            'feedback': {'refused_manifest_digest': saved.digest(), 'stage': 'current_admission', 'errors': errors}}
+
+
 def admit_rebound(saved: EnvironmentManifest, *, scope: ScopeContract, capabilities: ExecutionCapabilities,
                   budget: AttemptBudget) -> EnvironmentManifest:
     """Bind the saved manifest to ``scope`` and this run's capabilities, then apply current admission.
@@ -132,7 +169,9 @@ def admit_rebound(saved: EnvironmentManifest, *, scope: ScopeContract, capabilit
     except (ValidationError, PydanticCustomError, EnvironmentDiscoveryError) as exc:
         detail = _admission_detail(exc)
         message = 'the rebound manifest fails current admission: ' + detail
-        raise EnvironmentDiscoveryError(message, code='resume_admission_refused', detail=detail) from None
+        refused = EnvironmentDiscoveryError(message, code='resume_admission_refused', detail=detail)
+        refused.extra_feedback = _admission_corrections(exc)
+        raise refused from None
     kept = manifest.model_dump(mode='json', exclude=set(REBOUND_FIELDS))
     if (kept != saved.model_dump(mode='json', exclude=set(REBOUND_FIELDS))
             or (saved.runtime.endpoints if saved.runtime is not None else [])
@@ -145,10 +184,16 @@ def admit_rebound(saved: EnvironmentManifest, *, scope: ScopeContract, capabilit
 
 
 @contextlib.contextmanager
-def _no_revisions(budget: AttemptBudget) -> Iterator[None]:
-    """No revision is authored: a review that asks for one finds none left. The journal keeps its own limits."""
+def _no_revisions(budget: AttemptBudget, *, coverage: bool = True) -> Iterator[None]:
+    """No revision is authored: a review that asks for one finds none left. The journal keeps its own limits.
+
+    An admission repair (``coverage=False``) authors its manifest and may revise it as discovery does; its scope is
+    still reviewed, never authored.
+    """
     limits = budget.max_scope_revisions, budget.max_coverage_revisions
-    budget.max_scope_revisions, budget.max_coverage_revisions = budget.scope_revisions, budget.coverage_revisions
+    budget.max_scope_revisions = budget.scope_revisions
+    if coverage:
+        budget.max_coverage_revisions = budget.coverage_revisions
     try:
         yield
     except EnvironmentDiscoveryError as exc:
@@ -189,6 +234,15 @@ class _FixedScopeConstruction(ReviewedConstruction):
         await self.budget.flush()
         await self.prepare()
         raise ScopeReopenedError
+
+
+class _AdmissionRepairConstruction(_FixedScopeConstruction):
+    """An admission repair's construction: its scope is the reused one, reviewed afresh and never authored, but its
+    manifest is authored, so a source read outside that scope reopens the scope review as discovery's does, charging
+    a coverage revision."""
+
+    async def observe_sources(self, inputs: dict[str, str]) -> None:
+        await ReviewedConstruction.observe_sources(self, inputs)
 
 
 def _require_reused_scope(budget: AttemptBudget, saved: EnvironmentManifest, *, commit: str,
@@ -251,6 +305,10 @@ async def review_rebound_manifest(
     Order: current admission against the saved scope (no model call), a fresh review of the reused scope, binding to
     that scope with admission again, then a fresh executable review (divided as construction would be). Any refusal
     or non-accepting verdict raises ``EnvironmentDiscoveryError``; nothing is authored or revised.
+
+    Except (maintainer ruling 2026-11-29): when current admission refuses the saved manifest and the attempt allows an
+    execution repair, one is spent on an admission repair (_repair_admission) instead of holding as
+    resume_admission_refused. With none allowed it holds as before.
     """
     chat = _phase_chat(chat, options.get('budget'))
     symphony_name, commit = source_identity
@@ -263,26 +321,34 @@ async def review_rebound_manifest(
         message = 'the saved manifest was accepted for another source'
         raise EnvironmentDiscoveryError(message, code='resume_source_mismatch')
     async with attempt_outcome(budget, configured.diagnostics):
-        # The source run's observations were made on its carrier image; they are never current here.
-        budget.probe_reports = []
+        # The source run's observations were made on its carrier image; they are never current here. The attempt's
+        # own are kept only for an admission repair resumed after a provider outage, whose authors ran them.
+        history, budget.probe_reports = list(budget.probe_reports), []
         if budget.finding_ledger is None:
             budget.finding_ledger = FindingLedger(source_commit=commit)
-        # Admission first: a saved manifest a current rule refuses holds before any model call.
+        # Admission first: a saved manifest a current rule refuses holds before any model call, or starts an admission
+        # repair when one is allowed.
         if saved.scope_contract is None:
             message = 'the saved manifest carries no reviewed scope'
             raise _held(message, 'no reviewed scope', code='resume_scope_unavailable')
-        admit_rebound(saved, scope=saved.scope_contract, capabilities=capabilities, budget=budget)
+        await _admit_or_begin_repair(saved, capabilities=capabilities, budget=budget)
         definition = _require_reused_scope(budget, saved, commit=commit, paths=paths)
         bounds = configured.limits or DiscoveryLimits()
         inventory = _checked_inventory(paths, bounds)
-        construction = _FixedScopeConstruction(source_identity, inventory, fetch, chat, bounds, budget,
-                                               capabilities, entries=configured.entries)
+        repairing = budget.admission_repair is not None
+        construction = (_AdmissionRepairConstruction if repairing else _FixedScopeConstruction)(
+            source_identity, inventory, fetch, chat, bounds, budget, capabilities, entries=configured.entries)
         construction.saved_definition_digest = definition
-        discovery = _Inspection('discovery', configured.entries or inventory, fetch, bounds, budget)
-        attempt = _Attempt(configured, budget, bounds, chat, fetch, inventory, construction, discovery, {},
-                           [{'role': 'system', 'content': ''}, {'role': 'user', 'content': '{}'}], [])
         try:
-            result = await _fixed_review(attempt, saved)
+            if repairing:
+                budget.probe_reports = select_current_probe_reports(history, commit, capabilities)
+                result = await _repair_admission(construction, replace(configured, budget=budget, limits=bounds),
+                                                 saved, paths=paths)
+            else:
+                discovery = _Inspection('discovery', configured.entries or inventory, fetch, bounds, budget)
+                attempt = _Attempt(configured, budget, bounds, chat, fetch, inventory, construction, discovery, {},
+                                   [{'role': 'system', 'content': ''}, {'role': 'user', 'content': '{}'}], [])
+                result = await _fixed_review(attempt, saved)
         except (EnvironmentDiscoveryError, ValueError, TypeError, TimeoutError):
             raise
         except Exception:
@@ -291,6 +357,55 @@ async def review_rebound_manifest(
             raise EnvironmentDiscoveryError(message, code='request_failed') from None
         budget.outcome = 'accepted'
     return result
+
+
+async def _admit_or_begin_repair(saved: EnvironmentManifest, *, capabilities: ExecutionCapabilities,
+                                 budget: AttemptBudget) -> None:
+    """Current admission of the saved manifest against its own scope, before any model call.
+
+    A refusal holds as resume_admission_refused unless the attempt has an execution repair left: then one is spent and
+    the refusal recorded (admission_repair_record) and checkpointed before any model call, so the authors who replace
+    the manifest receive it and a provider resume of this attempt neither charges again nor admits again. Nothing is
+    recorded as executed.
+    """
+    if budget.admission_repair is not None:
+        if budget.admission_repair.get('refused_manifest_digest') != saved.digest():
+            message = 'the attempt began an admission repair of another saved manifest'
+            raise EnvironmentDiscoveryError(message, code='resume_source_mismatch')
+        return
+    try:
+        admit_rebound(saved, scope=cast('ScopeContract', saved.scope_contract), capabilities=capabilities,
+                      budget=budget)
+    except EnvironmentDiscoveryError as exc:
+        if exc.code != 'resume_admission_refused' or budget.execution_repairs >= budget.max_execution_repairs:
+            raise
+        budget.reserve_repair('execution')
+        budget.admission_repair = admission_repair_record(saved, exc)
+        await budget.flush()
+
+
+async def _repair_admission(construction: _FixedScopeConstruction, options: _DiscoveryOptions,
+                            saved: EnvironmentManifest, *, paths: Sequence[str],
+                            ) -> tuple[EnvironmentManifest, CoverageAssessment]:
+    """An admission repair (maintainer ruling 2026-11-29): discovery's full repair, seeded with the saved manifest as
+    its previous manifest and with the reused scope, reviewed afresh and never authored.
+
+    The authors receive current admission's refusal as daemon feedback (admission_refusal), never as execution
+    feedback. Nothing executed in this attempt, so no command is fixed and no check retirable: they may narrow or
+    replace a refused check while the obligation ledger keeps every required obligation. Every candidate meets current
+    admission, then a fresh executable review, which may ask for coverage revisions as in discovery.
+    """
+    budget = cast('AttemptBudget', options.budget)
+    if budget.executed_manifests or budget.retirable_checks or budget.repair_triage is not None:
+        message = 'an admission repair has no execution to repair'
+        raise EnvironmentDiscoveryError(message, code='execution_history_invalid')
+    budget.repair_delta = False
+    record = cast('dict[str, Any]', budget.admission_repair)
+    repair = replace(options, previous_manifest=saved, execution_feedback=None, admission_feedback=record['feedback'],
+                     construction=construction)
+    with _no_revisions(budget, coverage=False):
+        return await _discover_attempt(source_identity=construction.source_identity, paths=paths,
+                                       fetch=construction.fetch, chat=construction.chat, options=repair)
 
 
 async def _fixed_review(attempt: _Attempt, saved: EnvironmentManifest) -> tuple[EnvironmentManifest, CoverageAssessment]:
