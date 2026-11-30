@@ -1198,7 +1198,12 @@ async def _run_manifest_commands(
         # clean consumer, which gets a fresh {repo} and keeps only {cache}, failed with "tailwindcss: not found".
         # Services and checks run in a copy of {repo} taken before any install, as the clean consumer sees it, so a
         # {repo}-only install fails here, where a repair can still correct it.
-        consumer_repo = Path(tempfile.mkdtemp(prefix="coordinare-consumer-repo-")).resolve() / "repo"
+        # nare-review-005: the copy sits under the commands' TMPDIR, which a private runtime shares into its guest at
+        # the same path. In the carrier's own /tmp the guest daemon could not see it, so a check's docker -v of a path
+        # in it bound an empty directory: nare's benchmark verify applied no reference patch and failed every case.
+        consumer_repo = Path(tempfile.mkdtemp(
+            prefix="coordinare-consumer-repo-",
+            dir=COMMAND_TMPDIR if os.path.isdir(COMMAND_TMPDIR) else None)).resolve() / "repo"
         shutil.copytree(repo, consumer_repo, symlinks=True)
         await _commands(
             manifest.install, roots=roots, env=env, digest=digest, scope=scope, results=results, redactions=redactions,
