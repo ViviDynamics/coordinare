@@ -392,12 +392,18 @@ REMOTE_STATE_RULE = (
 )
 # Maintainer decision 2026-10-24: like remote state, an obligation that needs the network on every run is outside
 # what an offline clean verification can prove (a documented development stack runs apt-get on every start).
+# Maintainer decision 2026-11-30 (nare-review-006 and 008): a rebuild that installation can make offline is not such
+# a step. nare's bench verify runs docker build on every call; with the image built at install, the clean consumer's
+# offline rebuild took every layer from the cache on the real runtime, yet half the fresh reviews released it.
 RUNTIME_NETWORK_RULE = (
     'An obligation whose own documented procedure fetches from the network every time it runs is outside what an '
     'offline clean verification can prove: for example a compose service whose command runs apt-get or a package '
-    'install at every start, or a stack whose start builds images from source. Mark it not_applicable with a '
-    'rationale naming the network step in the cited source; installing the tools it uses (Docker, Compose) and '
-    'everything installation can build, fetch or cache in advance stays required. '
+    'install at every start, or a build that always pulls, disables its cache or changes its inputs on each run. '
+    'Mark it not_applicable with a rationale naming the network step in the cited source; installing the tools it '
+    'uses (Docker, Compose) and everything installation can build, fetch or cache in advance stays required. A '
+    'procedure that rebuilds an image (or a package) at each run is not such a step when installation can build it '
+    'in advance and the offline rebuild reuses every layer or artifact from that build: it stays required, and the '
+    'installs build it first. '
 )
 # Maintainer decision 2026-10-27: building an application's own deployment images under the validation runtime's
 # emulation exceeded an hour on every diagnostic; agents need the development and test environment.
