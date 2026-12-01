@@ -483,7 +483,10 @@ async def run_environment_phase(request: EnvironmentPhaseRequest) -> PhaseResult
         tool_state=PhaseToolState(request.source_tools, request.observations, request.effects),
         prerequisites=request.prerequisites, request_stage=stage))
     if result.status == 'cancelled':
-        request.budget.error_code = result.hold_code or 'agent_cancelled'
+        # The budget is shared by every agent in a pool. When one agent's provider request fails, the pool cancels
+        # its siblings, and each cancelled sibling still checkpoints the attempt. A cancellation code written here
+        # reached those checkpoints and held a resumable attempt (monorepo-scope-002). The caller that owns the
+        # cancellation records it ("attempt_cancelled"); the failure that caused it keeps its own code.
         raise asyncio.CancelledError
     if terminal_error is not None:
         raise terminal_error
