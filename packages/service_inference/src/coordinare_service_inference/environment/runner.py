@@ -1286,27 +1286,30 @@ async def _run_manifest_commands(
     hidden = (_hidden_checkout(Path(repo))
               if install and runtime_env is not None and not _holds(Path(repo), Path(cache), Path(scratch))
               else contextlib.nullcontext())
+    from .offline_phase import guest_offline, run_offline
+
+    # dettmore-golden-001: a check that downloads when it runs passed here and failed only in the offline clean
+    # consumer. A private runtime's installer runs its services and checks without network too, in the carrier and
+    # in the guest (offline_phase).
+    guest = guest_offline(runtime_env) if install and runtime_env is not None else contextlib.nullcontext()
     try:
         with read_only, hidden:
-            # dettmore-golden-001: a check that downloads when it runs passed here and failed only in the offline clean
-            # consumer. A private runtime's installer runs its services and checks without network too (offline_phase).
-            if install and runtime_env is not None and sys.platform == "linux":
-                from .offline_phase import run_offline
-
-                report = await run_offline(
+            async with guest:
+                if install and runtime_env is not None and sys.platform == "linux":
+                    report = await run_offline(
+                        manifest, roots=roots, env=env, digest=digest, results=results, redactions=redactions,
+                        install=install, scope=scope, secret_names=secret_names, runtime_env=runtime_env,
+                        credentials=credentials, command_deadline=command_deadline,
+                        execution_source_digest=execution_source_digest, read_only=_READ_ONLY_ROOTS.get(),
+                        temporary_parent=COMMAND_TMPDIR if os.path.isdir(COMMAND_TMPDIR) else None)
+                    if report is not None:
+                        return report
+                return await _run_consumer_phase(
                     manifest, roots=roots, env=env, digest=digest, results=results, redactions=redactions,
                     install=install, scope=scope, secret_names=secret_names, runtime_env=runtime_env,
                     credentials=credentials, command_deadline=command_deadline,
-                    execution_source_digest=execution_source_digest, read_only=_READ_ONLY_ROOTS.get(),
-                    temporary_parent=COMMAND_TMPDIR if os.path.isdir(COMMAND_TMPDIR) else None)
-                if report is not None:
-                    return report
-            return await _run_consumer_phase(
-                manifest, roots=roots, env=env, digest=digest, results=results, redactions=redactions,
-                install=install, scope=scope, secret_names=secret_names, runtime_env=runtime_env,
-                credentials=credentials, command_deadline=command_deadline,
-                execution_source_digest=execution_source_digest,
-            )
+                    execution_source_digest=execution_source_digest,
+                )
     finally:
         if consumer_repo is not None:
             shutil.rmtree(consumer_repo.parent, ignore_errors=True)

@@ -213,3 +213,105 @@ async def test_a_connection_still_open_when_the_phase_ends_leaves_no_noise(tmp_p
     assert report.passed, [(r.id, r.status, r.output) for r in report.results]
     err = capfd.readouterr().err
     assert "Task was destroyed" not in err and "Exception ignored" not in err, err
+
+
+# The guest: a check's container runs in the private runtime guest, whose own network the carrier's namespace does
+# not cover. The installer cuts it off for services and checks over the lease's ssh, and restores it afterwards.
+
+def _fake_guest(tmp_path, *, cut_exit=0):
+    """A lease's runtime bin whose ssh records each script it is given, in order, beside what the checks log."""
+    runtime_bin = tmp_path / "runtime-bin"
+    runtime_bin.mkdir()
+    log = tmp_path / "events"
+    ssh = runtime_bin / "ssh"
+    ssh.write_text(textwrap.dedent(f"""\
+        #!/bin/sh
+        script=$(cat)
+        case "$script" in
+          *"-N COORDINARE-OFFLINE"*) echo "cut $*" >> {log}; exit {cut_exit} ;;
+          *) echo "restore $*" >> {log} ;;
+        esac
+        """))
+    ssh.chmod(0o755)
+    runtime_env = {"DOCKER_HOST": "ssh://root@127.0.0.1:2299", "COORDINARE_ENV_RUNTIME_BIN": str(runtime_bin)}
+    return runtime_env, log
+
+
+@pytest.mark.asyncio
+async def test_the_guest_is_cut_off_for_services_and_checks_and_restored_after(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "COMMAND_TMPDIR", str(tmp_path / "absent"))
+    runtime_env, log = _fake_guest(tmp_path)
+    manifest = _manifest([{"id": "check", "argv": ["bash", "-c", f"echo check >> {log}"]},
+                          {"id": "failing", "argv": ["false"]}],
+                         install=[{"id": "install", "argv": ["bash", "-c", f"echo install >> {log}"]}])
+    report = await _run_manifest_commands(manifest, **_dirs(tmp_path), install=True, runtime_env=runtime_env)
+    assert [r.status for r in report.results if r.id in {"check", "failing"}] == ["pass", "fail"]
+    assert log.read_text().splitlines() == [
+        "install", "cut -p 2299 root@127.0.0.1 sh -s", "check", "restore -p 2299 root@127.0.0.1 sh -s"]
+
+
+@pytest.mark.asyncio
+async def test_a_guest_that_cannot_be_cut_off_runs_no_check(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "COMMAND_TMPDIR", str(tmp_path / "absent"))
+    runtime_env, log = _fake_guest(tmp_path, cut_exit=3)
+    manifest = _manifest([{"id": "check", "argv": ["bash", "-c", f"echo check >> {log}"]}],
+                         install=[{"id": "install", "argv": ["true"]}])
+    with pytest.raises(RuntimeError, match="could not be cut off from the network"):
+        await _run_manifest_commands(manifest, **_dirs(tmp_path), install=True, runtime_env=runtime_env)
+    assert [line.split()[0] for line in log.read_text().splitlines()] == ["cut", "restore"]
+
+
+@pytest.mark.asyncio
+async def test_a_consumer_or_performer_never_touches_a_guest(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "COMMAND_TMPDIR", str(tmp_path / "absent"))
+    runtime_env, log = _fake_guest(tmp_path)
+    manifest = _manifest([{"id": "check", "argv": ["true"]}], install=[{"id": "install", "argv": ["true"]}])
+    consumer, performer = tmp_path / "consumer", tmp_path / "performer"
+    consumer.mkdir()
+    performer.mkdir()
+    await _run_manifest_commands(manifest, **_dirs(consumer), install=False, runtime_env=runtime_env)
+    await _run_manifest_commands(manifest, **_dirs(performer), install=True)
+    assert not log.exists()
+
+
+def _stub_firewall(tmp_path, *, docker_user=True, fail_new_chain=False):
+    """iptables and ip6tables that log their arguments; the guest's own tools are proven on the real guest image."""
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    calls = tmp_path / "calls"
+    for name in ("iptables", "ip6tables"):
+        (stubs / name).write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            echo "{name} $*" >> {calls}
+            case "$*" in
+              "-D "*) exit 1 ;;
+              "-n -L DOCKER-USER") exit {0 if docker_user else 1} ;;
+              "-N "*) exit {1 if fail_new_chain else 0} ;;
+            esac
+            """))
+        (stubs / name).chmod(0o755)
+    return {"PATH": f"{stubs}:/usr/bin:/bin"}, calls
+
+
+@pytest.mark.parametrize("docker_user", [True, False])
+def test_the_guest_cut_inserts_its_chain_for_the_guest_and_its_containers(tmp_path, docker_user):
+    env, calls = _stub_firewall(tmp_path, docker_user=docker_user)
+    result = subprocess.run(["sh", "-s"], input=offline_phase.GUEST_CUT, text=True, env=env, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    inserted = [line for line in calls.read_text().splitlines() if " -I " in line]
+    forward = "DOCKER-USER" if docker_user else "FORWARD"
+    assert inserted == [f"{tool} -I {chain} 1 -j COORDINARE-OFFLINE"
+                        for tool in ("iptables", "ip6tables") for chain in ("OUTPUT", forward)]
+
+
+def test_the_guest_cut_fails_when_a_rule_cannot_be_added(tmp_path):
+    env, _ = _stub_firewall(tmp_path, fail_new_chain=True)
+    result = subprocess.run(["sh", "-s"], input=offline_phase.GUEST_CUT, text=True, env=env, capture_output=True)
+    assert result.returncode != 0
+
+
+def test_the_guidance_says_check_containers_have_no_network():
+    from coordinare.services import environment_capabilities
+
+    source = __import__("inspect").getsource(environment_capabilities)
+    assert "a check must never download or pull an image" in source
