@@ -8,6 +8,10 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 from coordinare_service_inference.environment.guest_selection import guest_for
 from coordinare_service_inference.environment.models import ExecutionCapabilities
+from coordinare_service_inference.environment.runner import (
+    HEALTH_RETRY_SECONDS,
+    HEALTH_STABLE_PASSES,
+)
 from coordinare_service_inference.environment.runtime import RuntimeIdentity, RuntimePolicy
 from coordinare_service_inference.environment.runtime_guest import foreign_platforms, guest_cpus
 from coordinare_service_inference.environment.system_packages import (
@@ -111,6 +115,10 @@ SERVICE_START_GUIDANCE = (
     "against it, or docker exec into its container once that container is running), never only until a TCP port "
     "accepts, since a port can accept before the service exists or can serve. One-time setup that needs the running "
     "service, such as creating databases or extensions, belongs in health after readiness is confirmed. "
+    # dettmore-golden-002: health passed against a database image's temporary init server, then met its shutdown.
+    f"The runtime runs health again until it passes {HEALTH_STABLE_PASSES} times in a row, "
+    f"{HEALTH_RETRY_SECONDS:.0f} seconds apart, so a service that restarts while it initialises is not judged ready "
+    "too early. Health must therefore be safe to repeat: setup in it must succeed when it is already done. "
     # Dettmore e2e-79: a health loop sent every probe's errors to /dev/null and failed with only "not ready", so its
     # repair could not tell a missing client from an unreachable forward.
     "Keep each probe's error output: a wait loop that discards stderr fails with no cause. Let the last attempt's "

@@ -17,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 from agent.performer.tests.source_contract_fixture import current_manifest_fixture
-from coordinare_service_inference.environment import runtime_execution, runtime_supervisor
+from coordinare_service_inference.environment import runner, runtime_execution, runtime_supervisor
 from coordinare_service_inference.environment.runner import run_manifest
 from coordinare_service_inference.environment.runtime import RuntimeArtifactReceipt
 from coordinare_service_inference.environment.runtime_bundle import RuntimeBundleInputs
@@ -164,7 +164,13 @@ async def exercise(tmp_path, monkeypatch, *, install, health_fails, never_ready=
     if install and not health_fails:
         expected.append('seal-boundary')
     expected.append('runtime-close')
-    assert events.read_text().splitlines() == expected
+    # Health is re-run until it passes HEALTH_STABLE_PASSES times in a row (runner._stable_health); a failing one is
+    # retried within its window. Consecutive runs are one lifecycle step here.
+    lines = events.read_text().splitlines()
+    health_runs = lines.count('health')
+    assert health_runs > 1 if health_fails else health_runs == runner.HEALTH_STABLE_PASSES
+    assert [line for index, line in enumerate(lines)
+            if not (line == 'health' and index and lines[index - 1] == 'health')] == expected
     assert report.passed is not health_fails
     assert report.runtime_cleanup is True
     assert next(x for x in report.results if x.id == 'check-probe').status == ('not_run' if health_fails else 'pass')

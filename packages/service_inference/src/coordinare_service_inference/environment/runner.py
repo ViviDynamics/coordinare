@@ -962,6 +962,52 @@ async def _commands(
             del pending[command.id]
 
 
+# dettmore-golden-002: the database image started a temporary server to initialise itself, stopped it and started the
+# real one. The health command passed against the temporary server and its next query met the shutdown ("the database
+# system is shutting down"), so the service failed in the clean consumer though nothing was wrong with it. Many service
+# images initialise this way, and an author cannot be expected to know which. Health is therefore judged by the runtime,
+# not by one run: it is re-run until it passes HEALTH_STABLE_PASSES times in a row, HEALTH_RETRY_SECONDS apart. A
+# failing run is retried for up to HEALTH_RETRY_WINDOW_SECONDS (or its own timeout, if shorter), so a health command
+# without a wait loop of its own still sees a slow service come up, while a broken one fails within a minute rather
+# than at its timeout. Once it has passed, the confirming runs are bounded only by the session deadline.
+HEALTH_STABLE_PASSES = 3
+HEALTH_RETRY_SECONDS = 2.0
+HEALTH_RETRY_WINDOW_SECONDS = 60.0
+
+
+async def _stable_health(command: Command, *, budget: float | None = None, **execute: Any) -> CheckResult:
+    """``command`` run until it passes HEALTH_STABLE_PASSES times in a row; the last run's result, with a note."""
+    started = time.monotonic()
+    retry_until = started + min(command.timeout_seconds, HEALTH_RETRY_WINDOW_SECONDS)
+    runs = passes = 0
+    while True:
+        result = await _execute(command, budget=budget, **execute)
+        runs += 1
+        passes = passes + 1 if result.status == "pass" else 0
+        # Only a completed run says anything about the service: a timeout, a deadline or an unmet prerequisite ends it.
+        if passes >= HEALTH_STABLE_PASSES or result.status not in {"pass", "fail"}:
+            break
+        now = time.monotonic()
+        if (not passes and now + HEALTH_RETRY_SECONDS >= retry_until) or (
+                budget is not None and now + HEALTH_RETRY_SECONDS >= budget):
+            break
+        await asyncio.sleep(HEALTH_RETRY_SECONDS)
+    elapsed = time.monotonic() - started
+    # The note follows the last run's own output, which stays first (a service's logs are appended after both).
+    note = ""
+    if result.status == "pass" and passes < HEALTH_STABLE_PASSES:
+        result.status = "indeterminate"
+        note = (f"health passed {passes} of the {HEALTH_STABLE_PASSES} runs in a row it needs before the session "
+                "deadline")
+    elif result.status == "fail" and runs > 1:
+        note = (f"health still failing after {runs} runs over {elapsed:.0f} s (the output above is the last run's); a "
+                f"health command must pass {HEALTH_STABLE_PASSES} runs in a row, {HEALTH_RETRY_SECONDS:.0f} s apart")
+    if note:
+        result.output = result.output + ("\n" if result.output and not result.output.endswith("\n") else "") + note + "\n"
+    result.duration_seconds = elapsed
+    return result
+
+
 @contextlib.asynccontextmanager
 async def manifest_services(
     manifest: EnvironmentManifest,
@@ -1012,7 +1058,7 @@ async def manifest_services(
                     continue
                 if healthy:
                     previous_processes = len(processes)
-                    result = await _execute(
+                    result = await (_stable_health if command is service.health else _execute)(
                         command,
                         roots=roots,
                         env=env,
