@@ -176,3 +176,40 @@ async def test_a_performer_install_keeps_the_network_for_its_checks(tmp_path, mo
                          install=[{"id": "noop", "argv": ["true"]}])
     report = await _run_manifest_commands(manifest, **_dirs(tmp_path), install=True)
     assert report.passed, [(r.id, r.status, r.output) for r in report.results]
+
+
+@needs_namespaces
+@pytest.mark.asyncio
+async def test_a_connection_still_open_when_the_phase_ends_leaves_no_noise(tmp_path, monkeypatch, capfd):
+    """dettmore-golden-004: a half-closed guest connection was still pending when the phase ended; Python printed
+    "Task was destroyed but it is pending" into the output the host parses as the report, and the run held."""
+    monkeypatch.setattr(runner, "COMMAND_TMPDIR", str(tmp_path / "absent"))
+    held: list[socket.socket] = []
+    server = socket.create_server(("127.0.0.1", 0))
+    port = server.getsockname()[1]
+
+    async def hold_open():
+        loop = asyncio.get_running_loop()
+        server.setblocking(False)
+        while True:
+            connection, _ = await loop.sock_accept(server)
+            held.append(connection)  # never answered, never closed
+
+    # Each client sends and half-closes; the far end never closes, so the relay's return direction stays open. Enough
+    # of them that the phase's garbage collector runs while they are pending, as over a real run's guest connections.
+    client = ('import socket\nfor _ in range(400):\n'
+              f'    s = socket.create_connection(("127.0.0.1", {port})); s.sendall(b"x"); s.shutdown(socket.SHUT_WR)\n'
+              '    s.close()')
+    manifest = _manifest([{"id": "half-close", "argv": [sys.executable, "-c", client]}],
+                         install=[{"id": "noop", "argv": ["true"]}])
+    serving = asyncio.create_task(hold_open())
+    try:
+        report = await _run_manifest_commands(manifest, **_dirs(tmp_path), install=True, runtime_env={})
+    finally:
+        serving.cancel()
+        for connection in held:
+            connection.close()
+        server.close()
+    assert report.passed, [(r.id, r.status, r.output) for r in report.results]
+    err = capfd.readouterr().err
+    assert "Task was destroyed" not in err and "Exception ignored" not in err, err
