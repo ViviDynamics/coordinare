@@ -61,6 +61,15 @@ ACTIVATION_CONSEQUENCE = "declared activation path not created; "
 def command_tmpdir(env: dict[str, str]) -> None:
     if os.path.isdir(COMMAND_TMPDIR):
         env["TMPDIR"] = COMMAND_TMPDIR
+
+
+def ensure_home(env: Mapping[str, str]) -> None:
+    """dettmore-golden-001: the carrier account's HOME has no directory until a tool creates it. Installs did, so the
+    installer's RuboCop resolved Dir.home; the clean consumer runs no install, and it failed. Commands find their HOME,
+    as on any developer machine or CI runner."""
+    home = env.get("HOME")
+    if home and os.path.isabs(home):
+        os.makedirs(home, mode=0o700, exist_ok=True)
 _VALUE_REFERENCE = re.compile(r"\$\{(?P<environment>[A-Za-z_][A-Za-z0-9_]*)\}|\{(?P<root>cache|repo|scratch)\}")
 
 
@@ -1190,6 +1199,7 @@ async def _run_manifest_commands(
         preflight.execution_source_digest = execution_source_digest
         return preflight
     env = manifest_environment(manifest, **roots, secret_names=secret_names, runtime_env=runtime_env, credentials=credentials)
+    ensure_home(env)
     results: dict[str, CheckResult] = progress if progress is not None else {}
     digest = manifest.digest()
     consumer_repo = None
@@ -1212,6 +1222,14 @@ async def _run_manifest_commands(
         roots = {**roots, "repo": str(consumer_repo)}
         env = manifest_environment(manifest, **roots, secret_names=secret_names, runtime_env=runtime_env,
                                    credentials=credentials)
+        # dettmore-golden-001: what installs leave in HOME is not carried to the clean consumer, whose HOME starts
+        # empty. Services and checks get a fresh one here too, so a check relying on install state in HOME fails
+        # where a repair can still correct it. It goes with the repo copy. A performer's HOME is its own (git and
+        # gh state its checks may use), so it is kept, as its {repo} is.
+        if runtime_env is not None:
+            consumer_home = consumer_repo.parent / "home"
+            consumer_home.mkdir(mode=0o700)
+            env["HOME"] = str(consumer_home)
     # Dettmore e2e-83, e2e-92 and e2e-94: bundler wrote Gemfile.lock into {cache}, which the clean consumer mounts
     # read-only, after every installer check had passed. Services and checks see {cache} read-only here too.
     read_only = _read_only_tree(Path(cache)) if install and Path(cache).is_dir() else contextlib.nullcontext()
