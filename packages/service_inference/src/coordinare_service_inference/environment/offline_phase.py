@@ -4,7 +4,8 @@ dettmore-golden-001: a check fetched its advisory database over the network when
 and only the clean consumer, which has no network, found it, after the disk was sealed, where no repair could reach
 it. The same holds for any tool in any stack that downloads at use time. So in a private runtime's installer, services
 and checks run in a child process with its own user and network namespace: only loopback is up there, and nothing
-leaves the carrier, exactly as in the consumer's carrier. Installs keep the network.
+leaves the carrier, exactly as in the consumer's carrier. The guest is cut off for the phase too (guest_offline).
+Installs keep the network.
 
 What the carrier listens on over loopback when the phase starts (the guest's control port and its forwarded endpoints)
 stays reachable: each such port is relayed through a Unix socket in a private directory, the one path between the two
@@ -26,13 +27,14 @@ import socket
 import struct
 import sys
 import tempfile
+import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .models import CheckResult, EnvironmentManifest, VerificationReport
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 
 _SIOCGIFFLAGS = 0x8913
 _SIOCSIFFLAGS = 0x8914
@@ -177,6 +179,83 @@ def isolate() -> None:
         request = struct.pack("16sH22x", b"lo", 0)
         flags = struct.unpack("16sH22x", fcntl.ioctl(probe, _SIOCGIFFLAGS, request))[1]
         fcntl.ioctl(probe, _SIOCSIFFLAGS, struct.pack("16sH22x", b"lo", flags | _IFF_UP))
+
+
+# The guest's own network. The child's namespace cuts the carrier, but a check's container runs in the guest, whose
+# QEMU user network still reaches out during installation (the consumer's has restrict=on). So for the same phase the
+# guest refuses every new connection leaving through its network devices, in both address families and for its
+# containers (Docker's DOCKER-USER chain, evaluated before Docker's own forwarding rules). Only replies to connections
+# made into the guest (the control link, forwarded endpoints) still leave. Containers still reach each other over the
+# guest's bridges. A connection is refused at once, so a check that downloads fails fast rather than at its timeout.
+GUEST_NETWORK_SECONDS = 60.0
+_GUEST_CHAIN = "COORDINARE-OFFLINE"
+GUEST_RESTORE = f"""
+for t in iptables ip6tables; do
+  for chain in OUTPUT DOCKER-USER FORWARD; do
+    while $t -D "$chain" -j {_GUEST_CHAIN} 2>/dev/null; do :; done
+  done
+  $t -F {_GUEST_CHAIN} 2>/dev/null || true
+  $t -X {_GUEST_CHAIN} 2>/dev/null || true
+done
+"""
+GUEST_CUT = GUEST_RESTORE + f"""
+set -eu
+uplinks=$(for i in /sys/class/net/*; do if [ -e "$i/device" ]; then basename "$i"; fi; done)
+for t in iptables ip6tables; do
+  $t -N {_GUEST_CHAIN}
+  for dev in $uplinks; do
+    $t -A {_GUEST_CHAIN} -o "$dev" -m conntrack --ctstate ESTABLISHED,RELATED --ctdir REPLY -j RETURN
+    $t -A {_GUEST_CHAIN} -o "$dev" -p tcp -j REJECT --reject-with tcp-reset
+    $t -A {_GUEST_CHAIN} -o "$dev" -j REJECT
+  done
+  $t -I OUTPUT 1 -j {_GUEST_CHAIN}
+  if $t -n -L DOCKER-USER >/dev/null 2>&1; then $t -I DOCKER-USER 1 -j {_GUEST_CHAIN}
+  else $t -I FORWARD 1 -j {_GUEST_CHAIN}; fi
+done
+"""
+
+
+def _guest_shell(runtime_env: Mapping[str, str]) -> list[str] | None:
+    """The command that runs a script in a private runtime's guest, over the lease's own ssh; None without a guest."""
+    endpoint = urllib.parse.urlsplit(runtime_env.get("DOCKER_HOST", ""))
+    wrapper = Path(runtime_env.get("COORDINARE_ENV_RUNTIME_BIN", "")) / "ssh"
+    if endpoint.scheme != "ssh" or not endpoint.hostname or not runtime_env.get("COORDINARE_ENV_RUNTIME_BIN") or (
+            not os.access(wrapper, os.X_OK)):
+        return None
+    port = ["-p", str(endpoint.port)] if endpoint.port else []
+    return [str(wrapper), *port, f"{endpoint.username or 'root'}@{endpoint.hostname}", "sh -s"]
+
+
+async def _in_guest(shell: list[str], script: str) -> tuple[int | None, str]:
+    process = await asyncio.create_subprocess_exec(*shell, stdin=asyncio.subprocess.PIPE,
+                                                   stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+    try:
+        output, _ = await asyncio.wait_for(process.communicate(script.encode()), GUEST_NETWORK_SECONDS)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
+        await process.wait()
+        return None, "timed out"
+    return process.returncode, output.decode(errors="replace")
+
+
+@contextlib.asynccontextmanager
+async def guest_offline(runtime_env: Mapping[str, str] | None) -> AsyncIterator[None]:
+    """The private runtime guest without network for the phase; nothing outside a guest. Fails closed: a guest that
+    cannot be cut off raises, so no check runs with a network the clean consumer will not have."""
+    shell = _guest_shell(runtime_env) if runtime_env is not None else None
+    if shell is None:
+        yield
+        return
+    code, output = await _in_guest(shell, GUEST_CUT)
+    try:
+        if code != 0:
+            raise RuntimeError(f"the private runtime guest could not be cut off from the network for services and "
+                               f"checks (exit {code}): {output.strip()[-2000:]}")
+        yield
+    finally:
+        # Installs after a repair, and a trial, need the network back; a guest already gone has nothing to restore.
+        await _in_guest(shell, GUEST_RESTORE)
 
 
 async def run_offline(
