@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any
 from .models import CheckResult, EnvironmentManifest, VerificationReport
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 
 _SIOCGIFFLAGS = 0x8913
 _SIOCSIFFLAGS = 0x8914
@@ -101,9 +101,39 @@ async def _splice(a: tuple[asyncio.StreamReader, asyncio.StreamWriter],
                 await writer.wait_closed()
 
 
-async def _outer_relays(ports: Iterable[tuple[str, int]], directory: Path) -> list[asyncio.Server]:
+class _Relays:
+    """Relay servers and their open connections. close() cancels and awaits every connection, so none is left for the
+    event loop's teardown (dettmore-golden-004: a half-closed guest connection, left pending, made Python print
+    "Task was destroyed but it is pending" into the output the host parses as the report, and the run held)."""
+
+    def __init__(self) -> None:
+        self.servers: list[asyncio.Server] = []
+        self.connections: set[asyncio.Task[Any]] = set()
+
+    def tracked(self, handler: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]],
+                ) -> Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]:
+        async def connection(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            task = asyncio.current_task()
+            assert task is not None
+            self.connections.add(task)
+            try:
+                await handler(reader, writer)
+            finally:
+                self.connections.discard(task)
+        return connection
+
+    async def close(self) -> None:
+        for server in self.servers:
+            server.close()
+        pending = list(self.connections)
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
+
+async def _outer_relays(ports: Iterable[tuple[str, int]], directory: Path) -> _Relays:
     """In the carrier's namespace: a Unix socket per loopback port, each connection spliced to that port."""
-    servers = []
+    relays = _Relays()
     for host, port in ports:
         async def connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, host: str = host,
                           port: int = port) -> None:
@@ -113,13 +143,14 @@ async def _outer_relays(ports: Iterable[tuple[str, int]], directory: Path) -> li
                 writer.close()
                 return
             await _splice((reader, writer), upstream)
-        servers.append(await asyncio.start_unix_server(connect, path=str(directory / _socket_name(host, port))))
-    return servers
+        relays.servers.append(await asyncio.start_unix_server(
+            relays.tracked(connect), path=str(directory / _socket_name(host, port))))
+    return relays
 
 
-async def _inner_relays(relays: Sequence[tuple[str, int, str]]) -> list[asyncio.Server]:
+async def _inner_relays(relays: Sequence[tuple[str, int, str]]) -> _Relays:
     """In the phase's namespace: the same loopback ports, each connection spliced to its Unix socket."""
-    servers = []
+    inner = _Relays()
     for host, port, path in relays:
         async def connect(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, path: str = path) -> None:
             try:
@@ -129,8 +160,8 @@ async def _inner_relays(relays: Sequence[tuple[str, int, str]]) -> list[asyncio.
                 return
             await _splice((reader, writer), upstream)
         with contextlib.suppress(OSError):  # an address family the namespace lacks
-            servers.append(await asyncio.start_server(connect, host, port))
-    return servers
+            inner.servers.append(await asyncio.start_server(inner.tracked(connect), host, port))
+    return inner
 
 
 def isolate() -> None:
@@ -160,12 +191,12 @@ async def run_offline(
     ``results`` receives each result as the child reports it, so a cancelled phase keeps what finished.
     """
     directory = Path(tempfile.mkdtemp(prefix="coordinare-offline-", dir=temporary_parent))
-    servers: list[asyncio.Server] = []
+    relays: _Relays | None = None
     process = None
     try:
         directory.chmod(0o700)
         ports = listening_ports()
-        servers = await _outer_relays(ports, directory)
+        relays = await _outer_relays(ports, directory)
         request = {
             "manifest": manifest.canonical_json(), "roots": roots, "env": env, "digest": digest,
             "results": {key: value.model_dump(mode="json") for key, value in results.items()},
@@ -211,8 +242,8 @@ async def run_offline(
                     process.kill()
         raise
     finally:
-        for server in servers:
-            server.close()
+        if relays is not None:
+            await relays.close()
         shutil.rmtree(directory, ignore_errors=True)
 
 
@@ -234,7 +265,7 @@ async def _child(request: dict[str, Any], emit: Callable[[dict[str, Any]], None]
     manifest = EnvironmentManifest.model_validate(json.loads(request["manifest"]))
     if manifest.digest() != request["digest"]:
         raise RuntimeError("the offline installer phase received a different manifest")
-    servers = await _inner_relays([(host, int(port), path) for host, port, path in request["relays"]])
+    relays = await _inner_relays([(host, int(port), path) for host, port, path in request["relays"]])
     task = asyncio.current_task()
     assert task is not None
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
@@ -251,8 +282,7 @@ async def _child(request: dict[str, Any], emit: Callable[[dict[str, Any]], None]
         emit({"report": report.model_dump(mode="json", exclude={"passed"})})  # recomputed by the parent, never sent
     finally:
         runner._READ_ONLY_ROOTS.reset(token)
-        for server in servers:
-            server.close()
+        await relays.close()
 
 
 def main() -> None:
