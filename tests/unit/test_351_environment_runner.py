@@ -773,7 +773,9 @@ async def test_a_failed_service_step_gets_the_log_its_start_command_writes(tmp_p
     report = await run_manifest(manifest, cache=tmp_path, repo=tmp_path, scratch=tmp_path)
     health = next(result for result in report.results if result.id == "health-mock")
     assert health.status == "fail"
-    assert health.output.startswith("mock not ready\n[tail of ") and "bind failed: port in use" in health.output
+    # The last health run's output, the runtime's note that it was retried (runner._stable_health), then the log.
+    assert health.output.startswith("mock not ready\nhealth still failing after ")
+    assert "\n[tail of " in health.output and "bind failed: port in use" in health.output
 
 
 @pytest.mark.asyncio

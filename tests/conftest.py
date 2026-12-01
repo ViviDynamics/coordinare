@@ -83,6 +83,15 @@ def require_docker(docker_available: bool) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _fast_health_retries(monkeypatch):
+    """Service health is re-run until stable (runner._stable_health); its pauses are shortened for the suite."""
+    from coordinare_service_inference.environment import runner
+
+    monkeypatch.setattr(runner, "HEALTH_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(runner, "HEALTH_RETRY_WINDOW_SECONDS", 0.5)
+
+
+@pytest.fixture(autouse=True)
 def _disable_stamina_retries():
     stamina.set_active(False)
     yield

@@ -170,3 +170,12 @@ def reviewed_environment_metadata():
             "environment_assessment": current_review_fixture(manifest, {"inventory_digest": "d" * 64, "capabilities_digest": "c" * 64, "schema_version": 1, "manifest_digest": manifest.digest(),
                 "source_commit": "a" * 40, "verdict": "accept", "rationale": "Inspected source",
                 "sources": ["tools.plan"], "inputs": dict(manifest.inputs), "policy_version": "351-v1"})}
+
+
+@pytest.fixture(autouse=True)
+def _fast_health_retries(monkeypatch):
+    """Service health is re-run until stable (runner._stable_health); its pauses are shortened for the suite."""
+    from coordinare_service_inference.environment import runner
+
+    monkeypatch.setattr(runner, "HEALTH_RETRY_SECONDS", 0.01)
+    monkeypatch.setattr(runner, "HEALTH_RETRY_WINDOW_SECONDS", 0.5)

@@ -127,7 +127,10 @@ async def test_readiness_precedes_verification_and_respects_mode(setup, monkeypa
     harness = Harness(cache, "install")
     result = await EnvBootstrapWorkflow().run(stand, score, toolkit(stand, score, harness))
     assert result.report["env_bootstrap_run"]["status"] == "complete"
-    assert order.read_text().splitlines() == ["readiness", "verify", "readiness", "verify"]
+    # Health runs until it passes HEALTH_STABLE_PASSES times in a row (runner._stable_health), before each verification.
+    from coordinare_service_inference.environment.runner import HEALTH_STABLE_PASSES
+
+    assert order.read_text().splitlines() == (["readiness"] * HEALTH_STABLE_PASSES + ["verify"]) * 2
     inference.assert_not_awaited()
 
 
