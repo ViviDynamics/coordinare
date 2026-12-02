@@ -98,6 +98,10 @@ class Many(Router):
         return {'shard_summary': {'criteria': [criterion(path, f'{path} detail {i}') for path in paths for i in range(6)],
                                   'cross_references': [], 'questions': []}}
 
+    def spine(self, messages, user):
+        # The root files establish nothing here, so every criterion comes from a shard.
+        return {'shard_summary': {'criteria': [], 'cross_references': [], 'questions': []}}
+
     def consolidation(self, messages, user):
         if self.garbled:
             return {'scope_consolidation': {'groups': 'not a list'}}

@@ -113,7 +113,8 @@ class ShardSummaryEnvelope(FindingEvidence):
 class ShardSummary(ShardSummaryProposal):
     """A completed shard, bound to the exact inputs its agent inspected."""
 
-    shard_id: str = Field(pattern=r'^shard-[0-9]{3}-[0-9a-f]{8}(?:\.r?[0-9]+)*$')
+    # "spine" is the root-level files' own shard, authored once (issue 376, entry-point scope design).
+    shard_id: str = Field(pattern=r'^(?:spine|shard-[0-9]{3}-[0-9a-f]{8})(?:\.r?[0-9]+)*$')
     inputs: dict[str, Digest]
 
 

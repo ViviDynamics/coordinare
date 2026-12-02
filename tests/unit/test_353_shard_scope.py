@@ -21,6 +21,7 @@ from coordinare.services.environment_shard_scope import (
     SHARD_AUTHOR_INSTRUCTIONS,
     SHARD_REVIEW_PREAMBLE,
     SHARD_REVISION_PREAMBLE,
+    SPINE_AUTHOR_INSTRUCTIONS,
     build_plan,
     combine_round,
     merge_summaries,
@@ -65,6 +66,7 @@ class Router:
         user = {**context.pop('_shared_context', {}), **context}
         role = ('consolidation' if CONSOLIDATION_INSTRUCTIONS in system else 'triage' if TRIAGE_INSTRUCTIONS in system
                 else 'author' if SHARD_AUTHOR_INSTRUCTIONS.split('. ', 1)[0] in system
+                else 'spine' if SPINE_AUTHOR_INSTRUCTIONS.split('. ', 1)[0] in system
                 else 'review' if SHARD_REVIEW_PREAMBLE.split('. ', 1)[0] in system
                 else 'merge' if MERGE_REVIEW_PREAMBLE.split('. ', 1)[0] in system
                 else 'revision' if SHARD_REVISION_PREAMBLE in system else '?')
@@ -92,8 +94,15 @@ class Router:
             self.invalid_author -= 1
             return {'shard_summary': {'criteria': 'not a list'}}
         first = shard.paths[0]
-        return {'shard_summary': {'criteria': [criterion(first, first), criterion('README.md', 'root make test')],
+        return {'shard_summary': {'criteria': [criterion(first, first)],
                                   'cross_references': [], 'questions': [AUTHOR_ONLY]}}
+
+    def spine(self, messages, user):
+        # The root files' own obligations are authored once, by the spine agent (monorepo-scope-003).
+        if len(messages) == 2:
+            return {'tool': 'read_files', 'paths': list(self.plan.spine)}
+        return {'shard_summary': {'criteria': [criterion('README.md', 'root make test')],
+                                  'cross_references': [], 'questions': []}}
 
     def review(self, messages, user):
         self.reviews += 1
@@ -141,11 +150,12 @@ async def test_sharded_scope_accepts_one_definition_and_one_ledger():
     assert budget.scope_phase == 'accepted' and len(contract.finding_ledger.reviews) == 1
     cited = {path for c in contract.definition.criteria for path in c.sources}
     assert {shard.paths[0] for shard in PLAN.shards} <= cited
-    # The root obligation every shard reported merges into one criterion.
+    # The root obligation is authored once, by the spine agent.
     assert sum(c.description == 'Obligation root make test' for c in contract.definition.criteria) == 1
     assert budget.shard_agents >= 2 * len(PLAN.shards) and budget.schema_repairs == 0
-    # Only each author's own read_files request is charged; the daemon's pre-reads and spine count as verification.
-    assert budget.reads == sum(min(8, len(shard.paths)) for shard in PLAN.shards)
+    # Only each author's own read_files request is charged (the spine agent's included); the daemon's pre-reads and
+    # spine count as verification.
+    assert budget.reads == sum(min(8, len(shard.paths)) for shard in PLAN.shards) + len(PLAN.spine)
     assert budget.verification_reads >= sum(len(shard.paths) for shard in PLAN.shards) + len(PLAN.spine)
 
 

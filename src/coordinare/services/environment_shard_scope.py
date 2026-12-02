@@ -150,12 +150,8 @@ MERGE_OWNER = 'merge'
 MIN_SPLIT = 2
 MAX_CRITERION_SOURCES = 32
 
-SHARD_AUTHOR_INSTRUCTIONS = (
-    'You author source-defined obligations for ONE shard of a repository too large for one conversation. '
-    'Your shard is exactly the files in shard_files (paths and sizes); other agents handle the rest of the repository, '
-    'and spine_evidence holds shared root-level files. shard_evidence already holds the content of every shard file: '
-    'judge it directly, without reading it again. Report every obligation of the whole documented '
-    'development/test environment that evidence in your shard or the spine establishes. Each criterion needs exact '
+_SHARD_CRITERION_RULES = (
+    'Each criterion needs exact '
     'inspected source paths, description, applicability (required, not_applicable or unknown), cited rationale, '
     'observable usability and generic runtime_needs. Do not generate commands or choose a runtime implementation. '
     'Daemon assigns criterion IDs; do not supply them. When your files depend on files outside your shard, list their '
@@ -164,6 +160,38 @@ SHARD_AUTHOR_INSTRUCTIONS = (
     'Return {"shard_summary":{"criteria":[...],"cross_references":[...],"questions":[...]}}. '
     + GRANULARITY_GUIDANCE
 )
+# monorepo-scope-003: every shard agent was told to report what "your shard or the spine" establishes, so 32 shards each
+# restated the root files' obligations (222 of 668 criteria cited only root files). The root files are now authored
+# once, by their own agent, and are context only for every other shard.
+SHARD_AUTHOR_INSTRUCTIONS = (
+    'You author source-defined obligations for ONE shard of a repository too large for one conversation. '
+    'Your shard is exactly the files in shard_files (paths and sizes); other agents handle the rest of the repository, '
+    'and spine_evidence holds shared root-level files. shard_evidence already holds the content of every shard file: '
+    'judge it directly, without reading it again. Report every obligation of the whole documented '
+    'development/test environment that evidence in your shard establishes. spine_evidence is context for '
+    'understanding your files: another agent authors what the root-level files establish on their own, so every '
+    'criterion you report must cite at least one source that is not in spine_evidence. '
+    + _SHARD_CRITERION_RULES
+)
+SPINE_SHARD_ID = 'spine'
+
+
+def is_spine_shard(shard_id: str) -> bool:
+    """The root-level files' own shard, or a part of it after an overflow split."""
+    return shard_id == SPINE_SHARD_ID or shard_id.startswith(SPINE_SHARD_ID + '.')
+
+
+SPINE_AUTHOR_INSTRUCTIONS = (
+    'You author source-defined obligations from the shared root-level files of a repository too large for one '
+    'conversation. Your files are exactly those in shard_files, whose content spine_evidence already holds: judge '
+    'it directly, without reading it again. Other agents author what files in subdirectories establish and see your '
+    'files only as context. Report every obligation of the whole documented development/test environment that the '
+    'root-level files establish. '
+    + _SHARD_CRITERION_RULES
+)
+SPINE_ONLY_GUIDANCE = (
+    'This criterion cites only shared root-level files from spine_evidence, which another agent authors. Cite at '
+    'least one file of your own shard that establishes it, or remove it; keep your other criteria unchanged.')
 CONSOLIDATION_THRESHOLD = 40
 CONSOLIDATION_CHUNK = 25
 EVIDENCE_FIRST_ERROR: dict[str, Any] = {
@@ -745,11 +773,13 @@ class ShardedScope:
     async def author_shard(self, shard: Shard) -> ShardSummary:
         inspection = self.view(shard.paths, name='scope_shard_author')
         spine = self.admit_spine(inspection)
-        instructions = SHARD_AUTHOR_INSTRUCTIONS
+        instructions = SPINE_AUTHOR_INSTRUCTIONS if is_spine_shard(shard.id) else SHARD_AUTHOR_INSTRUCTIONS
         if inspection.budget is not None and inspection.budget.agent_context is not None:
             instructions = instructions.replace(
                 'shard_evidence already holds the content of every shard file: judge it directly, without reading it again.',
-                'shard_evidence indexes every shard file; read its content_ref source pages through review_evidence.')
+                'shard_evidence indexes every shard file; read its content_ref source pages through review_evidence.',
+            ).replace('whose content spine_evidence already holds: judge it directly, without reading it again.',
+                      'which spine_evidence indexes; read their content_ref source pages through review_evidence.')
         # Every named file is read by the daemon for the author: none can be skipped, and no call is spent reading it.
         # Daemon-selected, so counted with verification rather than against the model's read cap or allowance.
         evidence: list[dict[str, str]] = []
@@ -790,9 +820,14 @@ class ShardedScope:
     def _validate_summary(self, data: dict[str, Any], *, inspection: SourceInspection, shard: Shard) -> ShardSummary:
         proposal = ShardSummaryEnvelope.model_validate(data).shard_summary
         errors = []
+        spine = set(self.plan.spine)
         for index, criterion in enumerate(proposal.criteria):
-            errors.extend(_criterion_citation_errors(criterion.sources, inspection.inputs,
-                ('shard_summary', 'criteria', str(index), 'sources'), budget=inspection.budget))
+            location = ('shard_summary', 'criteria', str(index), 'sources')
+            errors.extend(_criterion_citation_errors(criterion.sources, inspection.inputs, location,
+                                                     budget=inspection.budget))
+            if not is_spine_shard(shard.id) and criterion.sources and set(criterion.sources) <= spine:
+                errors.append({'code': 'shard_criterion_spine_only', 'location': list(location),
+                               'guidance': SPINE_ONLY_GUIDANCE})
         if errors:
             raise _ResponseReferenceError(errors)
         # Cross references are navigation hints: a path outside the pinned inventory is dropped, not corrected.
@@ -807,6 +842,9 @@ class ShardedScope:
         done = {key: ShardSummary.model_validate(value) for key, value in saved.get('summaries', {}).items()}
         sides = await self.triage()
         authored = list(self.plan_work(sides).shards)
+        if self.plan.spine:
+            # The root-level files' own obligations, authored once (see SHARD_AUTHOR_INSTRUCTIONS).
+            authored.insert(0, Shard(id=SPINE_SHARD_ID, paths=self.plan.spine, readable_bytes=0, depth=0))
         self._persist(authored=sorted(shard.id for shard in authored))
         unfinished = [shard for shard in authored if shard.id not in done]
         summaries = [*done.values(), *await run_pool(unfinished, self.author_shard, budget=budget,
