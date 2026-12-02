@@ -27,8 +27,9 @@ if TYPE_CHECKING:
 SCOPE_AUTHOR_PROTOCOL = 4
 SCOPE_POLICY_VERSION = '353-scope-v1'
 # The scope rules a journal's scope was authored and accepted under. Rules 2 (2026-11-09) limit test and build
-# operations to sampled configuration proof, so a scope accepted under rules 1 is not offered for reuse.
-SCOPE_RULES = 2
+# operations to sampled configuration proof, so a scope accepted under rules 1 is not offered for reuse. Rules 3
+# (2026-12-02, issue 376 entry-point scope) scope a repository with entry points to its declared operations.
+SCOPE_RULES = 3
 # The earlier acceptance's reader digests, kept with the shard progress; each stands only for the digest it read.
 REUSED_REVIEWER_INPUTS = 'reused_reviewer_inputs'
 

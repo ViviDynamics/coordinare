@@ -18,9 +18,13 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Unpack
 from coordinare_service_inference.environment.findings import FindingLedger
 from coordinare_service_inference.environment.inventory import InventoryEntry
 from coordinare_service_inference.environment.scope import (
+    DECLARED_OPERATIONS_SCOPE,
     MAX_SCOPE_CRITERIA,
+    WHOLE_ENVIRONMENT_SCOPE,
     ConsolidationGroup,
     ConsolidationRecord,
+    DeclaredOperation,
+    OperationInventoryEnvelope,
     ScopeAssessmentEnvelope,
     ScopeAssessmentProposal,
     ScopeConsolidationEnvelope,
@@ -34,6 +38,7 @@ from coordinare_service_inference.environment.scope import (
     canonical,
     criterion_id,
     normalize_source_assessment,
+    operation_id,
 )
 from coordinare_service_inference.environment.scope_revision import (
     ScopeRevisionEnvelope,
@@ -108,11 +113,13 @@ from coordinare.services.environment_shard_triage import (
     LISTING_OVERHEAD,
     TRIAGE_INSTRUCTIONS,
     TRIAGE_SIDES,
+    entry_point_files,
     exclusions,
     listing_payload,
     listing_shards,
     merge_side,
     named_files,
+    operation_files,
     unread_unsure,
     validate_triage,
 )
@@ -146,6 +153,7 @@ AGENT_RESTARTS = 1
 # Holds a native shard author is started again for, once, as a new session with its own allowances.
 SHARD_AUTHOR_RESTARTABLE = frozenset({'agent_evidence_call_limit'})
 SPINE_FRACTION = 4
+MAX_FOLLOW_UP_ROUNDS = 2
 MERGE_OWNER = 'merge'
 MIN_SPLIT = 2
 MAX_CRITERION_SOURCES = 32
@@ -189,6 +197,34 @@ SPINE_AUTHOR_INSTRUCTIONS = (
     'root-level files establish. '
     + _SHARD_CRITERION_RULES
 )
+INVENTORY_INSTRUCTIONS = (
+    'You list the development and test operations ONE entry-point file of a repository declares: each CI job, each '
+    'task-runner target, each setup, build or test command its documentation tells people to run. file_evidence '
+    'holds the file (its content, or content_ref source pages to read through review_evidence); spine_evidence holds '
+    'shared root-level files as context. For each operation give its name exactly as the file writes it, where it is '
+    'declared (location), what it runs (runs), the repository files or directories it invokes or reads (references, '
+    'exact paths only, never guessed), and a decision. in_scope means a developer or CI runs it to install, build, '
+    'test or serve the project locally. excluded needs one reason: hardware_or_operating_system (needs hardware or '
+    'an operating system other than a Linux container host), remote_service_or_secret (needs a remote service, '
+    'account or secret), publish_or_deploy (publishes, releases or deploys), or scheduled_maintenance (housekeeping '
+    'on a schedule, not a development or test operation). An in-scope operation has no reason. Give a short cited '
+    'rationale for each decision. An empty list is valid when the file declares no operations. '
+    'Return {"operation_inventory":{"operations":[{"name":...,"location":...,"runs":...,"decision":...,"reason":...,'
+    '"rationale":...,"references":[...]}]}}. '
+)
+DECLARED_AUTHOR_NOTE = (
+    ' declared_operations lists what the repository\'s entry points declare a person or CI runs, each in_scope or '
+    'excluded with a reason. Author the obligations the in_scope operations need (tools, dependency sets, services '
+    'and the operations themselves with their observable results); author none for excluded operations. ')
+DECLARED_REVIEW_NOTE = (
+    ' Scope is the declared development and test operations: declared_operations lists every operation the '
+    'repository\'s entry points declare, in_scope or excluded with a reason. Judge coverage operation by operation. '
+    'An in_scope operation no criterion serves is a coverage finding (gap_kind missing_obligation) that names the '
+    'operation and cites its entry-point file. An excluded operation whose reason does not hold is a coverage finding '
+    'too. Do not ask for obligations of excluded operations. ')
+SHARD_DECLARED_NOTE = (
+    ' declared_operations is context: the merge reviewer judges coverage operation by operation. Judge your shard\'s '
+    'criteria as usual, and ask for no obligations of excluded operations. ')
 SPINE_ONLY_GUIDANCE = (
     'This criterion cites only shared root-level files from spine_evidence, which another agent authors. Cite at '
     'least one file of your own shard that establishes it, or remove it; keep your other criteria unchanged.')
@@ -225,6 +261,13 @@ def resolved_elsewhere(ledger: FindingLedger | None, owned: Collection[str], pat
             for record in ledger.records
             if record.id not in owned and record.id in latest and latest[record.id].status == 'resolved'
             and cited & set(record.proposal.sources)][:MAX_RESOLVED_SHOWN]
+
+
+def compact_operations(operations: Mapping[str, Sequence[DeclaredOperation]]) -> list[dict[str, Any]]:
+    """What an author needs of each declared operation: which file declares it, its name and the decision."""
+    return [{'id': operation.id, 'source': operation.source, 'name': operation.name, 'decision': operation.decision,
+             **({'reason': operation.reason} if operation.reason else {})}
+            for items in operations.values() for operation in items]
 
 
 def agent_context(shared: Mapping[str, Any], own: Mapping[str, Any]) -> str:
@@ -358,7 +401,7 @@ def finding_owner(record: FindingRecord, definition: ScopeDefinition, plan: Shar
 
 
 Envelope = Literal['shard_summary', 'scope_assessment', 'scope_revision', 'listing_triage', 'scope_consolidation',
-                   'shard_checks', 'assessment']
+                   'shard_checks', 'assessment', 'operation_inventory']
 _CORRECTABLE = frozenset({'invalid_json_envelope', 'duplicate_json_key', 'unsupported_envelope',
                           'invalid_tool_arguments', 'scope_citations_invalid'})
 
@@ -608,6 +651,7 @@ class ShardedScope:
     concurrency: int
     spine_files: dict[str, str] = field(default_factory=dict)
     _work: ShardPlan | None = None
+    _operations: dict[str, list[DeclaredOperation]] = field(default_factory=dict)
 
     @property
     def budget(self) -> AttemptBudget:
@@ -682,9 +726,16 @@ class ShardedScope:
         excluded, records = exclusions(unread, spine=self.plan.spine, sides=sides)
         return records, unread_unsure(unread, read=set(inputs), excluded=excluded, sides=sides)
 
-    def plan_work(self, sides: Sequence[Mapping[str, TriageVerdict]]) -> ShardPlan:
-        """Shards over the named files only, so authoring and review scale with what defines the environment."""
+    def plan_work(self, sides: Sequence[Mapping[str, TriageVerdict]],
+                  operations: Mapping[str, Sequence[DeclaredOperation]] | None = None) -> ShardPlan:
+        """Shards over the named files only, so authoring and review scale with what defines the environment.
+
+        With declared operations (issue 376 entry-point scope), only the entry points and what their in-scope
+        operations reference are authored; other named files stay unread for reviewers.
+        """
         named = named_files(self.plan.owners, spine=self.plan.spine, sides=sides)
+        if operations:
+            named = operation_files(named, entry_points=operations, spine=self.plan.spine)
         entries = {path: self.entries[path] for path in named if path in self.entries}
         max_files = max(1, self.request.limits.max_reads // 2 - len(self.plan.spine))
         shards = plan_shards(entries, share=self.plan.share, spine=self.plan.spine,
@@ -700,7 +751,17 @@ class ShardedScope:
             return self._work
         if not (self.budget.scope_shards or {}).get('triage'):
             return self.plan
-        return self.plan_work(self.recorded_sides())
+        return self.plan_work(self.recorded_sides(), self.plan_operations())
+
+    def plan_operations(self) -> dict[str, list[DeclaredOperation]]:
+        """The declared operations the plan was built from: recorded during authoring, then held by the definition."""
+        recorded = self.recorded_operations()
+        if recorded or self.budget.scope_definition is None:
+            return recorded
+        grouped: dict[str, list[DeclaredOperation]] = {}
+        for operation in self.budget.scope_definition.operations:
+            grouped.setdefault(operation.source, []).append(operation)
+        return grouped
 
     async def triage_listing(self, item: tuple[str, Shard]) -> None:
         side, shard = item
@@ -723,6 +784,80 @@ class ShardedScope:
         side_record[shard.id] = {path: verdict.model_dump(mode='json') for path, verdict in verdicts.items()}
         triage[side] = side_record
         self._persist(triage=triage)
+        await self.budget.flush()
+
+    # ----- declared operations (issue 376 entry-point scope) -----
+
+    def requested_scope(self) -> str:
+        return str(DECLARED_OPERATIONS_SCOPE if self._operations else WHOLE_ENVIRONMENT_SCOPE)
+
+    def entry_points(self, sides: Sequence[Mapping[str, TriageVerdict]]) -> list[str]:
+        return entry_point_files({*self.plan.owners, *self.plan.spine}, sides=sides)
+
+    def recorded_operations(self) -> dict[str, list[DeclaredOperation]]:
+        saved = (self.budget.scope_shards or {}).get('operations', {})
+        return {path: [DeclaredOperation.model_validate(item) for item in items] for path, items in sorted(saved.items())}
+
+    async def inventory(self, sides: Sequence[Mapping[str, TriageVerdict]]) -> dict[str, list[DeclaredOperation]]:
+        """Each entry-point file's declared operations, one agent per file, persisted per file."""
+        saved = (self.budget.scope_shards or {}).get('operations', {})
+        work = [path for path in self.entry_points(sides) if path not in saved]
+
+        def whole(path: str, _overflow: ShardOverflowError) -> list[str]:
+            return [path]  # One file cannot be divided; an overflow ends the attempt as shard_context_limit.
+
+        await run_pool(work, self.inventory_file, budget=self.budget, split=whole, concurrency=self.concurrency)
+        return self.recorded_operations()
+
+    def _known_reference(self, path: str) -> str | None:
+        cleaned = path.strip().removeprefix('./').rstrip('/')
+        if not cleaned:
+            return None
+        if cleaned in self.entries or any(entry.startswith(cleaned + '/') for entry in self.entries):
+            return cleaned
+        return None
+
+    def _validate_inventory(self, data: dict[str, Any], *, path: str) -> list[DeclaredOperation]:
+        proposal = OperationInventoryEnvelope.model_validate(data).operation_inventory
+        operations: list[DeclaredOperation] = []
+        errors: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for index, item in enumerate(proposal.operations):
+            identifier = operation_id(path, item)
+            if identifier in seen:
+                errors.append({'code': 'operation_repeated', 'location': ['operation_inventory', 'operations', str(index)],
+                               'guidance': 'Each operation appears once; two entries share a name and location. '
+                                           'Merge them or give each its exact distinct location.'})
+                continue
+            seen.add(identifier)
+            # References are navigation hints: a path outside the pinned inventory is dropped, not corrected.
+            references = sorted({known for reference in item.references if (known := self._known_reference(reference))})
+            operations.append(DeclaredOperation(**item.model_dump(exclude={'references'}), references=references,
+                                                id=identifier, source=path))
+        if errors:
+            raise _ResponseReferenceError(errors)
+        return operations
+
+    async def inventory_file(self, path: str) -> None:
+        inspection = self.view([path], name='scope_operation_inventory')
+        spine = self.admit_spine(inspection)
+        evidence: list[dict[str, str]] = []
+        if path not in inspection.inputs:
+            batch = await inspection.read_files([path], navigation=True, verification=True)
+            evidence.extend(item for item in batch['files'] if 'error' not in item)
+        else:
+            evidence.extend(item for item in spine if item.get('path') == path)
+        messages = [{'role': 'system', 'content': source_navigation(inspection.budget) + INVENTORY_INSTRUCTIONS
+                     + source_tool_guidance(inspection.budget, PHASE_CONTRACT) + SHARED_CONTEXT_NOTE},
+                    {'role': 'user', 'content': agent_context(
+                        {'requested_scope': DECLARED_OPERATIONS_SCOPE,
+                         'spine_evidence': source_evidence_refs(inspection, spine)},
+                        {'entry_point': path, 'file_evidence': source_evidence_refs(inspection, evidence)})}]
+        operations: list[DeclaredOperation] = await self.agent_phase(inspection, messages, AgentTask(
+            'operation_inventory', partial(self._validate_inventory, path=path), instance_id=f'inventory:{path}'))
+        saved = dict((self.budget.scope_shards or {}).get('operations', {}))
+        saved[path] = [operation.model_dump(mode='json') for operation in operations]
+        self._persist(operations=saved)
         await self.budget.flush()
 
     # ----- consolidation -----
@@ -774,6 +909,8 @@ class ShardedScope:
         inspection = self.view(shard.paths, name='scope_shard_author')
         spine = self.admit_spine(inspection)
         instructions = SPINE_AUTHOR_INSTRUCTIONS if is_spine_shard(shard.id) else SHARD_AUTHOR_INSTRUCTIONS
+        if self._operations:
+            instructions += DECLARED_AUTHOR_NOTE
         if inspection.budget is not None and inspection.budget.agent_context is not None:
             instructions = instructions.replace(
                 'shard_evidence already holds the content of every shard file: judge it directly, without reading it again.',
@@ -791,11 +928,12 @@ class ShardedScope:
                      + source_tool_guidance(inspection.budget, PHASE_CONTRACT)
                      + SHARED_CONTEXT_NOTE},
                     {'role': 'user', 'content': agent_context(
-                        {'requested_scope': 'whole_documented_development_test_environment',
+                        {'requested_scope': self.requested_scope(),
                          'phase_contract': {'subject': 'source_obligations',
                                             'runtime_evidence': 'required_after_scope_acceptance',
                                             'readiness_authority': False},
-                         'spine_evidence': source_evidence_refs(inspection, spine)},
+                         'spine_evidence': source_evidence_refs(inspection, spine),
+                         **({'declared_operations': compact_operations(self._operations)} if self._operations else {})},
                         # The root listing is this agent's view, so it is not shared.
                         {'root_directory': inspection.list_directory(),
                          'shard': {'id': shard.id, 'files': len(shard.paths)}, 'shard_files': self.file_list(shard.paths),
@@ -841,7 +979,9 @@ class ShardedScope:
         saved = (budget.scope_shards or {}) if (budget.scope_shards or {}).get('plan_digest') == self.plan.digest() else {}
         done = {key: ShardSummary.model_validate(value) for key, value in saved.get('summaries', {}).items()}
         sides = await self.triage()
-        authored = list(self.plan_work(sides).shards)
+        # Entry points found: scope is the declared operations (issue 376 entry-point scope design).
+        self._operations = await self.inventory(sides) if self.entry_points(sides) else {}
+        authored = list(self.plan_work(sides, self._operations).shards)
         if self.plan.spine:
             # The root-level files' own obligations, authored once (see SHARD_AUTHOR_INSTRUCTIONS).
             authored.insert(0, Shard(id=SPINE_SHARD_ID, paths=self.plan.spine, readable_bytes=0, depth=0))
@@ -851,8 +991,10 @@ class ShardedScope:
                                                       split=self._split, concurrency=self.concurrency)]
         assigned: set[str] = set(saved.get('assigned', []))
         generation = int(saved.get('generation', 0))
-        # Each path is routed once, so following references always terminates; nothing is left unrouted.
-        while True:
+        # Each path is routed once, so following references always terminates. monorepo-scope-003 followed references
+        # for three rounds (100 shards) and ran out its attempt; what is left after the bound stays unread, listed
+        # to reviewers, who may require it read.
+        while generation < MAX_FOLLOW_UP_ROUNDS:
             read = {path for summary in summaries for path in summary.inputs}
             routed = set(assigned)
             follow = [shard for shard in route_cross_references(summaries, self.plan, read=read, assigned=routed,
@@ -874,9 +1016,12 @@ class ShardedScope:
         # A file read through a reference is no longer excluded, whatever triage said.
         try:
             excluded_areas, unsure_areas = self.unread_records(inputs)
+            declared = [operation for items in self._operations.values() for operation in items]
             definition = ScopeDefinition(source_commit=self.request.commit, inventory_digest=self.view(name='scope').inventory_digest,
                 inputs=inputs, criteria=[ScopeCriterion(**c.model_dump(), id=criterion_id(c)) for c in criteria],
-                exclusions=excluded_areas, unread_unsure=unsure_areas, consolidated=consolidated)
+                exclusions=excluded_areas, unread_unsure=unsure_areas, consolidated=consolidated,
+                operations=declared,
+                requested_scope=DECLARED_OPERATIONS_SCOPE if self._operations else WHOLE_ENVIRONMENT_SCOPE)
         except ValidationError:
             _fail('scope_size_limit')  # Never trimmed to fit: the definition, criteria and exclusions stay whole.
         budget.scope_definition = definition
@@ -909,9 +1054,13 @@ class ShardedScope:
         return [{'role': 'system', 'content': source_navigation(inspection.budget)
                  + source_tool_guidance(inspection.budget, preamble) + REVIEW_INSTRUCTIONS
                  + source_tool_guidance(inspection.budget, PHASE_CONTRACT)
-                 + SHARED_CONTEXT_NOTE + (RESOLVED_ELSEWHERE if resolved else '')},
+                 + SHARED_CONTEXT_NOTE + (RESOLVED_ELSEWHERE if resolved else '')
+                 + ((DECLARED_REVIEW_NOTE if preamble == MERGE_REVIEW_PREAMBLE else SHARD_DECLARED_NOTE)
+                    if definition.operations else '')},
                 {'role': 'user', 'content': agent_context(
-                    {'requested_scope': 'whole_documented_development_test_environment',
+                    {'requested_scope': definition.requested_scope,
+                     **({'declared_operations': [operation.model_dump(mode='json') for operation in definition.operations]}
+                        if definition.operations else {}),
                      'phase_contract': {'subject': 'source_obligations', 'runtime_evidence': 'required_after_scope_acceptance',
                                         'readiness_authority': False},
                      'scope_digest': definition.digest(),
@@ -1114,7 +1263,9 @@ class ShardedScope:
         messages = [{'role': 'system', 'content': source_navigation(inspection.budget) + SHARD_REVISION_PREAMBLE + REVISION_INSTRUCTIONS
                      + source_tool_guidance(inspection.budget, PHASE_CONTRACT) + SHARED_CONTEXT_NOTE},
                     {'role': 'user', 'content': agent_context(
-                        {'requested_scope': 'whole_documented_development_test_environment',
+                        {'requested_scope': base.requested_scope,
+                         **({'declared_operations': [operation.model_dump(mode='json') for operation in base.operations]}
+                            if base.operations else {}),
                          'inventory_digest': inspection.inventory_digest,
                          'scope_base_digest': base.digest(), 'criterion_index': [_compact(c) for c in base.criteria],
                          'spine_evidence': source_evidence_refs(inspection, spine)}, {'root_directory': inspection.list_directory(),

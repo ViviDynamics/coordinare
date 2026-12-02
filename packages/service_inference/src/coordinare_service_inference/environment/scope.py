@@ -126,7 +126,8 @@ class TriageVerdict(FindingEvidence):
     """A listing-only judgment on a directory (covering its descendants) or a file."""
 
     path: str = Field(min_length=1, max_length=1024)
-    verdict: Literal['environment', 'unrelated', 'unsure']
+    # entry_point (issue 376 entry-point scope): a file that declares operations a person or CI runs.
+    verdict: Literal['entry_point', 'environment', 'unrelated', 'unsure']
     rationale: str = Field(min_length=1, max_length=512)
 
 
@@ -169,9 +170,73 @@ class ConsolidationRecord(FindingEvidence):
     member_descriptions: list[str] = Field(default_factory=list, max_length=MAX_SCOPE_CRITERIA)
 
 
+# Issue 376 entry-point scope design: what a repository declares a person or CI runs, each operation in scope or
+# excluded by name with one of these reasons. Reviewers adjudicate every exclusion.
+OperationExclusionReason = Literal['hardware_or_operating_system', 'remote_service_or_secret', 'publish_or_deploy',
+                                   'scheduled_maintenance']
+MAX_FILE_OPERATIONS = 256
+MAX_DECLARED_OPERATIONS = 1024
+MAX_OPERATION_REFERENCES = 32
+WHOLE_ENVIRONMENT_SCOPE = 'whole_documented_development_test_environment'
+DECLARED_OPERATIONS_SCOPE = 'declared_development_test_operations'
+
+
+class DeclaredOperationProposal(FindingEvidence):
+    """One operation an entry-point file declares: a CI job, a task-runner target or a documented command."""
+
+    name: str = Field(min_length=1, max_length=256, description='The name the file gives it, exactly as written.')
+    location: str = Field(min_length=1, max_length=512, description='Where in the file it is declared.')
+    runs: str = Field(min_length=1, max_length=1024, description='What it runs, in one or two sentences.')
+    decision: Literal['in_scope', 'excluded']
+    reason: OperationExclusionReason | None = None
+    rationale: str = Field(min_length=1, max_length=1024)
+    references: list[str] = Field(default_factory=list, max_length=MAX_OPERATION_REFERENCES,
+                                  description='Repository files or directories this operation invokes or reads.')
+
+    @field_validator('name', 'location', 'runs', 'rationale')
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError('operation fields must be nonblank')
+        return value
+
+    @model_validator(mode='after')
+    def reason_matches_decision(self) -> Self:
+        if (self.decision == 'excluded') != (self.reason is not None):
+            raise PydanticCustomError('operation_reason_mismatch',
+                                      'an excluded operation needs a reason; an in-scope one has none')
+        return self
+
+
+class OperationInventory(FindingEvidence):
+    operations: list[DeclaredOperationProposal] = Field(max_length=MAX_FILE_OPERATIONS)
+
+
+class OperationInventoryEnvelope(FindingEvidence):
+    operation_inventory: OperationInventory
+
+
+def operation_id(source: str, operation: DeclaredOperationProposal) -> str:
+    return 'O' + hashlib.sha256(canonical([source, operation.name, operation.location])).hexdigest()[:16]
+
+
+class DeclaredOperation(DeclaredOperationProposal):
+    """A declared operation bound to its entry-point file; the daemon assigns its id."""
+
+    id: str = Field(pattern=r'^O[0-9a-f]{16}$')
+    source: str = Field(min_length=1, max_length=1024)
+
+    @model_validator(mode='after')
+    def daemon_identity(self) -> Self:
+        if self.id != operation_id(self.source, self):
+            raise ValueError('operation identity differs from its source, name and location')
+        return self
+
+
 class ScopeDefinition(FindingEvidence):
     schema_version: Literal[1] = 1
-    requested_scope: Literal['whole_documented_development_test_environment'] = 'whole_documented_development_test_environment'
+    requested_scope: Literal['whole_documented_development_test_environment',
+                             'declared_development_test_operations'] = 'whole_documented_development_test_environment'
     source_commit: Commit
     inventory_digest: Digest
     inputs: dict[str, Digest] = Field(min_length=1)
@@ -179,11 +244,13 @@ class ScopeDefinition(FindingEvidence):
     exclusions: list[ScopeExclusion] = Field(default_factory=list, max_length=MAX_SCOPE_EXCLUSIONS)
     unread_unsure: list[ScopeExclusion] = Field(default_factory=list, max_length=MAX_SCOPE_EXCLUSIONS)
     consolidated: list[ConsolidationRecord] = Field(default_factory=list, max_length=MAX_SCOPE_CRITERIA)
+    operations: list[DeclaredOperation] = Field(default_factory=list, max_length=MAX_DECLARED_OPERATIONS)
 
     @model_serializer(mode='wrap')
     def omit_empty_exclusions(self, handler: Any) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
-        for key in ('exclusions', 'unread_unsure', 'consolidated'):
+        # Omitted when empty, so a definition saved before a field existed keeps its digest.
+        for key in ('exclusions', 'unread_unsure', 'consolidated', 'operations'):
             if not getattr(self, key):
                 data.pop(key, None)
         return data
@@ -194,6 +261,10 @@ class ScopeDefinition(FindingEvidence):
             raise ValueError('scope criteria must be unique')
         if any(path not in self.inputs for c in self.criteria for path in c.sources):
             raise ValueError('scope criterion cites unread source')
+        if len({operation.id for operation in self.operations}) != len(self.operations):
+            raise ValueError('declared operations must be unique')
+        if self.operations and self.requested_scope != DECLARED_OPERATIONS_SCOPE:
+            raise ValueError('declared operations belong to the declared-operations scope')
         if len(canonical(self.model_dump(mode='json'))) > SCOPE_DEFINITION_MAX_BYTES:
             raise ValueError('scope definition exceeds its bound')
         return self
