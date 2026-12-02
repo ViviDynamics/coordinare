@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from coordinare_service_inference.environment.models import ShardChecksEnvelope
 from coordinare_service_inference.environment.scope import (
     ListingTriageEnvelope,
+    OperationInventoryEnvelope,
     ScopeAssessmentEnvelope,
     ScopeConsolidationEnvelope,
     ScopeEnvelope,
@@ -158,6 +159,7 @@ def final_response_schema(phase: str, *, scope_contract: ScopeContract | None = 
              'scope_assessment': ScopeAssessmentEnvelope.model_json_schema, 'scope_revision': ScopeRevisionEnvelope.model_json_schema,
              'shard_summary': ShardSummaryEnvelope.model_json_schema,
              'listing_triage': ListingTriageEnvelope.model_json_schema,
+             'operation_inventory': OperationInventoryEnvelope.model_json_schema,
              'scope_consolidation': ScopeConsolidationEnvelope.model_json_schema,
              'shard_checks': ShardChecksEnvelope.model_json_schema, 'manifest_delta': MANIFEST_DELTA_ENVELOPE.model_json_schema}
     declaration = final[phase]()

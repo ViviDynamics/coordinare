@@ -305,4 +305,5 @@ async def test_referenced_inputs_get_their_own_reviewer_not_the_merge_reviewer()
     assert not [item for item in merge['mandatory_evidence'] if item['path'].startswith('svc')]
     reviewed = {item['path'] for role, m in router.conversations if role == 'review'
                 for item in json.loads(m[1]['content'])['mandatory_evidence']}
-    assert {'svc1/file1.txt', 'svc2/file1.txt'} <= reviewed and contract.definition.inputs
+    # Two follow-up rounds read svc0/file1.txt and svc1/file1.txt (issue 376 follow-up bound).
+    assert {'svc0/file1.txt', 'svc1/file1.txt'} <= reviewed and contract.definition.inputs

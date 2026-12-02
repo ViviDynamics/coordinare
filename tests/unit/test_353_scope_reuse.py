@@ -7,7 +7,7 @@ import json
 import pytest
 
 from coordinare.services.environment_attempt import AttemptBudget
-from coordinare.services.environment_scope_reuse import reusable_scope
+from coordinare.services.environment_scope_reuse import SCOPE_RULES, reusable_scope
 from tests.unit.test_353_shard_scope import COMMIT, SOURCES, Router, run
 
 
@@ -18,7 +18,7 @@ def fresh_budget() -> AttemptBudget:
 async def accepted_journal() -> dict:
     budget = fresh_budget()
     contract = await run(Router(), budget=budget)
-    return {'source_commit': COMMIT, 'scope_author_protocol': 4, 'scope_rules': 2, 'started_at': 1.0,
+    return {'source_commit': COMMIT, 'scope_author_protocol': 4, 'scope_rules': SCOPE_RULES, 'started_at': 1.0,
             'scope_contract': json.loads(contract.model_dump_json()), 'scope_inputs': dict(budget.scope_inputs),
             'scope_shards': json.loads(json.dumps(budget.scope_shards))}
 

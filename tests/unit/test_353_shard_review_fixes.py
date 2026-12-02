@@ -80,10 +80,16 @@ class ChainRouter(Router):
 
 
 @pytest.mark.asyncio
-async def test_references_are_followed_through_every_hop():
+async def test_references_are_followed_for_two_rounds_and_the_rest_stays_unread_for_reviewers():
+    # monorepo-scope-003 followed references for three rounds (100 shards) and ran out its attempt (issue 376).
+    from coordinare.services.environment_shard_scope import MAX_FOLLOW_UP_ROUNDS
     contract = await run(ChainRouter())
-    assert set(CHAIN) <= set(contract.definition.inputs)
-    assert {c.sources[0] for c in contract.definition.criteria} >= set(CHAIN)
+    followed = CHAIN[:MAX_FOLLOW_UP_ROUNDS]
+    assert set(followed) <= set(contract.definition.inputs)
+    assert {c.sources[0] for c in contract.definition.criteria} >= set(followed)
+    assert not set(CHAIN[MAX_FOLLOW_UP_ROUNDS:]) & set(contract.definition.inputs)
+    unread = {item.path for item in contract.definition.unread_unsure}
+    assert all(any(path == area or path.startswith(area + '/') for area in unread) for path in CHAIN[MAX_FOLLOW_UP_ROUNDS:])
 
 
 def test_rationale_only_change_is_a_different_review_subject():
