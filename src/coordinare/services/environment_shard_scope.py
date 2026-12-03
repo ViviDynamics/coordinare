@@ -207,10 +207,12 @@ INVENTORY_INSTRUCTIONS = (
     'test or serve the project locally. excluded needs one reason: hardware_or_operating_system (needs hardware or '
     'an operating system other than a Linux container host), remote_service_or_secret (needs a remote service, '
     'account or secret), publish_or_deploy (publishes, releases or deploys), or scheduled_maintenance (housekeeping '
-    'on a schedule, not a development or test operation). An in-scope operation has no reason. Give a short cited '
+    'on a schedule, not a development or test operation), or contradicted_by_repository (the repository\'s own '
+    'sources contradict the declaration: a script, target, command or file it names does not exist; read those '
+    'sources and list them in contradicted_by). An in-scope operation has no reason. Give a short cited '
     'rationale for each decision. An empty list is valid when the file declares no operations. '
     'Return {"operation_inventory":{"operations":[{"name":...,"location":...,"runs":...,"decision":...,"reason":...,'
-    '"rationale":...,"references":[...]}]}}. '
+    '"rationale":...,"references":[...],"contradicted_by":[...]}]}} (contradicted_by only for that reason). '
 )
 DECLARED_AUTHOR_NOTE = (
     ' declared_operations lists what the repository\'s entry points declare a person or CI runs, each in_scope or '
@@ -221,7 +223,8 @@ DECLARED_REVIEW_NOTE = (
     'repository\'s entry points declare, in_scope or excluded with a reason. Judge coverage operation by operation. '
     'An in_scope operation no criterion serves is a coverage finding (gap_kind missing_obligation) that names the '
     'operation and cites its entry-point file. An excluded operation whose reason does not hold is a coverage finding '
-    'too. Do not ask for obligations of excluded operations. ')
+    'too; a contradicted_by_repository exclusion holds only when its contradicted_by files show the declaration '
+    'cannot run as written. Do not ask for obligations of excluded operations. ')
 SHARD_DECLARED_NOTE = (
     ' declared_operations is context: the merge reviewer judges coverage operation by operation. Judge your shard\'s '
     'criteria as usual, and ask for no obligations of excluded operations. ')
@@ -817,12 +820,23 @@ class ShardedScope:
             return cleaned
         return None
 
-    def _validate_inventory(self, data: dict[str, Any], *, path: str) -> list[DeclaredOperation]:
+    def _validate_inventory(self, data: dict[str, Any], *, path: str, inspection: SourceInspection) -> list[DeclaredOperation]:
         proposal = OperationInventoryEnvelope.model_validate(data).operation_inventory
         operations: list[DeclaredOperation] = []
         errors: list[dict[str, Any]] = []
         seen: set[str] = set()
         for index, item in enumerate(proposal.operations):
+            if item.contradicted_by and (not set(item.contradicted_by) <= inspection.inputs.keys()
+                                         or set(item.contradicted_by) <= {path}):
+                # dettmore-scope-002: a stale declaration is excluded only on sources the agent read, beyond the
+                # declaring file itself (maintainer ruling 2026-12-03).
+                errors.append({'code': 'operation_contradiction_unread',
+                               'location': ['operation_inventory', 'operations', str(index), 'contradicted_by'],
+                               'guidance': 'contradicted_by lists the repository files you read that contradict the '
+                                           'declaration (for example the file that would define the named script or '
+                                           'target), not only the declaring file. Read them with read_files first, or '
+                                           'keep the operation in_scope.'})
+                continue
             identifier = operation_id(path, item)
             if identifier in seen:
                 errors.append({'code': 'operation_repeated', 'location': ['operation_inventory', 'operations', str(index)],
@@ -839,7 +853,8 @@ class ShardedScope:
         return operations
 
     async def inventory_file(self, path: str) -> None:
-        inspection = self.view([path], name='scope_operation_inventory')
+        # The whole repository is readable: a contradiction is shown by reading the file the declaration names.
+        inspection = self.view(None, name='scope_operation_inventory')
         spine = self.admit_spine(inspection)
         evidence: list[dict[str, str]] = []
         if path not in inspection.inputs:
@@ -854,7 +869,8 @@ class ShardedScope:
                          'spine_evidence': source_evidence_refs(inspection, spine)},
                         {'entry_point': path, 'file_evidence': source_evidence_refs(inspection, evidence)})}]
         operations: list[DeclaredOperation] = await self.agent_phase(inspection, messages, AgentTask(
-            'operation_inventory', partial(self._validate_inventory, path=path), instance_id=f'inventory:{path}'))
+            'operation_inventory', partial(self._validate_inventory, path=path, inspection=inspection),
+            instance_id=f'inventory:{path}'))
         saved = dict((self.budget.scope_shards or {}).get('operations', {}))
         saved[path] = [operation.model_dump(mode='json') for operation in operations]
         self._persist(operations=saved)

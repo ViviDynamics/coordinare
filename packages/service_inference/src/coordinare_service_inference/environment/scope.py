@@ -175,8 +175,10 @@ class ConsolidationRecord(FindingEvidence):
 
 # Issue 376 entry-point scope design: what a repository declares a person or CI runs, each operation in scope or
 # excluded by name with one of these reasons. Reviewers adjudicate every exclusion.
+# contradicted_by_repository (maintainer ruling 2026-12-03, dettmore-scope-002): the repository's own sources contradict
+# the declaration (a script, target or file it names does not exist); it must cite that source.
 OperationExclusionReason = Literal['hardware_or_operating_system', 'remote_service_or_secret', 'publish_or_deploy',
-                                   'scheduled_maintenance']
+                                   'scheduled_maintenance', 'contradicted_by_repository']
 MAX_FILE_OPERATIONS = 256
 MAX_DECLARED_OPERATIONS = 1024
 MAX_OPERATION_REFERENCES = 32
@@ -195,6 +197,9 @@ class DeclaredOperationProposal(FindingEvidence):
     rationale: str = Field(min_length=1, max_length=1024)
     references: list[str] = Field(default_factory=list, max_length=MAX_OPERATION_REFERENCES,
                                   description='Repository files or directories this operation invokes or reads.')
+    contradicted_by: list[str] = Field(default_factory=list, max_length=MAX_OPERATION_REFERENCES,
+                                       description='For contradicted_by_repository only: the inspected repository files '
+                                                   'that contradict the declaration.')
 
     @field_validator('name', 'location', 'runs', 'rationale')
     @classmethod
@@ -203,11 +208,22 @@ class DeclaredOperationProposal(FindingEvidence):
             raise ValueError('operation fields must be nonblank')
         return value
 
+    @model_serializer(mode='wrap')
+    def omit_empty_contradictions(self, handler: Any) -> dict[str, Any]:
+        data: dict[str, Any] = handler(self)
+        if not self.contradicted_by:
+            data.pop('contradicted_by', None)  # Operations saved before the field existed keep their digests.
+        return data
+
     @model_validator(mode='after')
     def reason_matches_decision(self) -> Self:
         if (self.decision == 'excluded') != (self.reason is not None):
             raise PydanticCustomError('operation_reason_mismatch',
                                       'an excluded operation needs a reason; an in-scope one has none')
+        if (self.reason == 'contradicted_by_repository') != bool(self.contradicted_by):
+            raise PydanticCustomError('operation_contradiction_sources',
+                                      'contradicted_by_repository cites the contradicting files in contradicted_by, '
+                                      'and only that reason does')
         return self
 
 

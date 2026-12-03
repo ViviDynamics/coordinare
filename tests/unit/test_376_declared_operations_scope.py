@@ -313,3 +313,43 @@ async def test_the_native_runtime_inventories_entry_points_and_accepts_a_declare
     definition = budget.scope_definition
     assert definition.requested_scope == DECLARED_OPERATIONS_SCOPE
     assert {operation.name for operation in definition.operations} == {'unit', 'release'}
+
+
+def test_a_contradicted_operation_must_cite_what_contradicts_it_and_only_that_reason_may():
+    base = {'name': 'Flow canvas bundle', 'location': 'row 11', 'runs': 'npm run build:flow_canvas',
+            'decision': 'excluded', 'rationale': 'package.json defines no build:flow_canvas script'}
+    with pytest.raises(ValidationError):
+        DeclaredOperationProposal(**base, reason='contradicted_by_repository')
+    with pytest.raises(ValidationError):
+        DeclaredOperationProposal(**base, reason='publish_or_deploy', contradicted_by=['package.json'])
+    stale = DeclaredOperationProposal(**base, reason='contradicted_by_repository', contradicted_by=['package.json'])
+    assert stale.model_dump()['contradicted_by'] == ['package.json']
+    # An operation without a contradiction serializes as before, so saved scopes keep their digests.
+    assert 'contradicted_by' not in DeclaredOperationProposal(**{**base, 'decision': 'in_scope'}).model_dump()
+
+
+@pytest.mark.asyncio
+async def test_a_contradiction_counts_only_on_files_the_inventory_read():
+    from coordinare.services.environment_shard_scope import ShardedScope, _Request
+
+    async def fetch(path):
+        return SOURCES.get(path)
+    budget = AttemptBudget(max_calls=64, max_reads=64)
+    scope = ShardedScope(_Request(list(SOURCES), fetch, Declared(), COMMIT, LIMITS, budget, entries=ENTRIES),
+                         ENTRIES, PLAN, 1)
+    inspection = scope.view(None, name='scope_operation_inventory')
+    await inspection.read_files(['ci/pipeline.yml'], verification=True)
+    stale = {'name': 'lint', 'location': 'jobs.lint', 'runs': 'make lint', 'decision': 'excluded',
+             'reason': 'contradicted_by_repository', 'rationale': 'No lint target exists', 'references': []}
+
+    def envelope(*cited: str) -> dict:
+        return {'operation_inventory': {'operations': [{**stale, 'contradicted_by': list(cited)}]}}
+
+    for cited in (['svc0/file0.txt'], ['ci/pipeline.yml']):  # unread, or only the declaring file
+        with pytest.raises(_ResponseReferenceError) as raised:
+            scope._validate_inventory(envelope(*cited), path='ci/pipeline.yml', inspection=inspection)
+        assert raised.value.errors[0]['code'] == 'operation_contradiction_unread'
+    await inspection.read_files(['svc0/file0.txt'], verification=True)
+    [operation] = scope._validate_inventory(envelope('ci/pipeline.yml', 'svc0/file0.txt'), path='ci/pipeline.yml',
+                                            inspection=inspection)
+    assert operation.reason == 'contradicted_by_repository' and operation.contradicted_by == ['ci/pipeline.yml', 'svc0/file0.txt']
