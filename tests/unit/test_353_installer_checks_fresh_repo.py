@@ -72,7 +72,10 @@ async def test_a_cache_link_back_to_the_install_time_checkout_fails_in_the_insta
     # A private runtime's installer (runtime_env set); a performer's {repo} is its workspace and never moves.
     report = await _run_manifest_commands(manifest, **roots, install=True, runtime_env={})
     statuses = {result.id: result.status for result in report.results}
-    assert statuses["install-editable"] == "pass" and statuses["baseline"] == "fail"
+    # nare-scope-003: the install that wrote the reference now fails itself, naming the file, before any check runs.
+    install = next(result for result in report.results if result.id == "install-editable")
+    assert statuses["install-editable"] == "fail" and "install-time checkout" in install.output
+    assert statuses["baseline"] != "pass"
     # The checkout is back, unchanged, and nothing else was left beside it.
     assert (roots["repo"] / "source.txt").read_text() == "tracked\n"
     assert sorted(path.name for path in tmp_path.iterdir()) == ["cache", "repo", "scratch"]

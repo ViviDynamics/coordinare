@@ -23,7 +23,14 @@ from graphlib import TopologicalSorter
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .cache_links import LINK_GUIDANCE, EscapingLink, cache_links, escaping_links
+from .cache_links import (
+    CHECKOUT_GUIDANCE,
+    LINK_GUIDANCE,
+    EscapingLink,
+    cache_links,
+    checkout_references,
+    escaping_links,
+)
 from .cache_links import describe as describe_links
 from .models import CheckResult, Command, EnvironmentManifest, VerificationReport, environment_order
 from .runtime_cli import run_cli
@@ -876,11 +883,28 @@ def _escaping(cache: Path | None) -> list[EscapingLink] | None:
         return None
 
 
+def _checkout_references(cache: Path, checkout: str, since: float) -> list[str]:
+    try:
+        return checkout_references(cache, checkout, since)
+    except OSError:
+        return []
+
+
 def _linked_out(result: CheckResult, made: list[EscapingLink], env: dict[str, str], redactions: frozenset[str]) -> None:
     """nare-native-032: links to an interpreter outside the cache passed every installer and clean-consumer check and
     were found only at the provenance freeze, one per repair. The install that made one fails as it finishes."""
     detail = _redact(f'this command left links pointing outside the cache: {describe_links(made)}. {LINK_GUIDANCE}',
                      env, extra_values=redactions)
+    result.status = 'fail'
+    result.output = f'{result.output}\n{detail}' if result.output else detail
+
+
+def _checkout_bound(result: CheckResult, named: list[str], env: dict[str, str], redactions: frozenset[str]) -> None:
+    """nare-scope-003: an install bound the project to the install-time checkout; every check in its own copy of the
+    repository then failed to import it. The install that wrote the reference fails as it finishes."""
+    shown = ', '.join(named[:16]) + (f' and {len(named) - 16} more' if len(named) > 16 else '')
+    detail = _redact(f'this command left cache files whose line is a path into the install-time checkout: {shown}. '
+                     f'{CHECKOUT_GUIDANCE}', env, extra_values=redactions)
     result.status = 'fail'
     result.output = f'{result.output}\n{detail}' if result.output else detail
 
@@ -909,9 +933,11 @@ async def _commands(
     budget: float | None = None,
     residual: bool = False,
     cache: Path | None = None,
+    checkout: str | None = None,
 ) -> None:
     """``residual``: in a private runtime guest, Docker state a command leaves fails that command and is removed.
-    ``cache``: links a command leaves pointing outside the cache fail that command (installs only)."""
+    ``cache``: links a command leaves pointing outside the cache fail that command (installs only).
+    ``checkout``: cache files a command writes that point back at this install-time checkout fail it (installs only)."""
     pending = {command.id: command for command in commands}
     while pending:
         ready = [
@@ -937,6 +963,7 @@ async def _commands(
             else:
                 before = await _guest_docker_state(env) if residual else None
                 links_before = _escaping(cache) if cache is not None else None
+                started = time.time()
                 results[command.id] = await _execute(
                     command,
                     roots=roots,
@@ -959,6 +986,9 @@ async def _commands(
                 if links_before is not None and (made := [item for item in _escaping(cache) or []
                                                           if item not in links_before]):
                     _linked_out(results[command.id], made, env, redactions)
+                if (cache is not None and checkout and results[command.id].status == 'pass'
+                        and (named := _checkout_references(cache, checkout, started - 1.0))):
+                    _checkout_bound(results[command.id], named, env, redactions)
             del pending[command.id]
 
 
@@ -1264,6 +1294,8 @@ async def _run_manifest_commands(
         await _commands(
             manifest.install, roots=roots, env=env, digest=digest, scope=scope, results=results, redactions=redactions,
             health=True, budget=command_deadline, residual=runtime_env is not None, cache=Path(cache),
+            # A private runtime's installer only: a performer's {repo} is its workspace and never moves.
+            checkout=roots["repo"] if runtime_env is not None else None,
         )
         roots = {**roots, "repo": str(consumer_repo)}
         env = manifest_environment(manifest, **roots, secret_names=secret_names, runtime_env=runtime_env,
