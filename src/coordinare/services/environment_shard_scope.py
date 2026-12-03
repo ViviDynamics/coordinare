@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import fnmatch
 import hashlib
 import time
 from dataclasses import dataclass, field, replace
@@ -19,6 +20,7 @@ from coordinare_service_inference.environment.findings import FindingLedger
 from coordinare_service_inference.environment.inventory import InventoryEntry
 from coordinare_service_inference.environment.scope import (
     DECLARED_OPERATIONS_SCOPE,
+    MAX_OPERATION_REFERENCES,
     MAX_SCOPE_CRITERIA,
     WHOLE_ENVIRONMENT_SCOPE,
     ConsolidationGroup,
@@ -78,6 +80,7 @@ from coordinare.services.environment_response_schema import (
 from coordinare.services.environment_scope import (
     GRANULARITY_GUIDANCE,
     PHASE_CONTRACT,
+    RELEASE_CATEGORIES,
     REVIEW_INSTRUCTIONS,
     REVISION_INSTRUCTIONS,
     _criterion_citation_errors,
@@ -203,7 +206,8 @@ INVENTORY_INSTRUCTIONS = (
     'holds the file (its content, or content_ref source pages to read through review_evidence); spine_evidence holds '
     'shared root-level files as context. For each operation give its name exactly as the file writes it, where it is '
     'declared (location), what it runs (runs), the repository files or directories it invokes or reads (references, '
-    'exact paths only, never guessed), and a decision. in_scope means a developer or CI runs it to install, build, '
+    'exact paths only, never guessed, never outputs it creates; a referenced path the repository lacks is corrected), '
+    'and a decision. in_scope means a developer or CI runs it to install, build, '
     'test or serve the project locally. excluded needs one reason: hardware_or_operating_system (needs hardware or '
     'an operating system other than a Linux container host), remote_service_or_secret (needs a remote service, '
     'account or secret), publish_or_deploy (publishes, releases or deploys), or scheduled_maintenance (housekeeping '
@@ -844,7 +848,23 @@ class ShardedScope:
                                            'Merge them or give each its exact distinct location.'})
                 continue
             seen.add(identifier)
-            # References are navigation hints: a path outside the pinned inventory is dropped, not corrected.
+            # dettmore-scope-003: an in-scope operation named a vendored file and a source directory the repository
+            # does not have (a stale declaration); the unknown paths were dropped silently and reviewers raised the
+            # operation until the scope revision limit. A file the operation invokes or reads must exist.
+            missing = [reference for reference in item.references if not self._known_reference(reference)
+                       and not any(fnmatch.fnmatchcase(entry, reference.strip().removeprefix('./')) for entry in self.entries)]
+            if item.decision == 'in_scope' and missing:
+                errors.append({'code': 'operation_reference_missing',
+                               'location': ['operation_inventory', 'operations', str(index), 'references'],
+                               'missing_paths': missing[:MAX_OPERATION_REFERENCES],
+                               'guidance': 'These referenced paths do not exist in the repository. If the declaration '
+                                           'names a file, script source or directory the repository lacks, it is stale: '
+                                           'mark the operation excluded with reason contradicted_by_repository and list '
+                                           'in contradicted_by the declaring file and the file you read that shows it '
+                                           '(for example the one that would define the named script or target). If a '
+                                           'path is only mistyped, correct it; if it is something the operation itself '
+                                           'creates, remove it from references.'})
+                continue
             references = sorted({known for reference in item.references if (known := self._known_reference(reference))})
             operations.append(DeclaredOperation(**item.model_dump(exclude={'references'}), references=references,
                                                 id=identifier, source=path))
@@ -1319,6 +1339,8 @@ class ShardedScope:
                     base, revision, reassessable=reopenings)):
                 raise _ResponseReferenceError(target_errors) from None
             raise
+        errors.extend(_release_not_applied(revision, base=base, definition=definition, ledger=self.budget.scope_findings,
+                                           finding_ids=ids))
         responses = envelope.finding_responses
         answered = [response.finding_id for response in responses]
         if len(answered) != len(set(answered)) or set(answered) != set(ids):
@@ -1429,6 +1451,29 @@ class ShardedScope:
         budget.scope_revision_base_digest = None
         await budget.flush()
         return definition
+
+
+def _release_not_applied(revision: ScopeRevision, *, base: ScopeDefinition, definition: ScopeDefinition,
+                         ledger: FindingLedger | None, finding_ids: Collection[str]) -> list[dict[str, Any]]:
+    """dettmore-scope-003: asked eight times to release a required criterion that needs network on every run, the
+    reviser added seven not_applicable copies of it instead and left the required one in place, so every review raised
+    it again until the scope revision limit. Adding a non-required criterion beside a release finding's still-required
+    target is that mistake; the correction names the in-place reassessment instead."""
+    if ledger is None or not any(criterion.applicability != 'required' for criterion in revision.add):
+        return []
+    still = {criterion.id for criterion in definition.criteria if criterion.applicability == 'required'}
+    required = {criterion.id for criterion in base.criteria if criterion.applicability == 'required'}
+    targets = sorted({identifier for record in ledger.records if record.id in finding_ids
+                      and record.proposal.category in RELEASE_CATEGORIES
+                      for identifier in record.proposal.affected_ids if identifier in required and identifier in still})
+    if not targets:
+        return []
+    return [{'code': 'scope_release_not_applied', 'location': ['scope_revision', 'add'], 'criterion_ids': targets,
+             'guidance': 'A release finding names these required criteria. To release one, reassess it in place: add '
+                         'an entry to scope_revision.reassess with its criterion_id and the same criterion with '
+                         'applicability not_applicable and the cited reason. Do not add a new not_applicable '
+                         'criterion beside it; the required one would stay. If you keep it required instead, add '
+                         'nothing for it and explain why in your finding response.'}]
 
 
 def finding_capacities(remaining: int, parts: int) -> list[int]:

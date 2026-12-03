@@ -47,7 +47,7 @@ SOURCES = {'README.md': 'Root guide: run the CI pipeline locally.',
 ENTRIES = {path: InventoryEntry(path, len(text.encode()), '100644') for path, text in SOURCES.items()}
 PLAN = build_plan(ENTRIES, context_tokens=TOKENS, max_file_bytes=LIMITS.max_file_bytes)
 UNIT = {'name': 'unit', 'location': 'jobs.unit', 'runs': 'Runs the service 0 tests.', 'decision': 'in_scope',
-        'rationale': 'A pull request job any developer runs locally.', 'references': ['svc0', 'not/a/real/path']}
+        'rationale': 'A pull request job any developer runs locally.', 'references': ['svc0', './svc0/']}
 RELEASE = {'name': 'release', 'location': 'jobs.release', 'runs': 'Publishes service 2.', 'decision': 'excluded',
            'reason': 'publish_or_deploy', 'rationale': 'Pushes a release artifact.', 'references': ['svc2']}
 
@@ -105,7 +105,7 @@ async def test_only_entry_points_and_what_in_scope_operations_reference_are_auth
     assert {(operation.name, operation.decision) for operation in definition.operations} == {
         ('unit', 'in_scope'), ('release', 'excluded')}
     unit = next(operation for operation in definition.operations if operation.name == 'unit')
-    assert unit.source == 'ci/pipeline.yml' and unit.references == ['svc0']  # The unknown path is dropped.
+    assert unit.source == 'ci/pipeline.yml' and unit.references == ['svc0']  # Normalised and deduplicated.
     authored = {item['path'] for role, messages in router.conversations if role == 'author' and len(messages) == 2
                 for item in json.loads(messages[1]['content'])['shard_files']}
     assert 'ci/pipeline.yml' in authored and {f'svc0/file{i}.txt' for i in range(3)} <= authored
@@ -353,3 +353,34 @@ async def test_a_contradiction_counts_only_on_files_the_inventory_read():
     [operation] = scope._validate_inventory(envelope('ci/pipeline.yml', 'svc0/file0.txt'), path='ci/pipeline.yml',
                                             inspection=inspection)
     assert operation.reason == 'contradicted_by_repository' and operation.contradicted_by == ['ci/pipeline.yml', 'svc0/file0.txt']
+
+
+@pytest.mark.asyncio
+async def test_an_in_scope_operation_naming_a_file_the_repository_lacks_is_corrected():
+    # dettmore-scope-003: the stale 'Flow canvas bundle' named a vendored file the repository does not have; the path
+    # was dropped silently and reviewers raised the operation until the scope revision limit.
+    from coordinare.services.environment_shard_scope import ShardedScope, _Request
+
+    async def fetch(path):
+        return SOURCES.get(path)
+    scope = ShardedScope(_Request(list(SOURCES), fetch, Declared(), COMMIT, LIMITS, AttemptBudget(), entries=ENTRIES),
+                         ENTRIES, PLAN, 1)
+    inspection = scope.view(None, name='scope_operation_inventory')
+
+    def envelope(decision: str, references: list[str], **extra) -> dict:
+        return {'operation_inventory': {'operations': [{'name': 'bundle', 'location': 'row 3', 'runs': 'build bundle',
+                'decision': decision, 'rationale': 'declared', 'references': references, **extra}]}}
+
+    with pytest.raises(_ResponseReferenceError) as raised:
+        scope._validate_inventory(envelope('in_scope', ['svc0/file0.txt', 'vendor/bundle.min.js']), path='ci/pipeline.yml',
+                                  inspection=inspection)
+    [error] = raised.value.errors
+    assert error['code'] == 'operation_reference_missing' and error['missing_paths'] == ['vendor/bundle.min.js']
+    assert 'contradicted_by_repository' in error['guidance']
+    # A glob over files that exist, and a directory, are fine; an excluded operation is not judged on its references.
+    [ok] = scope._validate_inventory(envelope('in_scope', ['svc0/*.txt', 'svc1']), path='ci/pipeline.yml',
+                                     inspection=inspection)
+    assert ok.references == ['svc1']
+    [excluded] = scope._validate_inventory(envelope('excluded', ['vendor/bundle.min.js'], reason='publish_or_deploy'),
+                                           path='ci/pipeline.yml', inspection=inspection)
+    assert excluded.decision == 'excluded'
