@@ -385,7 +385,9 @@ def test_checkpoint_correction_cannot_bypass_the_scoped_revision_guard(tmp_path,
     before = json.dumps(cache.environment_attempt, sort_keys=True)
     corrected = _validate_revision(revision(base, target), author=author, commit=COMMIT, budget=budget)
     if mutation == 'delete':
-        corrected = ScopeDefinition.model_validate(corrected.model_dump() | {'criteria': corrected.criteria[1:]})
+        # A forged checkpoint also drops the replacement record, which would otherwise name the missing criterion.
+        corrected = ScopeDefinition.model_validate(corrected.model_dump() | {'criteria': corrected.criteria[1:],
+                                                                             'replacements': {}})
     elif mutation == 'unrelated':
         corrected = ScopeDefinition.model_validate(corrected.model_dump() | {'criteria': corrected.criteria[:1]})
     else:
