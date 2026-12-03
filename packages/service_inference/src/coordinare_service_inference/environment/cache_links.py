@@ -104,3 +104,35 @@ def describe(escaping: list[EscapingLink], limit: int = 16) -> str:
     shown = '; '.join(f'{item.rel} {item.reason} (target {item.target!r})' for item in escaping[:limit])
     more = f'; and {len(escaping) - limit} more' if len(escaping) > limit else ''
     return shown + more
+
+
+# nare-scope-003: an install bound the project to the install-time checkout (a small file in the cache whose line was
+# the checkout path), every check run in its own copy of the repository failed to import it, and finding that cost a
+# whole repair cycle. A line that is exactly an absolute path into the checkout is a reference that will not resolve
+# for checks or the clean consumer; a path inside longer text (a provenance record) is not flagged.
+CHECKOUT_REFERENCE_MAX_BYTES = 4096
+CHECKOUT_GUIDANCE = ('Services, checks and the clean consumer use another copy of {repo}, so a cache file that points '
+                     'back at the install-time checkout does not resolve there. Install the project itself into {cache} '
+                     'as a copy, never as a link or reference to the checkout (an editable or development install).')
+
+
+def checkout_references(cache: Path, checkout: str, since: float) -> list[str]:
+    """Small cache files written since ``since`` with a line that is an absolute path into ``checkout``."""
+    root = checkout.rstrip('/')
+    found: list[str] = []
+    if not root.startswith('/') or not cache.is_dir():
+        return found
+    for directory, _dirnames, filenames in os.walk(cache, followlinks=False):
+        for name in filenames:
+            path = Path(directory) / name
+            try:
+                stat = path.lstat()
+                if (path.is_symlink() or stat.st_size > CHECKOUT_REFERENCE_MAX_BYTES or stat.st_mtime < since):
+                    continue
+                lines = path.read_bytes().decode('utf-8', errors='ignore').splitlines()
+            except OSError:
+                continue
+            if any(line.strip() == root or line.strip().startswith(root + '/') for line in lines):
+                found.append(path.relative_to(cache).as_posix())
+    return sorted(found)
+
