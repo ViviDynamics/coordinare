@@ -315,3 +315,12 @@ def test_the_guidance_says_check_containers_have_no_network():
 
     source = __import__("inspect").getsource(environment_capabilities)
     assert "a check must never download or pull an image" in source
+
+
+def test_the_guidance_says_repository_built_images_are_built_at_install():
+    # nare-scope-002 and dettmore-scope-001: both manifests left an image the repository builds itself to be built
+    # by a check without network, and both reviewers spent a revision round on it.
+    from coordinare.services import environment_capabilities
+
+    guidance = " ".join(__import__("inspect").getsource(environment_capabilities).split())
+    assert "images the repository builds" in guidance and "build them during install" in guidance
