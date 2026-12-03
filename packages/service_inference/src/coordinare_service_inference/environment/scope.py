@@ -64,6 +64,9 @@ class ScopeCriterionProposal(FindingEvidence):
         return sorted(value)
 
 
+CriterionId = Annotated[str, Field(pattern=r'^S[0-9a-f]{16}$')]
+
+
 def criterion_id(criterion: ScopeCriterionProposal) -> str:
     return 'S' + hashlib.sha256(canonical(criterion.model_dump(exclude={'id', 'rationale'}))).hexdigest()[:16]
 
@@ -245,12 +248,15 @@ class ScopeDefinition(FindingEvidence):
     unread_unsure: list[ScopeExclusion] = Field(default_factory=list, max_length=MAX_SCOPE_EXCLUSIONS)
     consolidated: list[ConsolidationRecord] = Field(default_factory=list, max_length=MAX_SCOPE_CRITERIA)
     operations: list[DeclaredOperation] = Field(default_factory=list, max_length=MAX_DECLARED_OPERATIONS)
+    # A required criterion a reviewed source correction rewrote in place, mapped to its current replacement
+    # (maintainer ruling 2026-12-02, dettmore-scope-001): a replacement, never a removal.
+    replacements: dict[CriterionId, CriterionId] = Field(default_factory=dict, max_length=MAX_SCOPE_CRITERIA)
 
     @model_serializer(mode='wrap')
     def omit_empty_exclusions(self, handler: Any) -> dict[str, Any]:
         data: dict[str, Any] = handler(self)
         # Omitted when empty, so a definition saved before a field existed keeps its digest.
-        for key in ('exclusions', 'unread_unsure', 'consolidated', 'operations'):
+        for key in ('exclusions', 'unread_unsure', 'consolidated', 'operations', 'replacements'):
             if not getattr(self, key):
                 data.pop(key, None)
         return data
@@ -261,6 +267,9 @@ class ScopeDefinition(FindingEvidence):
             raise ValueError('scope criteria must be unique')
         if any(path not in self.inputs for c in self.criteria for path in c.sources):
             raise ValueError('scope criterion cites unread source')
+        live = {criterion.id for criterion in self.criteria}
+        if any(new not in live or old in live for old, new in self.replacements.items()):
+            raise ValueError('a replacement maps a criterion no longer present to its current replacement')
         if len({operation.id for operation in self.operations}) != len(self.operations):
             raise ValueError('declared operations must be unique')
         if self.operations and self.requested_scope != DECLARED_OPERATIONS_SCOPE:

@@ -83,4 +83,15 @@ def apply_scope_revision(base: ScopeDefinition, revision: ScopeRevision, *,
         replacements[change.criterion_id] = ScopeCriterion(**change.criterion.model_dump(), id=criterion_id(change.criterion))
     criteria = [replacements.get(c.id, c).model_dump() for c in base.criteria]
     criteria.extend(ScopeCriterion(**c.model_dump(), id=criterion_id(c)).model_dump() for c in revision.add)
-    return ScopeDefinition.model_validate({**base.model_dump(), 'inputs': dict(inspected_inputs), 'criteria': criteria})
+    # A reviewed correction of a required criterion replaces it: record which one, following earlier replacements,
+    # so a manifest built on the older scope is judged against the corrected criterion (dettmore-scope-001).
+    recorded = dict(base.replacements)
+    for old, new in replacements.items():
+        if previous[old].applicability != 'required' or new.id == old or old in releasable:
+            continue
+        recorded = {origin: (new.id if current == old else current) for origin, current in recorded.items()}
+        recorded[old] = new.id
+    live = {item['id'] for item in criteria}
+    recorded = {origin: current for origin, current in recorded.items() if current in live and origin not in live}
+    return ScopeDefinition.model_validate({**base.model_dump(), 'inputs': dict(inspected_inputs), 'criteria': criteria,
+                                           'replacements': recorded})

@@ -417,6 +417,10 @@ def preserve_obligations(manifest: EnvironmentManifest, previous: EnvironmentMan
         message = 'required source scope removed during repair'
         raise EnvironmentDiscoveryError(message, code='obligation_removed')
     released = released_criteria(manifest.scope_contract.finding_ledger) if manifest.scope_contract is not None else set()
+    if manifest.scope_contract is not None:
+        # A reviewed in-place correction replaced these: the corrected criterion must be covered instead (maintainer
+        # ruling 2026-12-02). An unrecorded disappearance still holds.
+        released |= set(manifest.scope_contract.definition.replacements)
     if previous.scope_contract is not None and manifest.scope_contract is not None:
         preserve_scope(previous.scope_contract.definition, manifest.scope_contract.definition, released=released)
     _preserve_criterion_checks(manifest, previous, released, aliases)
