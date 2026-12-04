@@ -87,6 +87,14 @@ def _related(path: str, mention: str) -> bool:
     return mention == path or mention.startswith(path + "/") or path.startswith(mention + "/")
 
 
+def activation_path_sources(path: str, install: Iterable[Command]) -> set[str] | None:
+    """Ids of the install commands that create or populate an activation path entry, as activation_path_uncreated
+    judges it; None for an entry that rule never judges (outside {cache}, or templated)."""
+    if _templated(path):
+        return None
+    return {command.id for command in install if any(_related(path, mention) for mention in _mentions([command]))}
+
+
 _ARCHITECTURE = re.compile(r"(?<![a-z0-9])(amd64|x86_64|x64|arm64|aarch64)(?![a-z0-9])")
 _CANONICAL = {"amd64": "x86_64", "x86_64": "x86_64", "x64": "x86_64", "arm64": "aarch64", "aarch64": "aarch64"}
 _FETCH = frozenset({"curl", "wget", "aria2c"})
@@ -582,9 +590,8 @@ def validate_static_rules(install: Sequence[Command], activation: Activation, pl
     if "PATH" in activation.env:
         raise _graph_error("activation_path_replaced", "activation env cannot set PATH: it replaces the guest PATH; "
                            "list tool directories in activation.path, which is prepended to it", "activation", {"PATH"})
-    mentioned = _mentions(install)
     uncreated = {f"activation-path-{index}" for index, path in enumerate(activation.path)
-                 if not _templated(path) and not any(_related(path, mention) for mention in mentioned)}
+                 if activation_path_sources(path, install) == set()}
     if uncreated:
         raise _graph_error("activation_path_uncreated", "an activation path is not created by any install command",
                            "activation", uncreated)

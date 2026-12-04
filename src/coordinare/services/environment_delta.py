@@ -29,6 +29,7 @@ from coordinare.services.environment_obligations import (
     part_records,
     refuse_frozen,
     refuse_unrepaired_roots,
+    releasable_paths,
 )
 from coordinare.services.environment_repair_triage import (
     ACTIVATION,
@@ -46,7 +47,7 @@ from coordinare.services.environment_shard_construction import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Collection, Iterable, Mapping
 
     from coordinare_service_inference.environment.models import EnvironmentManifest
 
@@ -126,14 +127,18 @@ def _same_field(name: str, value: Any, original: Any) -> bool:
         return bool(value == original)
 
 
-def _restore_activation(base: Mapping[str, Any], candidate: Any) -> dict[str, Any]:
+def _restore_activation(base: Mapping[str, Any], candidate: Any, releasable: Collection[str] = ()) -> dict[str, Any]:
     """Frozen activation as it was, with the author's growth the guard allows: new PATH entries after the existing
     ones, in the author's order, and new environment keys. nare-native-028: the global delta author reordered the
-    PATH entries, was refused nine times, and the delta was rejected."""
-    old_path = list(base.get('path') or [])
-    old_env = dict(base.get('env') or {})
+    PATH entries, was refused nine times, and the delta was rejected.
+
+    A ``releasable`` entry (one only closure installs create, releasable_paths) stays only when the author's submitted
+    PATH still lists it; an author that submits no PATH keeps every entry."""
     new: dict[str, Any] = candidate if isinstance(candidate, dict) else {}
     new_path: list[Any] = path if isinstance(path := new.get('path'), list) else []
+    submitted = isinstance(new.get('path'), list)
+    old_path = [entry for entry in base.get('path') or [] if not submitted or entry not in releasable or entry in new_path]
+    old_env = dict(base.get('env') or {})
     new_env: dict[str, Any] = values if isinstance(values := new.get('env'), dict) else {}
     return {**new, 'path': [*old_path, *(entry for entry in new_path if entry not in old_path)],
             'env': {**new_env, **old_env}}
@@ -370,7 +375,8 @@ class DeltaPlan:
             return candidate
         restored = dict(candidate)
         if ACTIVATION in frozen and isinstance(base.get('activation'), dict):
-            restored['activation'] = _restore_activation(base['activation'], candidate.get('activation'))
+            restored['activation'] = _restore_activation(base['activation'], candidate.get('activation'),
+                                                         releasable_paths(before, self.triage.closure_ids))
         frozen &= set(before.commands)
         for key in ('install', 'checks'):
             originals = {item['id']: item for item in base.get(key) or [] if isinstance(item, dict) and item.get('id') in frozen}

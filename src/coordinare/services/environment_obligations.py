@@ -17,6 +17,7 @@ from coordinare_service_inference.environment.models import (
     content_key,
 )
 from coordinare_service_inference.environment.runner import stopped_at_limit
+from coordinare_service_inference.environment.static_rules import activation_path_sources
 from pydantic import ValidationError
 
 from coordinare.services.environment_attempt import REPAIR_LIMITS, EnvironmentDiscoveryError
@@ -497,11 +498,13 @@ class RecordSet:
     requirements: list[Requirement] = field(default_factory=list)
     criterion_checks: dict[str, list[str]] = field(default_factory=dict)
     activation: Activation | None = None
+    install_ids: frozenset[str] = frozenset()
 
 
 def manifest_records(manifest: EnvironmentManifest) -> RecordSet:
     return RecordSet(_commands(manifest), list(manifest.services), list(manifest.requirements),
-                     {key: list(value) for key, value in manifest.criterion_checks.items()}, manifest.activation)
+                     {key: list(value) for key, value in manifest.criterion_checks.items()}, manifest.activation,
+                     frozenset(command.id for command in manifest.install))
 
 
 def part_records(part: Mapping[str, Any]) -> RecordSet:
@@ -515,7 +518,25 @@ def part_records(part: Mapping[str, Any]) -> RecordSet:
     activation = part.get('activation')
     return RecordSet(commands, services, [Requirement.model_validate(item) for item in part.get('requirements') or []],
                      {key: list(value) for key, value in (part.get('criterion_checks') or {}).items()},
-                     Activation.model_validate(activation) if activation is not None else None)
+                     Activation.model_validate(activation) if activation is not None else None,
+                     frozenset(item['id'] for item in part.get('install') or [] if isinstance(item, dict) and 'id' in item))
+
+
+def releasable_paths(before: RecordSet, closure: Collection[str]) -> frozenset[str]:
+    """Activation PATH entries that only closure installs create: a repair may drop them while activation is frozen.
+
+    Dettmore scope-007: the repair moved install-ruby's prefix from {cache}/ruby-3.4.2 to {cache}/ruby. Frozen
+    activation kept the old entry, which no install created any more, and activation_path_uncreated told the author to
+    remove it sixteen times while the merge put it back each time, until the schema allowance ran out. An entry only
+    closure installs create belongs to them; one an install outside the closure creates, or one that rule never judges,
+    stays frozen.
+    """
+    if before.activation is None:
+        return frozenset()
+    install = [command for identifier, command in before.commands.items() if identifier in before.install_ids]
+    owned = set(closure)
+    return frozenset(path for path in before.activation.path
+                     if (sources := activation_path_sources(path, install)) and sources <= owned)
 
 
 def frozen_records(before: RecordSet, after: RecordSet, triage: RepairTriage,
@@ -562,7 +583,9 @@ def frozen_records(before: RecordSet, after: RecordSet, triage: RepairTriage,
             frozen.add(criterion)
     if ACTIVATION not in closure and before.activation is not None:
         old, new_activation = before.activation, after.activation
-        if (new_activation is None or new_activation.path[:len(old.path)] != old.path
+        releasable = releasable_paths(before, closure)
+        kept = [path for path in old.path if path not in releasable or (new_activation and path in new_activation.path)]
+        if (new_activation is None or new_activation.path[:len(kept)] != kept
                 or any(new_activation.env.get(key) != value for key, value in old.env.items())):
             frozen.add(ACTIVATION)
     return frozen
