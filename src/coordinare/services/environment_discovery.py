@@ -1177,10 +1177,14 @@ class _CandidateValidator:
     prior_manifests: list[EnvironmentManifest]
     obligation_ledger: _ObligationLedger
     budget: AttemptBudget
+    # The forwards the last admitted candidate declared, by guest port; see _removed_endpoints.
+    endpoints: dict[int, dict[str, Any]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for previous in self.prior_manifests:
             self.obligation_ledger.record(previous.model_dump(mode='json'))
+            if previous.runtime is not None:
+                self.endpoints = {endpoint.guest_port: endpoint.model_dump(mode='json') for endpoint in previous.runtime.endpoints}
         self.obligation_ledger.fixed = fixed_command_ids(self.budget.executed_manifests)
         self.obligation_ledger.retirable = self.budget.retirable_checks
 
@@ -1209,6 +1213,8 @@ class _CandidateValidator:
                                  + (self._retire_instead(removed) if group == "checks" else ""), False))
             previous.update(current)
         raise_obligations(problems)
+        self.endpoints = {endpoint['guest_port']: endpoint for endpoint in lockable.get('runtime_endpoints') or []
+                          if isinstance(endpoint, dict) and isinstance(endpoint.get('guest_port'), int)}
 
     def _retire_instead(self, removed: set[str]) -> str:
         """How to retire, naming the ids, when a removed check is one that may be retired (maintainer ruling
@@ -2592,6 +2598,29 @@ async def _global_and_groups(build: DividedConstruction, attempt: _Attempt, vali
 
 
 GLOBAL_RECORDS = ('requirements', 'checks', 'install', 'services')
+PORT_PATTERN = r'(?<![0-9]){port}(?![0-9])'
+
+
+def _removed_endpoints(previous: Mapping[int, dict[str, Any]], proposal: EnvironmentManifestProposal) -> list[dict[str, Any]]:
+    """The earlier candidate's forwards this answer dropped while a service command still uses their guest port.
+
+    dettmore-scope-004: the global author declared the database forward, then in five of eight revisions wrote the
+    endpoint list with a brace where its bracket belonged. The resend after the schema correction left the optional
+    field out, and the reviewers reopened the same gap each round until the revisions ran out. A forward is daemon
+    state the author already wrote, so it is named back to the author exactly; a port no service uses any more may go.
+    """
+    kept = {endpoint.guest_port for endpoint in proposal.runtime_endpoints}
+    services = json.dumps([service.model_dump(mode='json') for service in proposal.services])
+    return [endpoint for port, endpoint in sorted(previous.items())
+            if port not in kept and re.search(PORT_PATTERN.format(port=port), services)]
+
+
+def _endpoint_errors(merge: object, proposal: EnvironmentManifestProposal) -> list[InitErrorDetails]:
+    """The runtime_endpoint_removed correction, when the answer dropped a forward a service still uses."""
+    dropped = _removed_endpoints(getattr(merge, 'endpoints', {}), proposal)
+    return [{'type': PydanticCustomError('runtime_endpoint_removed', 'runtime endpoints removed',
+                                         {'unavailable': [endpoint['id'] for endpoint in dropped][:16],
+                                          'runtime_endpoints': dropped[:16]}), 'loc': (), 'input': None}] if dropped else []
 
 
 def _global_rules(merge: Callable[[dict[str, Any]], Any] | None) -> Callable[[dict[str, Any]], dict[str, Any]]:
@@ -2646,6 +2675,7 @@ def _global_rules(merge: Callable[[dict[str, Any]], Any] | None) -> Callable[[di
         if missing:
             errors.append({'type': PydanticCustomError('global_obligation_removed', 'required records removed',
                                                        {'unavailable': missing[:16]}), 'loc': (), 'input': None})
+        errors.extend(_endpoint_errors(merge, proposal))
         if errors:
             raise ValidationError.from_exception_data('EnvironmentManifestProposal', errors)
         return data

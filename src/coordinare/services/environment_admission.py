@@ -181,6 +181,9 @@ GRAPH_GUIDANCE = {
                             '(for example req-<id>) and keep the check, install and service command ids unchanged.'),
     'global_obligation_removed': ('Your earlier proposals declared the listed required records; keep each id and revise '
                                   'the record in place. Only an id that reuses a scope criterion id may be renamed.'),
+    'runtime_endpoint_removed': ('Your earlier answer declared the listed runtime_endpoints, and a service still '
+                                 'publishes their guest ports. Put each back in runtime_endpoints exactly as shown, as '
+                                 'a JSON array of objects. Remove one only together with the service port it forwards.'),
     'connectivity_gate': ('The named command depends on an install that only tests reachability. Remove the listed ids '
                           'from its depends_on: a command that needs the network fails on its own, and a gate only '
                           'stops every install that depends on it.'),
@@ -379,6 +382,19 @@ def _unknown_key_detail(title: str, parent: tuple[Any, ...]) -> dict[str, Any]:
     return {'guidance': UNKNOWN_KEY_GUIDANCE}
 
 
+ENDPOINT_ID = re.compile(r'^[A-Za-z0-9_.:-]{1,128}$')
+MAX_PORT = 65535
+
+
+def _endpoint_values(error: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The forwards a runtime_endpoint_removed error names, rebuilt from their typed fields only."""
+    endpoints = (error.get('ctx') or {}).get('runtime_endpoints') or []
+    return [{'id': item['id'], 'bind_address': '127.0.0.1', 'guest_port': item['guest_port'], 'outer_port': item['outer_port']}
+            for item in endpoints[:16] if isinstance(item, dict) and isinstance(item.get('id'), str) and ENDPOINT_ID.match(item['id'])
+            and item.get('bind_address') == '127.0.0.1'
+            and all(type(item.get(key)) is int and 0 < item[key] <= MAX_PORT for key in ('guest_port', 'outer_port'))]
+
+
 def _validation_feedback(exc: ValidationError) -> list[dict[str, Any]]:
     """Do not expose arbitrary keys, candidate values, validator context or prose."""
     allowed_fields = {"requirements", "checks", "install", "services", "activation", "id", "source", "description",
@@ -440,6 +456,7 @@ def _validation_feedback(exc: ValidationError) -> list[dict[str, Any]]:
             detail.update(_graph_ids(error), guidance=GRAPH_GUIDANCE[code])
         if code == 'duplicate_command_content':
             detail['pairs'] = _id_pairs(error)
+        detail.update({'runtime_endpoints': _endpoint_values(error)} if code == 'runtime_endpoint_removed' else {})
         if (code == "extra_forbidden" and location[1:2] == ["finding_responses"] and location[0] != "*") or (
                 code == "missing" and location == ["finding_responses"]):
             detail["guidance"] = nested_responses_guidance(nested_key)
