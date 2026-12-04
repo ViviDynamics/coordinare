@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import json
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -19,6 +20,7 @@ from coordinare.services.environment_review_memory import (
     loop_state,
     refuse_unchanged_reopens,
     remember_resolutions,
+    reopen_refused,
 )
 from coordinare.services.environment_shard_construction import CheckGroup
 from tests.unit.test_353_discovery_repair import PATH, Replies, candidate, run
@@ -98,21 +100,21 @@ def test_a_reopen_is_refused_only_while_its_cited_records_are_unchanged():
     remember_resolutions(state, ledger, cited_ids=lambda record: record.proposal.affected_ids, view=view)
     reopen = [{**resolved, 'status': 'open'}]
     prior = {'F0001': resolved}
-    kept, refused = refuse_unchanged_reopens(state, ledger, reopen, is_open=lambda item: item['status'] == 'open',
-                                             prior=prior, view=view)
+    kept, refused = refuse_unchanged_reopens(reopen, is_open=lambda item: item['status'] == 'open', prior=prior,
+                                             refused_reopen=partial(reopen_refused, state, ledger, view=view))
     assert refused == ['F0001'] and kept == [resolved]
     # A record the finding does not name changing is not a changed input.
     records['check-b'] = {'argv': ['changed']}
-    assert refuse_unchanged_reopens(state, ledger, reopen, is_open=lambda item: item['status'] == 'open',
-                                    prior=prior, view=view)[1] == ['F0001']
+    assert refuse_unchanged_reopens(reopen, is_open=lambda item: item['status'] == 'open', prior=prior,
+                                    refused_reopen=partial(reopen_refused, state, ledger, view=view))[1] == ['F0001']
     records['check-a'] = {'argv': ['changed']}
-    kept, refused = refuse_unchanged_reopens(state, ledger, reopen, is_open=lambda item: item['status'] == 'open',
-                                             prior=prior, view=view)
+    kept, refused = refuse_unchanged_reopens(reopen, is_open=lambda item: item['status'] == 'open', prior=prior,
+                                             refused_reopen=partial(reopen_refused, state, ledger, view=view))
     assert refused == [] and kept == reopen
     # An identity change forgets every resolution digest: a reopen is then always allowed.
     records['check-a'] = {'argv': ['suite']}
-    assert refuse_unchanged_reopens(loop_state(budget, 'coverage', 'other identity'), ledger, reopen,
-                                    is_open=lambda item: item['status'] == 'open', prior=prior, view=view)[1] == []
+    assert refuse_unchanged_reopens(reopen, is_open=lambda item: item['status'] == 'open', prior=prior, refused_reopen=partial(
+        reopen_refused, loop_state(budget, 'coverage', 'other identity'), ledger, view=view))[1] == []
 
 
 def accepted(decision_ids) -> CoverageAssessmentProposal:
@@ -271,8 +273,10 @@ def test_a_scope_shard_whose_resolved_findings_cite_unchanged_criteria_is_carrie
     assert carryable == {'F0001': covered}
     reviewer = SimpleNamespace(inputs={})
     data = {'scope_assessment': {'verdict': 'accept', 'rationale': 'r', 'sources': ['guide'], 'findings': [], 'decisions': []}}
-    carried = ShardedScope._carry_decisions(scope, data, definition, ledger, owned={'s1': ['F0001']}, carryable=carryable,
-                                            previous={'guide': 'a' * 64}, reviewer=reviewer)
+    carried, sources = ShardedScope._carry_decisions(scope, data, definition, ledger, owned={'s1': ['F0001']},
+                                                     carryable=carryable)
+    previous = {'guide': 'a' * 64}
+    reviewer.inputs.update({path: previous[path] for path in sources if path in previous})
     assert carried['scope_assessment']['decisions'] == [covered]
     assert reviewer.inputs == {'guide': 'a' * 64}
     assert set(budget.review_memory['scope']['pending']['carried']) == {'s1'}

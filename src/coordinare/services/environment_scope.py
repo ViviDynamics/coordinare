@@ -76,6 +76,7 @@ from coordinare.services.environment_review_memory import (
     record_round,
     refuse_unchanged_reopens,
     remember_resolutions,
+    reopen_refused,
     review_identity,
 )
 from coordinare.services.environment_scope_investigation import (
@@ -917,8 +918,9 @@ def refuse_scope_reopens(budget: AttemptBudget, data: Any, *, definition: ScopeD
     state = loop_state(budget, 'scope', scope_identity(budget, definition))
     prior = {decision.finding_id: decision.model_dump(mode='json') for decision in record.assessment.decisions}
     decisions, refused = refuse_unchanged_reopens(
-        state, ledger, [item for item in assessment['decisions'] if isinstance(item, dict)],
-        is_open=lambda item: item.get('disposition') == 'source_gap', prior=prior, view=scope_view(definition))
+        [item for item in assessment['decisions'] if isinstance(item, dict)],
+        is_open=lambda item: item.get('disposition') == 'source_gap', prior=prior,
+        refused_reopen=partial(reopen_refused, state, ledger, view=scope_view(definition)))
     if not refused:
         return data
     note_refused(budget, 'scope', refused)
