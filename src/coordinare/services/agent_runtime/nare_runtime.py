@@ -137,11 +137,16 @@ class NareRuntime:
         names = frozenset(tool.name for tool in request.allowed_tools)
         deadline = min(request.budget.deadline, time.monotonic() + execution.phase_expires_at - time.time())
         diagnostics: dict[str, Any] = {'diagnose': execution.diagnose} if request.diagnose is not None else {}
+        runtime_turns = getattr(request.request_stage, 'runtime_turns', 0)
+        if type(runtime_turns) is not int or runtime_turns < 0:
+            refuse_agent('Request stage declares an invalid runtime turn allowance.', code='agent_request_stage_violation')
         async with asyncio.timeout_at(deadline):
             events = run(execution.session, transport=wrapped,
                 policy=Policy(tools=names, pending=names), tools=request.allowed_tools,
                 schema=schema, check=execution.check, structured_output=mode,
-                max_turns=max(1, request.budget.max_calls - request.budget.calls),
+                # nare counts every turn; the stage's runtime-delivered turns are not model calls, so they get
+                # their own room and the call budget (reserved per request) stays the bound on inference.
+                max_turns=max(1, request.budget.max_calls - request.budget.calls) + runtime_turns,
                 max_corrections=request.shard_corrections if request.shard_corrections is not None else
                     max(1, execution.session.schema_corrections
                         + request.budget.schema_repairs_left(execution.correction_key)

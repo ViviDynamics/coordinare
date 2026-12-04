@@ -37,9 +37,11 @@ class ReviewerTransport:
     async def turn(self, messages: Any, tools: Any, *, tool_choice: str | None = None) -> Reply:
         self.calls += 1
         self.requests.append(messages.copy())
-        assert {tool['name'] for tool in tools} == ({'continue_required_reads'} if tool_choice == 'required' else (
+        # Required reads are delivered by the runtime, so a forced read request never reaches the model.
+        assert tool_choice is None
+        assert {tool['name'] for tool in tools} == (
             {'review_evidence', 'reread_evidence', 'locate_evidence', 'read_source', 'reread_source', 'list_sources'}
-            if self.navigation else {'review_evidence', 'reread_evidence', 'locate_evidence'}))
+            if self.navigation else {'review_evidence', 'reread_evidence', 'locate_evidence'})
         for message in messages:
             for block in message.content:
                 if block.get('type') == 'tool_result':
@@ -48,7 +50,7 @@ class ReviewerTransport:
                     self.received.update({page['id']: page for page in value['pages']})
         if (self.early and self.calls == 1) or not self.unread:
             return Reply([{'type': 'text', 'text': json.dumps(self.answer)}], [], Usage(input=100, output=20), 'end_turn')
-        call = ToolCall(str(self.calls), 'continue_required_reads' if tool_choice == 'required' else 'review_evidence', {})
+        call = ToolCall(str(self.calls), 'review_evidence', {})
         return Reply([{'type': 'tool_use', 'id': call.id, 'name': call.name, 'input': call.args}],
                      [call], Usage(input=100, output=20), 'tool_use')
 
@@ -71,6 +73,13 @@ def phase(tmp_path: Any, transport: ReviewerTransport, *, required: frozenset[st
     )
 
 
+def _uncited_review() -> dict[str, Any]:
+    """An answer the domain corrects, so a session needs a second model call."""
+    answer = review()
+    answer['assessment']['sources'] = ['not/read']
+    return answer
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('verdict', ['accept', 'revise', 'indeterminate'])
 async def test_real_domain_verdict_after_complete_tool_delivery(tmp_path: Any, verdict: str) -> None:
@@ -83,13 +92,18 @@ async def test_real_domain_verdict_after_complete_tool_delivery(tmp_path: Any, v
     assert result.value.manifest_digest == request.domain_digests[0][1]
     assert result.agent.status == 'accepted'  # Admitted assessment, not environment readiness.
     assert result.data == transport.answer['assessment']
-    assert request.budget.schema_repairs == 1
+    # The eager first answer used to come before the reads and cost a correction; the model is now first asked
+    # once every required page is in its conversation.
+    assert request.budget.schema_repairs == 0
+    assert transport.calls == request.budget.calls == 1
     assert result.evidence.remaining_required == 0
     delivered = {page['source'] for page in transport.received.values()}
     assert delivered == {PATH, '@phase-packet'}  # Scoped requirement does not grow.
     source = ''.join(page['content'] for page in transport.received.values() if page['source'] == PATH)
     assert source == SOURCE
-    assert not any(message.role == 'assistant' for message in transport.requests[0])
+    assistant = [block for message in transport.requests[0] if message.role == 'assistant' for block in message.content]
+    assert assistant and all(block['type'] == 'tool_use' and block['name'] == 'continue_required_reads'
+                             and block['id'].startswith('runtime_call_') for block in assistant)
 
 
 @pytest.mark.asyncio
@@ -161,7 +175,7 @@ async def test_terminal_domain_refusal_is_not_a_schema_correction(tmp_path: Any)
         await run_environment_phase(request)
     assert caught.value is refusal
     assert request.budget.schema_repairs == 0
-    assert transport.calls == 2
+    assert transport.calls == 1
 
 
 @pytest.mark.asyncio
@@ -179,10 +193,7 @@ async def test_source_observer_reopening_survives_native_tool_error(tmp_path: An
     navigation = PinnedSourceTools(SourceInspection(['new'], fetch, DiscoveryLimits()), observe_sources=observe)
     class Navigating(ReviewerTransport):
         async def turn(self, messages: Any, tools: Any, *, tool_choice: str | None = None) -> Reply:
-            if tool_choice == 'required':
-                call = ToolCall('prerequisite', 'continue_required_reads', {})
-                return Reply([{'type': 'tool_use', 'id': call.id, 'name': call.name, 'input': {}}],
-                             [call], Usage(input=100, output=20), 'tool_use')
+            assert tool_choice is None  # Required reads are the runtime's.
             self.calls += 1
             if self.calls == 1:
                 call = ToolCall('source', 'read_source', {'path': 'new'})
@@ -250,7 +261,7 @@ async def test_production_review_uses_native_runtime_and_independent_fetch(tmp_p
     assert reads == manifest.inputs
     fetch.assert_awaited_once_with(PATH)
     chat.assert_not_called()
-    assert transport.calls >= 3
+    assert transport.calls == 1 and request.budget.agent_runtime_reads >= 1
 
 
 @pytest.mark.asyncio
@@ -284,7 +295,7 @@ async def test_additional_source_tools_deliver_whole_pages_before_admission() ->
 async def test_native_phase_limit_does_not_spend_other_phases_calls(tmp_path: Any) -> None:
     from coordinare.services.environment_agent import run_environment_phase
 
-    transport = ReviewerTransport(review())
+    transport = ReviewerTransport(_uncited_review())
     request = replace(phase(tmp_path, transport), max_model_calls=1)
     with pytest.raises(EnvironmentDiscoveryError) as caught:
         await run_environment_phase(request)
@@ -331,7 +342,7 @@ async def test_runtime_progress_reports_delivered_pages_without_source_text(tmp_
 async def test_checkpoint_refuses_rewound_phase_allowance(tmp_path: Any) -> None:
     from coordinare.services.environment_agent import run_environment_phase
 
-    transport = ReviewerTransport(review())
+    transport = ReviewerTransport(_uncited_review())
     request = replace(phase(tmp_path, transport), max_model_calls=1)
     with pytest.raises(EnvironmentDiscoveryError):
         await run_environment_phase(request)

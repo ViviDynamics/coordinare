@@ -41,22 +41,26 @@ def tool_reply(name, arguments, number):
 
 class EagerProvider:
     required_tool_choice = 'required'
-    """Wants to answer every free turn, but obeys required-tool wire selection."""
-    def __init__(self, answer=None, *, source=False, obey=True, compact=False, cancel_at=None, streaming=False):
+    """Wants to answer every turn it is asked. Required reads are delivered by the runtime, so it is never sent a
+    forced continue_required_reads request; guard() runs on each request it does receive."""
+    def __init__(self, answer=None, *, source=False, compact=False, cancel_at=None, streaming=False, guard=None):
         self.answer = answer or review()
         self.source = source
-        self.obey = obey
         self.compact = compact
         self.cancel_at = cancel_at
         self.streaming = streaming
+        self.guard = guard
         self.sent = []
         self.received = {}
         self.source_paths = [PATH, "guide"] if source else []
 
     async def context_window(self):
-        return 16000 if self.compact else 262144
+        return 65536 if self.compact else 262144
 
     async def turn(self, messages, tools, *, response_schema=None, response_mode=None, tool_choice=None):
+        assert tool_choice != 'required' and NAME not in {tool['name'] for tool in tools}
+        if self.guard is not None:
+            self.guard()
         self.sent.append({'tools': tools, 'choice': tool_choice, 'schema': response_schema, 'mode': response_mode})
         for message in messages:
             for block in message.content:
@@ -73,10 +77,6 @@ class EagerProvider:
                         self.received[key] = page
         if len(self.sent) == self.cancel_at:
             raise asyncio.CancelledError
-        if self.obey and tool_choice == 'required':
-            assert [tool['name'] for tool in tools] == [NAME]
-            assert response_schema is None
-            return tool_reply(NAME, {}, len(self.sent))
         if self.source_paths:
             return tool_reply('read_source', {'path': self.source_paths.pop(0)}, len(self.sent))
         return Reply([{'type': 'text', 'text': json.dumps(self.answer)}], [], Usage(input=100, output=10), 'end_turn')
@@ -100,6 +100,17 @@ def experiment(tmp_path, provider, *, large=False, source=False, compact=False):
     return req, runtime
 
 
+def cancel_during_reads(req, when):
+    """Cancel between two runtime-delivered reads, which no longer pass through the provider."""
+    original = req.budget.check
+
+    def check():
+        if when():
+            raise asyncio.CancelledError
+        original()
+    req.budget.check = check
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('streaming', [False, True])
 async def test_complete_packet_then_answer_with_zero_corrections(tmp_path, streaming):
@@ -109,10 +120,11 @@ async def test_complete_packet_then_answer_with_zero_corrections(tmp_path, strea
     assert result.value.verdict == 'accept'
     assert result.evidence.remaining_required == 0
     assert req.budget.schema_repairs == req.budget.agent_evidence_errors == 0
-    assert req.budget.calls == req.budget.calls_completed == len(provider.sent)
-    assert result.agent.usage['input_tokens'] == 100 * len(provider.sent)
-    assert result.agent.usage['output_tokens'] == 10 * len(provider.sent)
-    assert len(provider.sent) > 4
+    # Every batch was delivered by the runtime; the one model call is the answer.
+    assert req.budget.calls == req.budget.calls_completed == len(provider.sent) == 1
+    assert result.agent.usage['input_tokens'] == 100
+    assert result.agent.usage['output_tokens'] == 10
+    assert req.budget.agent_runtime_reads > 4
     for source in req.sources:
         returned = ''.join(page['content'] for (key, _), page in sorted(provider.received.items()) if key == source.key)
         assert returned == (source.content if source.key in req.required else '')
@@ -136,15 +148,24 @@ async def test_requested_source_is_drained_before_eager_answer(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_noncompliant_provider_still_hits_original_read_validator(tmp_path):
-    provider = EagerProvider(obey=False)
-    req, _ = experiment(tmp_path, provider)
-    with pytest.raises(EnvironmentDiscoveryError) as caught:
-        await run_environment_phase(req)
-    assert caught.value.code == 'attempt_schema_limit'
-    assert 'review_evidence_unread' in req.budget.validation_codes
-    assert len(provider.sent) == 1
-    assert not provider.received
+@pytest.mark.parametrize('source', [False, True])
+async def test_eager_provider_is_never_asked_while_required_reads_remain(tmp_path, source):
+    """A provider that would answer at once used to be able to skip a forced read and hit the read validator; it is
+    now never given a turn while packet, requested-source or observation debt remains."""
+    holder = {}
+
+    def no_debt():
+        assert holder['runtime'].request.evidence_catalog.remaining_required == 0
+        if source:
+            assert not req.source_tools.issues()
+    provider = EagerProvider(source=source, guard=no_debt)
+    req, runtime = experiment(tmp_path, provider, large=True, source=source)
+    holder['runtime'] = runtime
+    req.budget.max_schema_repairs = 0
+    result = await run_environment_phase(req)
+    assert result.value.verdict == 'accept'
+    assert 'review_evidence_unread' not in req.budget.validation_codes
+    assert len(provider.sent) == req.budget.calls == (3 if source else 1)
 
 
 @pytest.mark.asyncio
@@ -167,19 +188,22 @@ async def test_invalid_domain_answer_remains_rejected_after_reads(tmp_path):
     with pytest.raises(EnvironmentDiscoveryError):
         await run_environment_phase(req)
     assert provider.received
-    assert len(provider.sent) > 1
+    assert len(provider.sent) == 1  # The answer, after every required page (max_schema_repairs is 0).
 
 
 @pytest.mark.asyncio
-async def test_call_exhaustion_does_not_silently_drain_remaining_pages(tmp_path):
-    provider = EagerProvider()
-    req, runtime = experiment(tmp_path, provider, large=True)
-    req.budget.max_calls = 2
+async def test_call_exhaustion_still_stops_the_model_after_runtime_reads(tmp_path):
+    """Runtime reads spend no model call, but the call allowance still bounds the model: the requested source is
+    delivered without one, and the model is refused the call after it."""
+    provider = EagerProvider(source=True)
+    req, _ = experiment(tmp_path, provider, source=True)
+    req.budget.max_calls = 1
     with pytest.raises(EnvironmentDiscoveryError) as caught:
         await run_environment_phase(req)
     assert caught.value.code == 'attempt_call_limit'
-    assert len(provider.sent) == req.budget.calls == 2
-    assert runtime.request.evidence_catalog.remaining_required > 0
+    assert len(provider.sent) == req.budget.calls == 1
+    assert req.source_tools.catalogs[PATH].remaining_required == 0
+    assert req.budget.agent_runtime_reads >= 1
     assert req.budget.schema_repairs == 0
 
 
@@ -191,7 +215,11 @@ async def test_compaction_does_not_reset_receipts_or_lose_full_delivery(tmp_path
     assert result.value.verdict == 'accept'
     assert req.budget.agent_compactions > 0
     assert result.evidence.remaining_required == 0
-    assert len(provider.received) == len(result.evidence.delivered)
+    # Compaction elided the earliest batches before the model's first request, as it elided them after a forced
+    # turn before (a forced turn could not act on them); the receipts still record every delivered page once.
+    assert 0 < len(provider.received) < len(result.evidence.delivered)
+    assert {page for _, page in provider.received} <= set(result.evidence.delivered)
+    assert len(provider.sent) == 1
 
 
 @pytest.mark.asyncio
@@ -210,32 +238,34 @@ async def test_pending_observation_is_drained_without_creating_another_action(tm
 
 
 @pytest.mark.asyncio
-async def test_verified_cancel_resume_preserves_usage_receipts_and_absolute_deadline(tmp_path):
-    provider = EagerProvider(cancel_at=3)
+async def test_verified_cancel_resume_preserves_receipts_and_absolute_deadline(tmp_path):
+    provider = EagerProvider()
     req, runtime = experiment(tmp_path, provider, large=True)
+    cancel_during_reads(req, lambda: req.budget.agent_runtime_reads == 3)
     with pytest.raises(asyncio.CancelledError):
         await run_environment_phase(req)
     saved = await req.checkpoint_store.load_verified(runtime.result.checkpoint_key, runtime.request.identity)
     assert saved.terminal_status == 'cancelled'
     assert 0 < len(saved.evidence.delivered) < runtime.request.evidence_catalog.page_count
-    assert req.budget.calls == 3 and req.budget.calls_completed == 2
-    assert req.budget.agent_usage_unknown == 1
-    before_calls = req.budget.calls
+    assert req.budget.calls == req.budget.calls_completed == 0 and not provider.sent
+    assert req.budget.agent_usage_unknown == 0
+    del req.budget.check  # The cancellation hook; the class method checks the deadline again.
     second = EagerProvider()
     resumed_runtime = ReadBarrierRuntime(second)
     resumed = await run_environment_phase(replace(req, runtime=resumed_runtime, checkpoint_key=runtime.result.checkpoint_key))
     final = await req.checkpoint_store.load_verified(resumed.agent.checkpoint_key, resumed_runtime.request.identity)
     assert final.phase_expires_at == saved.phase_expires_at
     assert set(saved.evidence.delivered) <= set(final.evidence.delivered)
-    assert resumed.agent.usage['input_tokens'] == (2 + len(second.sent)) * 100
-    assert req.budget.calls == before_calls + len(second.sent)
-    assert req.budget.agent_usage_unknown == 1 and req.budget.schema_repairs == 0
+    assert resumed.evidence.remaining_required == 0
+    assert resumed.agent.usage['input_tokens'] == len(second.sent) * 100 == 100
+    assert req.budget.calls == len(second.sent)
+    assert req.budget.agent_usage_unknown == 0 and req.budget.schema_repairs == 0
     assert resumed.value.verdict == 'accept'
 
 
 @pytest.mark.asyncio
 async def test_policy_change_and_byte_tampering_refuse_checkpoint(tmp_path):
-    provider = EagerProvider(cancel_at=2)
+    provider = EagerProvider(cancel_at=1)
     req, runtime = experiment(tmp_path, provider, large=True)
     with pytest.raises(asyncio.CancelledError):
         await run_environment_phase(req)
@@ -274,13 +304,20 @@ async def test_unknown_required_tool_semantics_refuse_before_inference(tmp_path)
 
 @pytest.mark.asyncio
 async def test_dynamic_source_resume_uses_verified_partial_catalog_without_fetching_again(tmp_path):
-    provider = EagerProvider(source=True, cancel_at=5)
+    provider = EagerProvider(source=True)
     req, runtime = experiment(tmp_path, provider, source=True)
+
+    def guide_partly_read():
+        store = req.source_tools.catalogs.get('guide')
+        return store is not None and len(store.delivered) >= 3
+    cancel_during_reads(req, guide_partly_read)
     with pytest.raises(asyncio.CancelledError):
         await run_environment_phase(req)
+    del req.budget.check
     store = req.source_tools.catalogs['guide']
     before = store.receipt()
     assert 0 < len(before.delivered) < store.page_count
+    assert len(provider.sent) == 2  # read_source(PATH) and read_source(guide); the guide's pages were the runtime's.
     second = EagerProvider()
     async def must_not_fetch(path):
         raise AssertionError('Resume must use verified snapshot bytes')
@@ -297,27 +334,12 @@ async def test_dynamic_source_resume_uses_verified_partial_catalog_without_fetch
 
 
 @pytest.mark.asyncio
-async def test_noncompliant_provider_cannot_clear_dynamic_source_debt(tmp_path):
-    provider = EagerProvider(source=True)
-    req, runtime = experiment(tmp_path, provider, source=True)
-    original_turn = provider.turn
-    async def misbehave(messages, tools, **kwargs):
-        if 'guide' in req.source_tools.catalogs:
-            provider.obey = False
-        return await original_turn(messages, tools, **kwargs)
-    provider.turn = misbehave
-    with pytest.raises(EnvironmentDiscoveryError) as caught:
-        await run_environment_phase(req)
-    assert caught.value.code == 'attempt_schema_limit'
-    assert req.source_tools.catalogs['guide'].remaining_required > 0
-    assert 'review_evidence_unread' in req.budget.validation_codes
-    assert runtime.result.answer is None
-
-
-@pytest.mark.asyncio
 async def test_held_checkpoint_is_not_reopened_by_read_controller(tmp_path):
-    provider = EagerProvider(obey=False)
+    answer = review()
+    answer['assessment']['sources'] = ['unread/fictional']
+    provider = EagerProvider(answer)
     req, runtime = experiment(tmp_path, provider)
+    req.budget.max_schema_repairs = 0
     with pytest.raises(EnvironmentDiscoveryError):
         await run_environment_phase(req)
     second = EagerProvider()
@@ -344,17 +366,18 @@ async def test_tool_name_collision_refuses_without_sending_or_reading(tmp_path):
 
 @pytest.mark.asyncio
 async def test_automatic_resume_finds_policy_bound_checkpoint_without_reset(tmp_path):
-    provider = EagerProvider(cancel_at=3)
-    req, runtime = experiment(tmp_path, provider, large=True)
+    provider = EagerProvider(source=True, cancel_at=2)
+    req, runtime = experiment(tmp_path, provider, source=True)
     with pytest.raises(asyncio.CancelledError):
         await run_environment_phase(req)
+    assert req.budget.calls == 2 and req.budget.calls_completed == 1 and req.budget.agent_usage_unknown == 1
     key = runtime.result.checkpoint_key
     second = EagerProvider()
     continued = ReadBarrierRuntime(second)
     result = await run_environment_phase(replace(req, runtime=continued))
     assert continued.request.checkpoint_key == key
-    assert result.agent.usage['input_tokens'] == (2 + len(second.sent)) * 100
-    assert req.budget.calls_completed == 2 + len(second.sent)
+    assert result.agent.usage['input_tokens'] == (1 + len(second.sent)) * 100
+    assert req.budget.calls_completed == 1 + len(second.sent)
 
 
 @pytest.mark.asyncio
@@ -362,6 +385,7 @@ async def test_automatic_resume_finds_policy_bound_checkpoint_without_reset(tmp_
 @pytest.mark.parametrize('streaming', [False, True])
 async def test_actual_openai_wire_separates_read_and_selected_answer_encoding(mode, streaming):
     import httpx2
+    from nare.session import Message
     from nare.transport.openai import OpenAITransport
 
     from coordinare.services.agent_runtime.accounting import (
@@ -377,10 +401,9 @@ async def test_actual_openai_wire_separates_read_and_selected_answer_encoding(mo
     def provider(incoming):
         body = json.loads(incoming.content)
         sent.append(body)
-        first = len(sent) == 1
-        name = NAME if first else 'nare_final_answer'
-        arguments = '{}' if first else '{"accepted":true}'
-        is_tool = first or mode == 'tool_call'
+        name = 'nare_final_answer'
+        arguments = '{"accepted":true}'
+        is_tool = mode == 'tool_call'
         message = ({'role': 'assistant', 'content': None, 'tool_calls': [{
             'id': f'wire-{len(sent)}', 'type': 'function',
             'function': {'name': name, 'arguments': arguments}}]} if is_tool else
@@ -414,64 +437,90 @@ async def test_actual_openai_wire_separates_read_and_selected_answer_encoding(mo
     barrier.validate_transport(inner)
     wrapped = BudgetTransport(inner, BudgetBridge(req.budget, phase='review'),
         TransportContext(session_id='wire', before_send=saved, request_stage=barrier))
+    messages = [Message('user', [{'type': 'text', 'text': 'Assess the required input.'}])]
     async def call():
         options = {'response_schema': req.answer_schema, 'response_mode': mode}
         if streaming:
-            events = [event async for event in wrapped.stream_turn([], [], **options)]
+            events = [event async for event in wrapped.stream_turn(messages, [], **options)]
+            assert len([event for event in events if isinstance(event, Reply)]) == 1
             return next(event for event in events if isinstance(event, Reply))
-        return await wrapped.turn([], [], **options)
+        return await wrapped.turn(messages, [], **options)
     try:
         first = await call()
-        assert first.tool_calls[0].name == NAME
-        await barrier.tool.call(first.tool_calls[0].args)
+        assert not sent  # The read is the runtime's: nothing reached the wire.
+        (read_call,) = first.tool_calls
+        assert read_call.name == NAME
+        result = await barrier.tool.call(read_call.args)
+        messages += [Message('assistant', first.content), Message('user', [
+            {'type': 'tool_result', 'tool_use_id': read_call.id, 'content': result}])]
         final = await call()
     finally:
         await client.aclose()
-    assert first.usage.input == final.usage.input == 100
-    assert sent[0]['tool_choice'] == 'required'
-    assert [tool['function']['name'] for tool in sent[0]['tools']] == [NAME]
-    assert 'response_format' not in sent[0]
+    assert first.usage.input == 0 and final.usage.input == 100
+    assert req.budget.calls == 1 and req.budget.agent_runtime_reads == 1
+    (body,) = sent
+    # The answer request carries the runtime's call as an ordinary assistant tool call and its result.
+    assert body['messages'][-2]['tool_calls'] == [{'id': read_call.id, 'type': 'function',
+                                                   'function': {'name': NAME, 'arguments': '{}'}}]
+    assert body['messages'][-1] == {'role': 'tool', 'tool_call_id': read_call.id, 'content': result}
+    assert NAME not in {tool['function']['name'] for tool in body.get('tools') or []}
     if mode == 'tool_call':
-        assert sent[1]['tool_choice'] == {'type': 'function', 'function': {'name': 'nare_final_answer'}}
-        assert sent[1]['parallel_tool_calls'] is False
+        assert body['tool_choice'] == {'type': 'function', 'function': {'name': 'nare_final_answer'}}
+        assert body['parallel_tool_calls'] is False
     else:
-        assert not sent[1].get('tools')
-        assert sent[1]['response_format']['type'] == mode
+        assert not body.get('tools')
+        assert body['response_format']['type'] == mode
         if mode == 'json_schema':
-            assert sent[1]['response_format']['json_schema']['schema'] == req.answer_schema
+            assert body['response_format']['json_schema']['schema'] == req.answer_schema
     assert catalog.remaining_required == 0
 
 
-
-
 @pytest.mark.asyncio
-async def test_anthropic_non_thinking_required_read_uses_vendor_any_choice():
+async def test_anthropic_non_thinking_required_read_sends_no_forced_request():
     import httpx2
     from nare.transport.anthropic import AnthropicTransport
 
+    from coordinare.services.agent_runtime.accounting import (
+        BudgetBridge,
+        BudgetTransport,
+        TransportContext,
+    )
     from coordinare.services.agent_runtime.required_reads import RequiredReads
+    from coordinare.services.environment_attempt import AttemptBudget
     sent = []
     def provider(incoming):
         sent.append(json.loads(incoming.content))
         return httpx2.Response(200, json={'id': 'fixture-message', 'type': 'message', 'role': 'assistant',
-            'model': 'fixture/native', 'content': [{'type': 'tool_use', 'id': 'read-1', 'name': NAME, 'input': {}}],
-            'stop_reason': 'tool_use', 'stop_sequence': None, 'usage': {'input_tokens': 30, 'output_tokens': 5}})
+            'model': 'fixture/native', 'content': [{'type': 'text', 'text': '{}'}],
+            'stop_reason': 'end_turn', 'stop_sequence': None, 'usage': {'input_tokens': 30, 'output_tokens': 5}})
     client = httpx2.AsyncClient(transport=httpx2.MockTransport(provider))
     transport = AnthropicTransport(model='fixture/native', api_key='fixture-key',
                                   base_url='https://model.example', http_client=client)
+    pending = [1]
     async def read():
+        pending.clear()
         return '{}'
-    stage = RequiredReads(lambda: read, lambda: None)
+    async def saved():
+        pass
+    stage = RequiredReads(lambda: read if pending else None, lambda: None)
+    budget = AttemptBudget()
+    wrapped = BudgetTransport(transport, BudgetBridge(budget, phase='review'),
+                              TransportContext(session_id='wire', before_send=saved, request_stage=stage))
+    tools = [{'name': NAME, 'description': 'read', 'input_schema': {'type': 'object'}},
+             {'name': 'review_evidence', 'description': 'review', 'input_schema': {'type': 'object'}}]
     try:
         stage.validate_transport(transport)
-        selected = stage.select([], {'type': 'object'}, 'json_schema', None)
-        reply = await transport.turn([], selected.tools, tool_choice=selected.tool_choice)
+        delivered = await wrapped.turn([], tools)
+        assert not sent
+        await stage.tool.call(delivered.tool_calls[0].args)
+        reply = await wrapped.turn([], tools)
     finally:
         await client.aclose()
-    assert sent[0]['tool_choice'] == {'type': 'any'}
-    assert [tool['name'] for tool in sent[0]['tools']] == [NAME]
-    assert 'thinking' not in sent[0] and 'output_config' not in sent[0]
-    assert reply.tool_calls[0].name == NAME and reply.usage.input == 30
+    (body,) = sent
+    assert 'tool_choice' not in body or body['tool_choice'] != {'type': 'any'}
+    assert [tool['name'] for tool in body['tools']] == ['review_evidence']
+    assert 'thinking' not in body
+    assert reply.usage.input == 30 and budget.calls == 1 and budget.agent_runtime_reads == 1
 
 
 @pytest.mark.parametrize('thinking,streaming', [(True, False), (False, True)])

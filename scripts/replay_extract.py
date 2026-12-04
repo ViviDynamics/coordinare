@@ -73,6 +73,9 @@ ENUM_PATTERN = re.compile(r'^[a-z][a-z0-9_]{0,63}$')
 ROOT = re.compile(r'^(\{(?:cache|repo|scratch)\}|/)')
 FENCED_JSON = re.compile(r'```(?:json)?\s*(\{.*\})\s*```', re.DOTALL)
 CORRECTION_PREFIX = 'Your answer did not satisfy'
+# coordinare.services.agent_runtime.request_stage.RUNTIME_CALL_ID_PREFIX: a turn whose calls all carry it was made by
+# the runtime (a required read), not by the model, so it is no model reply to replay. It still counts as a turn.
+RUNTIME_CALL_ID_PREFIX = 'runtime_call_'
 
 
 class RefusedFixture(Exception):  # noqa: N818 - the extractor's own refusal, not a programming error
@@ -360,6 +363,13 @@ def candidate_of(text: str) -> dict[str, Any] | None:
     return value if isinstance(value, dict) else None
 
 
+def runtime_turn(message: dict[str, Any]) -> bool:
+    """An assistant turn the runtime made itself: only tool calls, each with the runtime's call identity."""
+    content = message['content'] if isinstance(message['content'], list) else []
+    return bool(content) and all(block.get('type') == 'tool_use'
+                                 and str(block.get('id', '')).startswith(RUNTIME_CALL_ID_PREFIX) for block in content)
+
+
 def checkpoint_steps(path: Path, turns: set[int] | None, known: set[str]) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Each selected assistant turn of one session, with the correction that answered it."""
     data, session = load_checkpoint(path)
@@ -386,7 +396,7 @@ def checkpoint_steps(path: Path, turns: set[int] | None, known: set[str]) -> tup
     steps = []
     key = f"checkpoint:{path.parent.name[:8]}/{path.name[3:19]}"
     for number, index, message in replies:
-        if turns is not None and number not in turns:
+        if (turns is not None and number not in turns) or runtime_turn(message):
             continue
         reply: dict[str, Any] = {}
         content = message['content'] if isinstance(message['content'], list) else []

@@ -181,17 +181,16 @@ def test_invalid_unicode_is_diagnostic_without_rewriting_candidate() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('complete_reads', [True, False])
-async def test_phase_reports_all_unread_evidence_with_first_schema_correction(complete_reads: bool) -> None:
-    from nare import ToolCall
-
+async def test_required_reads_finish_before_the_first_answer_so_its_correction_names_no_unread_evidence() -> None:
+    """The unread packet, requested source and observation used to reach the first correction when a provider
+    answered past a forced read. The runtime now delivers all three before the model's first request, so the first
+    correction carries only the answer's own diagnostic."""
     from coordinare.services.environment_agent import (
         EnvironmentPhaseRequest,
         ObservationTools,
         PinnedSourceTools,
         run_environment_phase,
     )
-    from coordinare.services.environment_attempt import EnvironmentDiscoveryError
     from coordinare.services.environment_discovery import DiscoveryLimits
     from coordinare.services.environment_inspection import SourceInspection
 
@@ -201,52 +200,31 @@ async def test_phase_reports_all_unread_evidence_with_first_schema_correction(co
     await sources.read({'path': 'README.md'})
     observations = ObservationTools()
     observation = json.loads(await observations.add({'result': 'Fictional runtime observation. ' * 3000}))
-    observation_id = observation['observation_id']
+    assert observation['observation_id'] in observations.catalogs
     assert sources.issues() and observations.issues()
-    source_receipt = sources.catalogs['README.md'].receipt()
-    observation_receipt = observations.catalogs[observation_id].receipt()
     admitted = []
     first_feedback = []
-    diagnostic_receipts = []
 
     class CompletingTransport(ScriptedTransport):
         required_tool_choice = 'required'
         evidence: Any
-        initial_evidence_receipt: Any
 
         async def turn(self, messages: Any, tools: Any, *, tool_choice: str | None = None) -> Reply:
+            assert tool_choice is None
+            # Every required read is in the conversation before the model is asked anything.
+            assert not sources.issues() and not observations.issues() and not self.evidence.remaining_required
             self.requests.append({'messages': deepcopy(messages), 'tools': tools})
             if len(self.requests) == 1:
                 return Reply([{'type': 'text', 'text': json.dumps(candidate('x' * 2266))}],
                     [], Usage(input=1, output=1), 'end_turn')
-            if len(self.requests) == 2:
-                first_feedback.append(str(messages[-1].content))
-                diagnostic_receipts.append((sources.catalogs['README.md'].receipt(),
-                    observations.catalogs[observation_id].receipt(), self.evidence.receipt(), list(admitted)))
-            if not complete_reads:
-                return Reply([{'type': 'text', 'text': json.dumps(candidate())}],
-                    [], Usage(input=1, output=1), 'end_turn')
-            if tool_choice == 'required':
-                call = ToolCall(str(len(self.requests)), 'continue_required_reads', {})
-            elif sources.issues():
-                call = ToolCall(str(len(self.requests)), 'read_source', {'path': 'README.md'})
-            elif observations.issues():
-                call = ToolCall(str(len(self.requests)), 'read_observation', {'observation_id': observation_id})
-            elif self.evidence.remaining_required:
-                call = ToolCall(str(len(self.requests)), 'review_evidence', {})
-            else:
-                return Reply([{'type': 'text', 'text': json.dumps(candidate())}],
-                    [], Usage(input=1, output=1), 'end_turn')
-            assert call.name in {tool['name'] for tool in tools}
-            return Reply([{'type': 'tool_use', 'id': call.id, 'name': call.name, 'input': call.args}],
-                [call], Usage(input=1, output=1), 'tool_use')
+            first_feedback.append(str(messages[-1].content))
+            return Reply([{'type': 'text', 'text': json.dumps(candidate())}], [], Usage(input=1, output=1), 'end_turn')
 
     transport = CompletingTransport('')
 
     class Runtime:
         async def run(self, req: Any) -> Any:
             transport.evidence = req.evidence_catalog
-            transport.initial_evidence_receipt = req.evidence_catalog.receipt()
             return await NareRuntime(transport=transport).run(req)
 
     def validate(answer: Any) -> Any:
@@ -260,24 +238,15 @@ async def test_phase_reports_all_unread_evidence_with_first_schema_correction(co
         envelope='scope_assessment', schema=review_request(None).answer_schema,
         validate=validate, runtime=Runtime(), budget=budget, phase_timeout_seconds=10,
         source_tools=sources, observations=observations)
-    if complete_reads:
-        result = await run_environment_phase(phase)
-        assert result.agent.status == 'accepted' and result.data == candidate()['scope_assessment']
-        assert not result.evidence.remaining_required
-    else:
-        with pytest.raises(EnvironmentDiscoveryError) as held:
-            await run_environment_phase(phase)
-        assert held.value.code == 'attempt_schema_limit'
-        assert sources.issues() and observations.issues() and transport.evidence.remaining_required
-        assert not admitted
+    result = await run_environment_phase(phase)
+    assert result.agent.status == 'accepted' and result.data == candidate()['scope_assessment']
+    assert not result.evidence.remaining_required
     assert len(first_feedback) == 1 and '2266' in first_feedback[0]
-    assert all(name in first_feedback[0] for name in ('read_source', 'read_observation', 'review_evidence'))
-    assert diagnostic_receipts == [(source_receipt, observation_receipt, transport.initial_evidence_receipt, [])]
-    if complete_reads:
-        assert admitted == [candidate()['scope_assessment']]
-        assert not sources.issues() and not observations.issues()
+    assert not any(name in first_feedback[0] for name in ('read_source', 'read_observation', 'review_evidence'))
+    assert admitted == [candidate()['scope_assessment']]
     assert budget.schema_repairs == budget.max_schema_repairs == 1
-    assert budget.calls == budget.calls_completed == len(transport.requests)
+    assert budget.calls == budget.calls_completed == len(transport.requests) == 2
+    assert budget.agent_runtime_reads >= 3  # The packet, the rest of the source and the observation.
 
 
 def test_a_text_bound_correction_names_how_much_to_cut_and_a_target_with_margin() -> None:

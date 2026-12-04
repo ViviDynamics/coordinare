@@ -147,6 +147,26 @@ def test_extraction_joins_replies_to_their_refusals_and_redacts(tmp_path: Path) 
     assert 'Makefile' not in (out / 'mini-run' / 'mini.json').read_text()
 
 
+def test_runtime_delivered_reads_are_turns_but_not_model_replies(tmp_path: Path) -> None:
+    from coordinare.services.agent_runtime.request_stage import RUNTIME_CALL_ID_PREFIX
+    assert extract.RUNTIME_CALL_ID_PREFIX == RUNTIME_CALL_ID_PREFIX
+    read = {'role': 'assistant', 'content': [{'type': 'tool_use', 'id': RUNTIME_CALL_ID_PREFIX + '0' * 24,
+                                              'name': 'continue_required_reads', 'input': {}}]}
+    session = {'messages': [
+        {'role': 'user', 'content': [{'type': 'text', 'text': 'task'}]}, read,
+        {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': read['content'][0]['id'],
+                                      'content': '{"pages":[],"unread_count":0}'}]},
+        {'role': 'assistant', 'content': [{'type': 'text', 'text': '{"answer": {}}'}]},
+    ]}
+    path = tmp_path / ('v1-' + 'b' * 64 + '.json')
+    path.write_text(json.dumps({'identity': {'attempt_id': 'a' * 64, 'phase': 'review', 'role': 'reviewer'},
+                                'session_text': json.dumps(session)}))
+    steps, _ = extract.checkpoint_steps(path, None, set())
+    assert [step['turn'] for step in steps] == [2]  # The runtime's read is turn 1, and no step.
+    assert extract.runtime_turn(read)
+    assert not extract.runtime_turn({'role': 'assistant', 'content': [dict(read['content'][0], id='call-1')]})
+
+
 @pytest.mark.asyncio
 async def test_the_replay_transport_stops_where_the_harness_leaves_the_recording() -> None:
     step = ReplayStep('c', None, 1, {'tool_calls': [{'name': 'continue_required_reads', 'args': {}}]},

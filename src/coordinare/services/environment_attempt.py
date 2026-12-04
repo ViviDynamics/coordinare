@@ -210,6 +210,9 @@ class AttemptBudget:
     agent_usage_unknown: int = 0
     agent_compactions: int = 0
     agent_retries: int = 0
+    # Required-read turns the runtime delivered itself, without a model call (in-process diagnostics, not persisted).
+    # A forced continue_required_reads request was 807 of 1,134 model calls in a 7.6h run and decided nothing.
+    agent_runtime_reads: int = 0
     agent_evidence_protocol: int = EVIDENCE_PROTOCOL
     agent_evidence_errors: int = 0
     agent_evidence_error_receipts: set[str] = field(default_factory=set, repr=False)
@@ -377,7 +380,7 @@ class AttemptBudget:
                 "finish_reasons": dict(self.finish_reasons), "metadata_available": self.metadata_available,
                 "transport_fallbacks": self.transport_fallbacks,
                 "agent_usage_unknown": self.agent_usage_unknown, "agent_compactions": self.agent_compactions,
-                "agent_retries": self.agent_retries,
+                "agent_retries": self.agent_retries, "agent_runtime_reads": self.agent_runtime_reads,
                 "invalid_evidence_calls": self.agent_evidence_errors,
                 "shard_agents": self.shard_agents, "shard_schema_repairs": self.shard_schema_repairs,
                 "max_phase_schema_repairs": max(self.agent_phase_schema_repairs.values(), default=0),

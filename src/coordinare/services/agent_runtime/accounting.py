@@ -114,6 +114,15 @@ class BudgetBridge:
             self.failure_code = exc.code
             raise
 
+    def runtime_call(self) -> None:
+        """A turn the runtime answered itself: counted apart from model calls, never against their allowances."""
+        try:
+            self.budget.check()
+        except EnvironmentDiscoveryError as exc:
+            self.failure_code = exc.code
+            raise
+        self.budget.agent_runtime_reads += 1
+
 
 class ExtendedTransport(Protocol):
     async def turn(self, messages: list[Message], tools: list[dict[str, Any]], **kwargs: Any) -> Reply: ...
@@ -238,6 +247,8 @@ class BudgetTransport:
                    response_schema: dict[str, Any] | None = None, tool_choice: str | None = None,
                    response_mode: str | None = None) -> Reply:
         selection = self._selection(tools, response_schema, response_mode, tool_choice)
+        if selection.runtime_call is not None:
+            return await self._runtime_reply(selection)
         kwargs = self._parameters(self.inner.turn, selection.response_schema, selection.tool_choice, selection.response_mode)
         async with self._record(messages, selection) as (receipt, record):
             reply = await cast('ExtendedTransport', self.inner).turn(messages, selection.tools, **kwargs)
@@ -251,6 +262,9 @@ class BudgetTransport:
                           response_mode: str | None = None) -> AsyncIterator[Delta | Reply]:
         inner = cast('ExtendedTransport', self.inner)
         selection = self._selection(tools, response_schema, response_mode, tool_choice)
+        if selection.runtime_call is not None:
+            yield await self._runtime_reply(selection)
+            return
         kwargs = self._parameters(inner.stream_turn, selection.response_schema, selection.tool_choice, selection.response_mode)
         async with (self._record(messages, selection) as (receipt, record),
                     aclosing(inner.stream_turn(messages, selection.tools, **kwargs)) as stream):
@@ -263,8 +277,22 @@ class BudgetTransport:
     def _selection(self, tools: list[dict[str, Any]], schema: dict[str, Any] | None,
                    mode: str | None, choice: str | None) -> RequestSelection:
         if self.request_stage is not None:
-            return self.request_stage.select(tools, schema, mode, choice)
+            try:
+                return self.request_stage.select(tools, schema, mode, choice)
+            except EnvironmentDiscoveryError as exc:
+                # nare ends the run on a transport exception without its code; the domain hold keeps it.
+                self.bridge.failure_code = self.bridge.failure_code or exc.code
+                raise
         return RequestSelection(tools, schema, mode, choice)
+
+    async def _runtime_reply(self, selection: RequestSelection) -> Reply:
+        """The stage's own call, without a request: no model-call reservation, context bytes or call-log record.
+
+        The checkpoint still advances first, as it did before a forced request, so a resume finds the same state.
+        """
+        await self.before_send()
+        self.bridge.runtime_call()
+        return selection.runtime_reply()
 
     def _validate_stage(self, selection: RequestSelection, reply: Reply) -> None:
         try:
