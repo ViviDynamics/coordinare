@@ -171,7 +171,7 @@ _SHARD_CRITERION_RULES = (
     'Return {"shard_summary":{"criteria":[...],"cross_references":[...],"questions":[...]}}. '
     + GRANULARITY_GUIDANCE
 )
-# monorepo-scope-003: every shard agent was told to report what "your shard or the spine" establishes, so 32 shards each
+# A large-monorepo run: every shard agent was told to report what "your shard or the spine" establishes, so 32 shards each
 # restated the root files' obligations (222 of 668 criteria cited only root files). The root files are now authored
 # once, by their own agent, and are context only for every other shard.
 SHARD_AUTHOR_INSTRUCTIONS = (
@@ -1027,7 +1027,7 @@ class ShardedScope:
                                                       split=self._split, concurrency=self.concurrency)]
         assigned: set[str] = set(saved.get('assigned', []))
         generation = int(saved.get('generation', 0))
-        # Each path is routed once, so following references always terminates. monorepo-scope-003 followed references
+        # Each path is routed once, so following references always terminates. A large-monorepo run followed references
         # for three rounds (100 shards) and ran out its attempt; what is left after the bound stays unread, listed
         # to reviewers, who may require it read.
         while generation < MAX_FOLLOW_UP_ROUNDS:

@@ -98,7 +98,7 @@ class Router:
                                   'cross_references': [], 'questions': [AUTHOR_ONLY]}}
 
     def spine(self, messages, user):
-        # The root files' own obligations are authored once, by the spine agent (monorepo-scope-003).
+        # The root files' own obligations are authored once, by the spine agent (issue 376).
         if len(messages) == 2:
             return {'tool': 'read_files', 'paths': list(self.plan.spine)}
         return {'shard_summary': {'criteria': [criterion('README.md', 'root make test')],

@@ -81,7 +81,7 @@ class ChainRouter(Router):
 
 @pytest.mark.asyncio
 async def test_references_are_followed_for_two_rounds_and_the_rest_stays_unread_for_reviewers():
-    # monorepo-scope-003 followed references for three rounds (100 shards) and ran out its attempt (issue 376).
+    # A large-monorepo run followed references for three rounds (100 shards) and ran out its attempt (issue 376).
     from coordinare.services.environment_shard_scope import MAX_FOLLOW_UP_ROUNDS
     contract = await run(ChainRouter())
     followed = CHAIN[:MAX_FOLLOW_UP_ROUNDS]
