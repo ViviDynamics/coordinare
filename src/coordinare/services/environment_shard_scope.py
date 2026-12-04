@@ -1513,22 +1513,33 @@ def _release_not_applied(revision: ScopeRevision, *, base: ScopeDefinition, defi
     """dettmore-scope-003: asked eight times to release a required criterion that needs network on every run, the
     reviser added seven not_applicable copies of it instead and left the required one in place, so every review raised
     it again until the scope revision limit. Adding a non-required criterion beside a release finding's still-required
-    target is that mistake; the correction names the in-place reassessment instead."""
-    if ledger is None or not any(criterion.applicability != 'required' for criterion in revision.add):
+    target is that mistake; the correction names the in-place reassessment instead.
+
+    Beside means citing one of the target's sources. dettmore-scope-008: the reviser kept the target required, as the
+    guidance allows, and added not_applicable criteria for a coverage finding about unrelated CI jobs; every reply was
+    refused for those additions until the schema allowance ran out."""
+    if ledger is None:
+        return []
+    added = [criterion for criterion in revision.add if criterion.applicability != 'required']
+    if not added:
         return []
     still = {criterion.id for criterion in definition.criteria if criterion.applicability == 'required'}
-    required = {criterion.id for criterion in base.criteria if criterion.applicability == 'required'}
-    targets = sorted({identifier for record in ledger.records if record.id in finding_ids
-                      and record.proposal.category in RELEASE_CATEGORIES
-                      for identifier in record.proposal.affected_ids if identifier in required and identifier in still})
+    required = {criterion.id: criterion for criterion in base.criteria if criterion.applicability == 'required'}
+    candidates = {identifier for record in ledger.records if record.id in finding_ids
+                  and record.proposal.category in RELEASE_CATEGORIES
+                  for identifier in record.proposal.affected_ids if identifier in required and identifier in still}
+    targets = sorted(identifier for identifier in candidates
+                     if any(set(criterion.sources) & set(required[identifier].sources) for criterion in added))
     if not targets:
         return []
     return [{'code': 'scope_release_not_applied', 'location': ['scope_revision', 'add'], 'criterion_ids': targets,
-             'guidance': 'A release finding names these required criteria. To release one, reassess it in place: add '
-                         'an entry to scope_revision.reassess with its criterion_id and the same criterion with '
-                         'applicability not_applicable and the cited reason. Do not add a new not_applicable '
-                         'criterion beside it; the required one would stay. If you keep it required instead, add '
-                         'nothing for it and explain why in your finding response.'}]
+             'guidance': 'A release finding names these required criteria, and this revision adds a not_applicable '
+                         'criterion citing their sources beside them. To release one, reassess it in place: add an '
+                         'entry to scope_revision.reassess with its criterion_id and the same criterion with '
+                         'applicability not_applicable and the cited reason. To keep part of it required, release it '
+                         'that way and add a new required criterion for the part that runs offline. Do not add a new '
+                         'not_applicable criterion beside it; the required one would stay. If you keep it required '
+                         'instead, add nothing for it and explain why in your finding response.'}]
 
 
 def finding_capacities(remaining: int, parts: int) -> list[int]:
