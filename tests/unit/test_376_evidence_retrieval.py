@@ -66,8 +66,7 @@ class RecoveringReader(EagerProvider):
         self.need_inventory = need_inventory
 
     async def turn(self, messages, tools, **kwargs):
-        if kwargs.get('tool_choice') == 'required':
-            return await super().turn(messages, tools, **kwargs)
+        assert kwargs.get('tool_choice') != 'required'  # Required reads are the runtime's.
         self.sent.append({'tools': tools})
         payloads = []
         for message in messages:
@@ -168,8 +167,7 @@ async def test_cursor_beyond_possible_matches_is_empty_without_integer_overflow(
 async def test_locator_invalid_calls_use_existing_attempt_wide_allowance(tmp_path):
     class InvalidLocator(EagerProvider):
         async def turn(self, messages, tools, **kwargs):
-            if kwargs.get('tool_choice') == 'required':
-                return await super().turn(messages, tools, **kwargs)
+            assert kwargs.get('tool_choice') != 'required'  # Required reads are the runtime's.
             self.sent.append({'tools': tools})
             return tool_reply('locate_evidence', {'query': ''}, len(self.sent))
 

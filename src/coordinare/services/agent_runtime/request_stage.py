@@ -2,12 +2,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import Any, Protocol
+from uuid import uuid4
+
+from nare import Reply, ToolCall, Usage
 
 from coordinare.services.agent_runtime.errors import refuse_agent
 
-if TYPE_CHECKING:
-    from nare import Reply
+# Prefix of the tool-call identity on a call the runtime made itself, so a transcript or replay can tell it from a
+# model's. It stays within the 40 characters and [A-Za-z0-9_] that provider tool-call identities accept.
+RUNTIME_CALL_ID_PREFIX = 'runtime_call_'
 
 
 @dataclass(frozen=True)
@@ -17,10 +21,21 @@ class RequestSelection:
     response_mode: str | None = None
     tool_choice: str | None = None
     allowed_calls: frozenset[str] | None = None
+    # A zero-argument tool the runtime calls itself on this turn. No request is sent and no model call is reserved:
+    # the turn's reply is runtime_reply(), so nare runs the tool and the conversation holds the same tool_use and
+    # tool_result a model forced to make this call would have produced.
+    runtime_call: str | None = None
 
     def metadata(self) -> dict[str, Any]:
         return {'tools': self.tools, 'response_schema': self.response_schema,
                 'response_mode': self.response_mode, 'tool_choice': self.tool_choice}
+
+    def runtime_reply(self) -> Reply:
+        if self.runtime_call is None:
+            refuse_agent('This request stage needs a model request.', code='agent_request_stage_violation')
+        call = ToolCall(RUNTIME_CALL_ID_PREFIX + uuid4().hex[:24], self.runtime_call, {})
+        return Reply([{'type': 'tool_use', 'id': call.id, 'name': call.name, 'input': {}}], [call], Usage(),
+                     'tool_use')
 
     def validate_reply(self, reply: Reply) -> None:
         if self.allowed_calls is not None and any(call.name not in self.allowed_calls for call in reply.tool_calls):

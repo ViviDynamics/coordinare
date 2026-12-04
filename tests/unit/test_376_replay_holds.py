@@ -51,7 +51,7 @@ from coordinare.services.environment_shard_construction import (
 )
 from coordinare.services.environment_shard_scope import combine_round
 from tests.replay.fixtures import ReplayFixture, load_fixture
-from tests.replay.transport import ReplayTransport
+from tests.replay.transport import ReplayDiverged, ReplayTransport
 from tests.unit.test_353_review_findings_flow import review
 from tests.unit.test_353_scope_contract import COMMIT, Replies, criterion, proposal, run
 from tests.unit.test_353_scope_contract import review as scope_review
@@ -64,28 +64,29 @@ GROUPS = ('requirements', 'install', 'checks', 'services')
 # ----- nare-native-046: a reply of 20 invalid parallel calls -----
 
 class FinishReview:
-    """What the session does after the recording: finish the required reads, read the rest, then answer."""
+    """What the session does after the recording: read anything still unread, then answer."""
 
     async def turn(self, messages: Any, tools: Any, *, tool_choice: str | None = None) -> Reply:
+        assert tool_choice is None  # Required reads are delivered by the runtime, never forced on the model.
         unread = 1
         for message in messages:
             for block in message.content:
                 if block.get('type') == 'tool_result' and not block.get('is_error'):
                     unread = json.loads(block['content'])['unread_count']
-        if tool_choice == 'required' or unread:
-            name = 'continue_required_reads' if tool_choice == 'required' else 'review_evidence'
-            call = ToolCall(f'finish-{len(messages)}', name, {})
-            return Reply([{'type': 'tool_use', 'id': call.id, 'name': name, 'input': {}}], [call],
+        if unread:
+            call = ToolCall(f'finish-{len(messages)}', 'review_evidence', {})
+            return Reply([{'type': 'tool_use', 'id': call.id, 'name': call.name, 'input': {}}], [call],
                          Usage(input=10, output=5), 'tool_use')
         return Reply([{'type': 'text', 'text': json.dumps(review())}], [], Usage(input=10, output=5), 'end_turn')
 
 
 @pytest.mark.asyncio
-async def test_046_a_recorded_reply_of_twenty_invalid_calls_costs_one_strike(tmp_path: Any) -> None:
+async def test_046_the_forced_turn_that_drew_twenty_invalid_calls_is_never_requested(tmp_path: Any) -> None:
     """The recorded first reply of a shard author: 20 parallel continue_required_reads calls with an invented
     argument, sent while that tool was the only one offered and tool_choice was required. The run charged all 20
-    against the session's allowance of 8 and held before the model saw a refusal. Replayed into a session with the
-    same first-turn protocol, the reply is one strike, and the next request carries all 20 refusals."""
+    against the session's allowance of 8 and held before the model saw a refusal. The runtime now makes that call
+    itself, so the request the recording answered is never sent: the model is first asked with the packet already
+    read and its real tools offered, and nothing is charged."""
     fixture = load_fixture('nare-native-046', 'first-reply-batch')
     (step,) = fixture.steps
     calls = step.reply['tool_calls']
@@ -93,20 +94,27 @@ async def test_046_a_recorded_reply_of_twenty_invalid_calls_costs_one_strike(tmp
     assert all(call['args'] for call in calls)  # Each call invented an argument; the tool takes none.
     assert step.recorded['refusal_codes'] == ['invalid_tool_arguments'] * 20
     assert step.recorded['evidence_strikes'] == 20 > MAX_INVALID_EVIDENCE_CALLS
+    assert step.request == {'tools': ['continue_required_reads'], 'tool_choice': 'required'}
     assert fixture.hold['code'] == 'agent_evidence_call_limit'
 
-    transport = ReplayTransport(fixture.steps, then=FinishReview())
-    request = replace(phase(tmp_path, transport), budget=AttemptBudget(max_calls=40))
+    replay = ReplayTransport(fixture.steps, then=FinishReview())
+    request = replace(phase(tmp_path, replay), budget=AttemptBudget(max_calls=40))
     assert request.budget.agent_evidence_protocol == EVIDENCE_PROTOCOL == 2
+    with pytest.raises(EnvironmentDiscoveryError):
+        await run_environment_phase(request)
+    with pytest.raises(ReplayDiverged):
+        replay.assert_followed()  # The recorded request is not the one the harness sends.
+    ((names, choice),) = replay.offered
+    assert choice is None and 'continue_required_reads' not in names and 'review_evidence' in names
+    assert request.budget.agent_runtime_reads >= 1 and request.budget.agent_evidence_errors == 0
+
+    live = ReplayTransport([], then=FinishReview())  # No recorded step: the session as it runs now.
+    request = replace(phase(tmp_path / 'live', live), budget=AttemptBudget(max_calls=40))
     result = await run_environment_phase(request)
-    transport.assert_followed()
-    assert result.agent.status == 'accepted'  # No hold: the session goes on to answer.
-    assert request.budget.agent_evidence_errors == 20  # Every invalid call is still recorded...
-    assert list(request.budget.agent_evidence_phase_errors.values()) == [1]  # ...as one strike for the reply.
-    refusals = [block for message in transport.requests[1] for block in message.content
-                if block.get('type') == 'tool_result']
-    assert len(refusals) == 20
-    assert all(block['is_error'] and 'takes no parameters' in block['content'] for block in refusals)
+    live.assert_followed()
+    assert result.agent.status == 'accepted'
+    assert request.budget.calls == 1 == len(live.offered)
+    assert request.budget.agent_evidence_errors == 0 and not request.budget.agent_evidence_phase_errors
 
 
 # ----- nare-native-045: one obligation per correction -----

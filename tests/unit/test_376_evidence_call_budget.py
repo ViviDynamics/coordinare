@@ -23,12 +23,9 @@ from tests.unit.test_376_environment_review import phase, review
 
 
 def required_read_reply(owner: Any, choice: str | None) -> Reply | None:
-    if choice != 'required':
-        return None
-    owner.required_calls = getattr(owner, 'required_calls', 0) + 1
-    call = ToolCall('required-' + str(owner.required_calls), 'continue_required_reads', {})
-    return Reply([{'type': 'tool_use', 'id': call.id, 'name': call.name, 'input': {}}],
-                 [call], Usage(input=10, output=5), 'tool_use')
+    """Required reads are delivered by the runtime: a forced continue_required_reads request never arrives."""
+    assert choice != 'required'
+    return None
 
 
 class InvalidEvidenceTransport:

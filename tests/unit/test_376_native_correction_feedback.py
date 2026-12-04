@@ -56,7 +56,9 @@ async def test_domain_error_details_reach_the_next_native_model_request(mutation
     result = await run_environment_phase(request)
     assert result.value == EnvironmentManifest.model_validate(good)
     assert budget.schema_repairs == 1
-    assert budget.calls == budget.calls_completed == 3
+    # The proposal and its correction; the packet read is the runtime's and spends no call.
+    assert budget.calls == budget.calls_completed == 2
+    assert budget.agent_runtime_reads == 1
     if mutation == 'collision':
         assert 'record_id_collision' in transport.feedback
         assert json.dumps(['operational']) in transport.feedback

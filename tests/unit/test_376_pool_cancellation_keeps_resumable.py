@@ -15,21 +15,20 @@ from tests.unit.test_376_bootstrap_phases import PhaseTransport
 
 
 class FailingTransport(PhaseTransport):
-    """Fails its second request the way an exhausted provider retry does."""
+    """Fails its first model request (its required read is the runtime's) the way an exhausted provider retry does."""
 
     async def turn(self, messages: Any, tools: Any, *, tool_choice: str | None = None) -> Any:
-        if self.calls >= 1:
-            await asyncio.sleep(0.05)
-            raise EnvironmentDiscoveryError('provider request failed', code='provider_request_failed')
-        return await super().turn(messages, tools, tool_choice=tool_choice)
+        self.calls += 1
+        await asyncio.sleep(0.05)
+        raise EnvironmentDiscoveryError('provider request failed', code='provider_request_failed')
 
 
 class WaitingTransport(PhaseTransport):
-    """Waits on its second request until the pool cancels it."""
+    """Waits on its first model request until the pool cancels it."""
 
     async def turn(self, messages: Any, tools: Any, *, tool_choice: str | None = None) -> Any:
-        if self.calls >= 1:
-            await asyncio.Event().wait()
+        self.calls += 1
+        await asyncio.Event().wait()
         return await super().turn(messages, tools, tool_choice=tool_choice)
 
 

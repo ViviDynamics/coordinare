@@ -69,9 +69,8 @@ class PhaseTransport:
                         self.packet_pages.update({p['offset']: p['content'] for p in value['pages']
                                                   if p['source'] == '@phase-packet'})
                         self.read |= any(p['source'] == self.read_path for p in value['pages'])
-        if tool_choice == 'required':
-            call = ToolCall(str(self.calls), 'continue_required_reads', {})
-        elif not self.delivered:
+        assert tool_choice is None  # Required reads are delivered by the runtime, never forced on the model.
+        if not self.delivered:
             call = ToolCall(str(self.calls), 'review_evidence', {})
         elif self.read_path and not self.read:
             call = ToolCall(str(self.calls), 'read_source', {'path': self.read_path})
@@ -109,7 +108,9 @@ async def test_scope_author_and_reviewer_use_fresh_native_sessions(tmp_path: Any
     assert scope.source_assessment.assessment.verdict == 'accept'
     assert [r.identity.role for r in phases] == ['author', 'reviewer']
     assert [r.identity.phase for r in phases] == ['scope_author', 'scope_review']
-    assert all(not any(m.role == 'assistant' for m in t.messages[0]) for t in transports)
+    # Each session is fresh: its first request holds only the runtime's own required reads, no earlier reply.
+    assert all(block['type'] == 'tool_use' and block['id'].startswith('runtime_call_')
+               for t in transports for m in t.messages[0] if m.role == 'assistant' for block in m.content)
     assert scope.review_inputs == scope.definition.inputs
 
 

@@ -124,7 +124,7 @@ async def test_changed_cutoff_policy_refuses_saved_phase_before_inference(tmp_pa
     from coordinare.services.environment_attempt import EnvironmentDiscoveryError
     from tests.unit.test_376_required_reads import EagerProvider, ReadBarrierRuntime, experiment
 
-    req, runtime = experiment(tmp_path, EagerProvider(cancel_at=2), large=True)
+    req, runtime = experiment(tmp_path, EagerProvider(cancel_at=1), large=True)
     with pytest.raises(asyncio.CancelledError):
         await environment_agent.run_environment_phase(req)
     provider = EagerProvider()
