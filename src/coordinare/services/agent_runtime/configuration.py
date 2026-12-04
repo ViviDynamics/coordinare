@@ -1,12 +1,13 @@
 """Bind the existing conductor selection to a supported native transport."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from nare import make_transport
 
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
+from coordinare.services.model_output_cap import CAPPED_EFFORTS, phase_output_cap
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -27,6 +28,15 @@ class AgentModelConfig:
     api_key: str | None = field(default=None, repr=False)
     structured_transport: Literal['json_schema', 'tool_call', 'json_object'] = 'json_schema'
     request_timeout: float | None = None
+
+    def for_phase(self, phase: str) -> AgentModelConfig:
+        """This model with max_tokens lowered to the phase's output cap, the one the chat route applies, at an effort
+        the caps were measured at. A capped reply that reaches the limit stops with max_tokens, the same cutoff path
+        the configured maximum takes."""
+        cap = phase_output_cap(phase)
+        if cap is None or cap >= self.max_tokens or self.effort not in CAPPED_EFFORTS:
+            return self
+        return replace(self, max_tokens=cap)
 
     def transport(self, instructions: str) -> Transport:
 

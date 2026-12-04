@@ -29,6 +29,7 @@ from coordinare.services.environment_probes import ProbeEnvelope
 from coordinare.services.environment_proposal_patch import PATCH_SCHEMA
 from coordinare.services.model_output_cap import (
     output_token_cap,
+    phase_output_cap,
     provider_outage_seconds,
     repetition_guard,
 )
@@ -189,7 +190,7 @@ async def invoke_recorded(budget: AttemptBudget, chat: Callable[..., Awaitable[s
     """One model call (``invoke_chat``'s keywords), timed, recorded against its phase and bounded by its output cap."""
     phase = str(request['context_phase'])
     started = time.monotonic()
-    token = output_token_cap.set(OUTPUT_CAPS.get(phase))
+    token = output_token_cap.set(phase_output_cap(phase))
     guard = repetition_guard.set(True)
     outage = provider_outage_seconds.set(PROVIDER_OUTAGE_SECONDS)
     try:
@@ -199,14 +200,6 @@ async def invoke_recorded(budget: AttemptBudget, chat: Callable[..., Awaitable[s
         repetition_guard.reset(guard)
         output_token_cap.reset(token)
     return budget.record_reply(reply, phase=phase, seconds=time.monotonic() - started)
-
-
-# Output caps (including hidden reasoning) where valid replies are far below the global maximum: a backstop for
-# repetition the stream guard cannot see. Largest valid replies in the low-effort regression captures: triage
-# 4,875; scope authoring, review and revision 4,147; executable review 11,494; check authors 14,969. The
-# executable author ('discovery') writes whole manifests of about 17 K and keeps the configured maximum.
-OUTPUT_CAPS = {'scope_triage': 16384, 'scope_shard_author': 12288, 'scope_shard_review': 12288,
-               'scope_merge_review': 12288, 'scope_revision': 12288, 'review': 24576, 'executable_checks': 24576}
 
 
 async def invoke_chat(chat: Callable[..., Awaitable[str | DiscoveryChatReply]], messages: list[dict[str, str]],
