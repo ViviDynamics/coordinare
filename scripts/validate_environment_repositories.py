@@ -78,6 +78,7 @@ from coordinare.services.environment_runtime import (
     runtime_verifier_options,
 )
 from coordinare.services.environment_runtime_evidence import require_runtime_target
+from coordinare.services.environment_scope_reuse import AUTHORED_SEED, load_authored_scope
 from coordinare.services.run_transcript import TranscriptCollector
 
 if TYPE_CHECKING:
@@ -125,6 +126,9 @@ class Profile:
     private_service_runtime: dict[str, Any] | None = None
     # An earlier run's output directory: its accepted scope is offered to a fresh independent review.
     reuse_scope_from: Path | None = None
+    # An earlier (crashed) run's output directory: its authored, unreviewed scope seeds this run, which reviews it in
+    # full from round 1 with no earlier review state (maintainer ruling, issue 376). Not combinable with the above.
+    reuse_authored_scope_from: Path | None = None
     # An earlier finished run whose accepted contract is rebound to this run's target and executed without discovery.
     # resume_attempt picks its attempt-00N (default: the last). resume_mode "debug" (never gate evidence) executes it
     # with no review or model call; "reviewed" accepts it only through a fresh independent review in this run.
@@ -949,6 +953,21 @@ async def validate_repository(
             # As after an operator restart: the earlier attempt is archived, and begin_attempt offers its
             # accepted scope for a fresh review when the commit and protocol match.
             cache.environment_attempt_archive = [json.loads(prior.read_text())]
+    seed: dict[str, Any] | None = None
+    seed_refusal: EnvironmentDiscoveryError | None = None
+    if profile.reuse_authored_scope_from is not None:
+        if profile.reuse_scope_from is not None or profile.resume_from is not None:
+            seed_refusal = EnvironmentDiscoveryError(
+                "authored scope refused: it cannot be combined with --reuse-scope-from or --resume-from",
+                code="authored_scope_refused")
+        else:
+            try:
+                seed = load_authored_scope(profile.reuse_authored_scope_from, snapshot.name, snapshot.commit)
+            except EnvironmentDiscoveryError as exc:
+                seed_refusal = exc
+        if seed is not None:
+            # begin_attempt offers it to the new attempt in place of an archived accepted scope.
+            cache.environment_attempt_archive = [{AUTHORED_SEED: seed}]
     if (resume is not None and (reviewed or profile.max_execution_repairs)
             and (journal := archived_attempt(resume)) is not None):
         # As with --reuse-scope-from, the source run's accepted scope is offered for a fresh review: a reviewed
@@ -1010,6 +1029,9 @@ async def validate_repository(
         "outer_retry_loop_exercised": False,
         "profile": _profile_record(profile),
     }
+    if seed is not None:
+        # Gate eligibility is unchanged (the scope still meets a full fresh review here), but the reuse is stated.
+        result.update(scope_authoring_reused=True, seeded_from=seed["from"])
     if profile.resume_from is not None:
         # Not gate evidence unless a reviewed resume's fresh review accepts the rebound contract in this run.
         result.update(gate_eligible=False, mode=RESUME_MODES.get(profile.resume_mode, "resume_debug"),
@@ -1113,6 +1135,8 @@ async def validate_repository(
     try:
         if resume_refusal is not None:
             raise EnvironmentDiscoveryError("resume refused: " + resume_refusal, code="resume_refused")
+        if seed_refusal is not None:
+            raise seed_refusal
         await snapshot.verify()
         # One generation per execution repair the daemon's budget allows, plus the first; the journal's status ends it.
         # Dettmore e2e-47 stopped after a fixed three with one configured repair unused.
@@ -1209,6 +1233,8 @@ async def validate_repository(
         with contextlib.suppress(RuntimeError):  # an unconfirmed removal already holds the result
             await _release_kept(service, snapshot.name, kept, image, result)
         if isinstance(cache.environment_attempt, dict):
+            if seed is not None:
+                result["seeded_scope_adopted"] = cache.environment_attempt.get("scope_reused_from") == seed["from"]
             diagnostics = cache.environment_attempt.get("diagnostics", {})
             result["diagnostics"] = diagnostics
             if (result["stage"] in {"discovery", "repair_discovery", "resume", "resume_review"}
@@ -1347,6 +1373,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--keep-caches", action="store_true")
     parser.add_argument("--reuse-scope-from", type=Path, default=None,
                         help="Earlier run output whose accepted scope is reviewed afresh instead of authored again")
+    parser.add_argument("--reuse-authored-scope-from", type=Path, default=None,
+                        help="Earlier (crashed) run output whose authored, unreviewed scope seeds this run; it is "
+                             "reviewed in full from round 1 and no earlier review state is reused")
     parser.add_argument('--runtime-policy', type=Path, help='Explicit private-service platform policy JSON; image contents are verified')
     parser.add_argument("--resume-from", type=Path, default=None,
                         help="a finished run's output whose accepted contract is rebound to this run's target and "
@@ -1360,6 +1389,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.unattended and not args.execute:
         parser.error("--unattended requires --execute")
+    if args.reuse_authored_scope_from is not None and (args.reuse_scope_from is not None
+                                                       or args.resume_from is not None):
+        parser.error("--reuse-authored-scope-from cannot be combined with --reuse-scope-from or --resume-from")
     if args.resume_from is not None:
         if args.reuse_scope_from is not None:
             parser.error("--resume-from cannot be combined with --reuse-scope-from")
@@ -1397,6 +1429,7 @@ def main(argv: list[str] | None = None) -> int:
         agent_concurrency=args.agent_concurrency,
         private_service_runtime=load_runtime_policy(args.runtime_policy) if args.runtime_policy else None,
         reuse_scope_from=args.reuse_scope_from,
+        reuse_authored_scope_from=args.reuse_authored_scope_from,
         resume_from=args.resume_from,
         resume_attempt=args.resume_attempt,
         resume_mode=args.resume_mode,
