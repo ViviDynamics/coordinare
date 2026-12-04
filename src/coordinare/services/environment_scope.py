@@ -69,6 +69,15 @@ from coordinare.services.environment_response_schema import (
     invoke_recorded,
     response_schema,
 )
+from coordinare.services.environment_review_memory import (
+    hold_if_not_converging,
+    loop_state,
+    note_refused,
+    record_round,
+    refuse_unchanged_reopens,
+    remember_resolutions,
+    review_identity,
+)
 from coordinare.services.environment_scope_investigation import (
     ScopeInvestigationResponseError,
     absence_candidates,
@@ -346,6 +355,8 @@ def _request_rule_errors(assessment: ScopeAssessmentProposal, *, reviewer: Sourc
 
 def _validate_review(data: dict[str, Any], *, reviewer: SourceInspection, definition: ScopeDefinition,
                      ledger: FindingLedger, commit: str) -> tuple[ScopeAssessmentProposal, FindingLedger, SourceAssessmentRecord]:
+    if reviewer.budget is not None and reviewer.budget.scope_findings is ledger:
+        data = refuse_scope_reopens(reviewer.budget, data, definition=definition, reviewer=reviewer)
     assessment = ScopeAssessmentEnvelope.model_validate(normalize_source_assessment(data)).scope_assessment
     decisions = [decision.finding_id for decision in assessment.decisions]
     if len(decisions) != len(set(decisions)) or set(decisions) != {record.id for record in ledger.records}:
@@ -831,10 +842,17 @@ RESUME_SECONDS_PER_INPUT = 0.5
 
 async def conclude_review(budget: AttemptBudget, review: tuple[ScopeAssessmentProposal, FindingLedger, SourceAssessmentRecord],
                           *, definition: ScopeDefinition, reviewer: SourceInspection) -> ScopeContract | None:
-    """Publish one validated review; None means a revision round follows."""
+    """Publish one validated review; None means a revision round follows.
+
+    Every published review is a round of the scope review loop (maintainer ruling 2026-12-04): its open findings are
+    counted, and once three rounds in a row leave no fewer than the fewest seen, the attempt holds. The revision
+    budget is charged first, so it stays the outer limit."""
     assessment, ledger, record = review
     budget.scope_findings = ledger
     budget.scope_assessment = record
+    state = loop_state(budget, 'scope', scope_identity(budget, definition))
+    remember_resolutions(state, ledger, cited_ids=scope_cited_ids(budget, record), view=scope_view(definition))
+    record_round(budget, 'scope', ledger.open_ids(), assessment.verdict)
     if assessment.verdict == 'revise':
         budget.scope_phase = 'investigation' if _current_investigations(budget) else 'revision'
         budget.scope_revision_base_digest = definition.digest()
@@ -853,8 +871,63 @@ async def conclude_review(budget: AttemptBudget, review: tuple[ScopeAssessmentPr
         budget.error_code = 'scope_review_indeterminate'
         await budget.flush()
         _fail('scope_review_indeterminate')
+    await hold_if_not_converging(budget, 'scope')
     await budget.flush()
     return None
+
+
+def scope_identity(budget: AttemptBudget, definition: Any) -> str:
+    """The scope review memory's identity: source commit, inventory and the review policy."""
+    return review_identity(budget, source_commit=getattr(definition, 'source_commit', None),
+                           inventory_digest=getattr(definition, 'inventory_digest', None))
+
+
+def scope_view(definition: Any) -> Callable[[Collection[str]], Any]:
+    """The criteria a scope finding names, as its resolution was decided on; naming none, the whole definition."""
+    criteria = {criterion.id: criterion.model_dump(mode='json') for criterion in definition.criteria}
+
+    def view(ids: Collection[str]) -> Any:
+        return {identifier: criteria.get(identifier) for identifier in sorted(ids)} if ids else {'scope_digest': definition.digest()}
+    return view
+
+
+def scope_cited_ids(budget: AttemptBudget, record: Any) -> Callable[[Any], set[str]]:
+    """A scope finding's affected criteria, its author response's, and the criteria a covering decision named."""
+    responses = {item.get('finding_id'): item for item in budget.scope_responses if isinstance(item, dict)}
+    covering = {decision.finding_id: list(getattr(decision, 'criterion_ids', ()))
+                for decision in record.assessment.decisions}
+
+    def cited(finding: Any) -> set[str]:
+        response = responses.get(finding.id) or {}
+        return {*finding.proposal.affected_ids, *(response.get('affected_ids') or []), *covering.get(finding.id, [])}
+    return cited
+
+
+def refuse_scope_reopens(budget: AttemptBudget, data: Any, *, definition: ScopeDefinition,
+                         reviewer: SourceInspection) -> Any:
+    """A resolved scope finding stays resolved while the criteria it was decided on are unchanged (maintainer ruling
+    2026-12-04): a source_gap decision reopening it keeps the finding's last resolved decision instead, and the refusal
+    is recorded. A revision left with no finding and no gap is then an acceptance."""
+    ledger, record = budget.scope_findings, budget.scope_assessment
+    data = normalize_source_assessment(data)
+    assessment = data.get('scope_assessment') if isinstance(data, dict) else None
+    if (ledger is None or not ledger.reviews or record is None or not isinstance(assessment, dict)
+            or assessment.get('verdict') != 'revise' or not isinstance(assessment.get('decisions'), list)):
+        return data
+    state = loop_state(budget, 'scope', scope_identity(budget, definition))
+    prior = {decision.finding_id: decision.model_dump(mode='json') for decision in record.assessment.decisions}
+    decisions, refused = refuse_unchanged_reopens(
+        state, ledger, [item for item in assessment['decisions'] if isinstance(item, dict)],
+        is_open=lambda item: item.get('disposition') == 'source_gap', prior=prior, view=scope_view(definition))
+    if not refused:
+        return data
+    note_refused(budget, 'scope', refused)
+    # The kept decision cites what its reviewer read; the source is pinned, so those reads stand.
+    reviewer.inputs.update({path: record.reviewer_inputs[path] for finding_id in refused
+                            for path in prior[finding_id]['sources'] if path in record.reviewer_inputs})
+    gaps = any(item.get('disposition') == 'source_gap' for item in decisions)
+    verdict = 'revise' if assessment.get('findings') or gaps else 'accept'
+    return {**data, 'scope_assessment': {**assessment, 'decisions': decisions, 'verdict': verdict}}
 
 
 async def _discover_scope(request: _Request) -> ScopeContract:

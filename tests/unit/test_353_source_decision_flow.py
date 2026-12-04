@@ -140,21 +140,44 @@ async def test_stale_criterion_id_rejected_with_current_ids():
     assert error['current_criterion_ids'] == [scope.definition.criteria[0].id]
 
 
-@pytest.mark.asyncio
-async def test_resolved_finding_reopened_as_gap_blocks_acceptance():
-    def second(messages):
-        return assess('revise', findings=[gap_finding(issue='Second source omission')],
-                      decisions=[covered('F0001', ids(messages))])
+def _second(messages):
+    return assess('revise', findings=[gap_finding(issue='Second source omission')],
+                  decisions=[covered('F0001', ids(messages))])
 
-    def reopened(messages):
-        return assess('revise', decisions=[gap('F0001', kind='source_conflict'), covered('F0002', ids(messages))])
+
+def _reopened(messages):
+    return assess('revise', decisions=[gap('F0001', kind='source_conflict'), covered('F0002', ids(messages))])
+
+
+@pytest.mark.asyncio
+async def test_resolved_finding_reopened_as_gap_blocks_acceptance_once_its_inputs_changed():
+    def second(messages):
+        correction = {'finding_id': 'F0001', 'disposition': 'source_correction', 'sources': ['guide'],
+                      'rationale': 'The cited source shows the objection was mistaken'}
+        return assess('revise', findings=[gap_finding(issue='Second source omission')], decisions=[correction])
+
     response = [{'finding_id': 'F0002', 'rationale': 'Source evidence retained', 'sources': ['guide'], 'affected_ids': []}]
-    replies = Replies([READ_GUIDE, proposal(criterion()), objection(), revision(), second, revision(responses=response), reopened])
+    # F0001 named no criterion, so it was decided on the whole definition, which the next revision changes.
+    replies = Replies([READ_GUIDE, proposal(criterion()), objection(), revision(), second,
+                       revision(criterion(usability='One genuinely new operation'), responses=response), _reopened])
     budget = AttemptBudget(max_scope_revisions=2)
     with pytest.raises(EnvironmentDiscoveryError) as failure:
         await run(replies, budget=budget)
     assert failure.value.code == 'attempt_scope_revision_limit'
     assert budget.scope_findings.open_ids() == ['F0001'] and budget.scope_contract is None
+
+
+@pytest.mark.asyncio
+async def test_resolved_finding_reopened_with_unchanged_criteria_is_refused():
+    """Maintainer ruling 2026-12-04 (issue 376): a resolved finding stays resolved while what it was decided on is
+    unchanged; the reopen is refused for that finding and recorded."""
+    response = [{'finding_id': 'F0002', 'rationale': 'Source evidence retained', 'sources': ['guide'], 'affected_ids': []}]
+    replies = Replies([READ_GUIDE, proposal(criterion()), objection(), revision(), _second,
+                       revision(responses=response), _reopened])
+    budget = AttemptBudget(max_scope_revisions=2)
+    scope = await run(replies, budget=budget)
+    assert scope.finding_ledger.open_ids() == []
+    assert budget.review_memory['scope']['rounds'][-1]['refused_reopens'] == ['F0001']
 
 
 @pytest.mark.asyncio

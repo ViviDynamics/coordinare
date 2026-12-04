@@ -83,6 +83,7 @@ from coordinare.services.environment_repair_triage import (
     triage_failure,
 )
 from coordinare.services.environment_repair_trial import MAX_TRIALS_PER_REPAIR
+from coordinare.services.environment_review_memory import reset_convergence
 from coordinare.services.environment_scope import preserve_scope, released_criteria
 from coordinare.services.environment_scope_investigation import validate_investigation_history
 from coordinare.services.environment_scope_reopening import source_conflict_reopenings
@@ -212,6 +213,8 @@ class RepairJournal(BaseModel):
     scope_shards: dict[str, Any] | None = None
     # Divided executable progress; a part is reused only when its author's complete input digest matches.
     executable_parts: dict[str, Any] | None = None
+    # Issue 376 (2026-12-04): review loop convergence and sticky-review memory (environment_review_memory).
+    review_memory: dict[str, Any] | None = None
     # An archived attempt's accepted scope offered for a fresh review, and the record once adopted.
     scope_reuse: dict[str, Any] | None = None
     scope_reused_from: dict[str, Any] | None = None
@@ -463,6 +466,7 @@ def _save_scope_checkpoint(journal: RepairJournal, budget: AttemptBudget) -> Non
     journal.scope_shards = json.loads(json.dumps(budget.scope_shards)) if budget.scope_shards is not None else None
     journal.executable_parts = (json.loads(json.dumps(budget.executable_parts))
                                 if budget.executable_parts is not None else None)
+    journal.review_memory = json.loads(json.dumps(budget.review_memory)) if budget.review_memory is not None else None
     journal.scope_reuse = budget.scope_reuse
     journal.scope_reused_from = budget.scope_reused_from
     try:
@@ -659,6 +663,7 @@ def _budget(journal: RepairJournal, now: float) -> AttemptBudget:
     budget.scope_shards = json.loads(json.dumps(journal.scope_shards)) if journal.scope_shards is not None else None
     budget.executable_parts = (json.loads(json.dumps(journal.executable_parts))
                                if journal.executable_parts is not None else None)
+    budget.review_memory = json.loads(json.dumps(journal.review_memory)) if journal.review_memory is not None else None
     budget.scope_reuse = json.loads(json.dumps(journal.scope_reuse)) if journal.scope_reuse is not None else None
     budget.scope_reused_from = journal.scope_reused_from
     budget.scope_responses = [r.model_dump(mode="json") for r in journal.scope_responses]
@@ -1457,6 +1462,8 @@ def prepare_repair(cache: EnvCacheState, *, now: float | None = None) -> tuple[E
     # Maintainer ruling (2026-11-23): coverage revisions too. nare-native-031 held on attempt_coverage_limit in its
     # sixth generation: the first manifest's review used four of the attempt's eight, and five repairs the rest.
     journal.coverage_revisions = 0
+    # Maintainer ruling 2026-12-04: the convergence streak is the review loop's, and each generation is a new one.
+    journal.review_memory = reset_convergence(journal.review_memory, 'coverage')
     journal.status = 'discovering'
     new_path = cache.cache_dir.parent / _generation(journal)
     if new_path.exists() or new_path.is_symlink():

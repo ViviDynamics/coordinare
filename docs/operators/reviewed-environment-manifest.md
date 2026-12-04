@@ -438,7 +438,14 @@ time gate refuse any repair that cannot finish, so time is their real bound. The
 are zero to eight each (`manifest_max_schema_repairs`,
 `manifest_max_scope_revisions`, `manifest_max_coverage_revisions`, `manifest_max_execution_repairs`).
 `manifest_max_coverage_revisions` counts executable review revisions. A scope revision that is refused holds with
-`attempt_scope_revision_limit`; an executable revision that is refused holds with `attempt_coverage_limit`. An execution repair defaults to a delta: only the records the failed
+`attempt_scope_revision_limit`; an executable revision that is refused holds with `attempt_coverage_limit`. Within
+those budgets a review loop also holds once three review rounds in a row leave no fewer open findings than the fewest
+it has seen: `attempt_scope_review_not_converging` for scope review, `attempt_review_not_converging` for executable
+review. An accepting round never holds, and the attempt summary's `review_convergence` lists each loop's open findings
+per round. A resolved finding stays resolved while the records or criteria it was decided on are unchanged (a reviewer
+reopening it is refused for that finding, and the refusal is recorded), and a review part that accepted is carried to
+the next round without a model call while every input it cites is unchanged. Nothing is carried across a change of
+source commit, image, capabilities or review policy. An execution repair defaults to a delta: only the records the failed
 execution implicates are re-authored, as changed and added records, and an unchanged record keeps its standing. If the
 delta cannot be admitted or is not accepted by review, the full repair runs while budget remains. Set
 `manifest_delta_repair: false` to use the full repair for every execution repair. All categories share the original

@@ -172,6 +172,9 @@ class AttemptBudget:
     scope_reused_from: dict[str, Any] | None = field(default=None, repr=False)
     # Divided executable construction: completed global and check-group parts, keyed by what each author was given.
     executable_parts: dict[str, Any] | None = field(default=None, repr=False)
+    # Issue 376 (maintainer rulings 2026-12-04): each review loop's per-round open counts and flat streak, resolved
+    # findings' input digests, and the parts and reopens a round carried or refused (environment_review_memory).
+    review_memory: dict[str, Any] | None = field(default=None, repr=False)
     scope_contract: ScopeContract | None = field(default=None, repr=False)
     scope_findings: FindingLedger | None = field(default=None, repr=False)
     scope_assessment: SourceAssessmentRecord | None = field(default=None, repr=False)
@@ -361,6 +364,10 @@ class AttemptBudget:
 
     def summary(self) -> dict[str, Any]:
         """Only trusted stages/codes, counters and allowlisted provider metadata escape."""
+        from coordinare.services.environment_review_memory import (
+            convergence_summary,
+        )
+
         return {**finding_summary(self.finding_ledger),
                 **{"scope_" + key: value for key, value in finding_summary(self.scope_findings).items()},
                 "scope_criterion_count": len(self.scope_definition.criteria) if self.scope_definition is not None else 0,
@@ -386,4 +393,4 @@ class AttemptBudget:
                 "max_phase_schema_repairs": max(self.agent_phase_schema_repairs.values(), default=0),
                 "validation_codes": list(self.validation_codes),
                 "call_stats": {phase: dict(stats) for phase, stats in self.call_stats.items()},
-                "scope_reused_from": self.scope_reused_from}
+                "scope_reused_from": self.scope_reused_from, **convergence_summary(self.review_memory)}
