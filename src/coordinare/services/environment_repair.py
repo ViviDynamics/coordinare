@@ -89,7 +89,7 @@ from coordinare.services.environment_scope_reopening import source_conflict_reop
 from coordinare.services.environment_scope_reuse import (
     SCOPE_POLICY_VERSION,
     SCOPE_RULES,
-    reusable_scope,
+    scope_seed,
 )
 
 if TYPE_CHECKING:
@@ -743,8 +743,9 @@ def begin_attempt(cache: EnvCacheState, limits: DiscoveryLimits, *, outer_second
             max_coverage_revisions=limits.max_coverage_revisions, max_scope_revisions=limits.max_scope_revisions,
             max_execution_repairs=limits.max_execution_repairs)
         if previous is None:
-            # After an operator restart, an archived attempt's accepted scope is offered for a fresh review.
-            journal.scope_reuse = reusable_scope(cache.environment_attempt_archive, cache.bootstrap_commit_sha)
+            # After an operator restart, an archived attempt's accepted scope is offered for a fresh review (or an
+            # operator-prepared authored seed, for a full fresh review).
+            journal.scope_reuse = scope_seed(cache.environment_attempt_archive, cache.bootstrap_commit_sha)
     else:
         journal = previous
         if journal.last_error in RESUMABLE_ERRORS:

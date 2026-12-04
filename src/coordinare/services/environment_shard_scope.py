@@ -111,7 +111,11 @@ from coordinare.services.environment_scope_reopening import (
     current_source_conflicts,
     source_conflict_reopenings,
 )
-from coordinare.services.environment_scope_reuse import REUSED_REVIEWER_INPUTS, adopt_reused_scope
+from coordinare.services.environment_scope_reuse import (
+    REUSED_REVIEWER_INPUTS,
+    adopt_reused_scope,
+    require_authored_plan,
+)
 from coordinare.services.environment_shard_triage import (
     LISTING_OVERHEAD,
     TRIAGE_INSTRUCTIONS,
@@ -1657,7 +1661,12 @@ async def discover_source_scope(*, paths: Sequence[str], fetch: Fetch, chat: Cha
                                 **options: Unpack[ScopeRunOptions]) -> ScopeContract:
     """One conversation when the repository fits one share; otherwise the same protocol divided into shards."""
     request = _Request(paths, fetch, chat, commit, options['limits'], options['budget'], entries=options.get('entries'))
-    adopt_reused_scope(request.budget, commit=commit, paths=paths)
+    if adopt_reused_scope(request.budget, commit=commit, paths=paths):
+        limits = request.limits
+        planned = (build_plan(request.entries, context_tokens=limits.shard_context_tokens,
+                              max_file_bytes=limits.max_file_bytes, max_reads=limits.max_reads).digest()
+                   if request.entries and limits.shard_context_tokens and _sharded(request) else None)
+        require_authored_plan(request.budget, planned)
     if not _sharded(request):
         return await discover_scope(paths=paths, fetch=fetch, chat=chat, commit=commit, **options)
     _checked_inventory(paths, request.limits)
