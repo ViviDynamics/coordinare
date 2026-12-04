@@ -148,6 +148,7 @@ from coordinare.services.environment_proposal_patch import (
 from coordinare.services.environment_repair_triage import (
     GLOBAL,
     RepairTriage,
+    depends_on_closure,
     install_only_failure,
     is_admission,
     part_of,
@@ -166,6 +167,17 @@ from coordinare.services.environment_response_schema import (
     final_response_schema,
     invoke_recorded,
     response_schema,
+)
+from coordinare.services.environment_review_memory import (
+    carry_digest,
+    hold_if_not_converging,
+    loop_state,
+    note_carried,
+    note_refused,
+    record_round,
+    refuse_unchanged_reopens,
+    remember_resolutions,
+    review_identity,
 )
 from coordinare.services.environment_scope import (
     DEPLOYMENT_IMAGE_RULE,
@@ -1852,6 +1864,8 @@ async def _discover_attempt(
                 if await _url_revision(attempt, divided_build, candidate, manifest):
                     continue
                 assessment_data, reviewer_reads = await _review(attempt, divided_build, manifest)
+                assessment_data, reviewer_reads = _refuse_unchanged_reopens(attempt, manifest, assessment_data,
+                                                                            reviewer_reads)
                 attempt.reported_urls.update(item['url'] for item in attempt.missing_urls)
                 assessment = _validated_assessment(assessment_data, reviewer_reads, manifest, require_accept=False,
                                                    ledger=budget.finding_ledger)
@@ -2040,11 +2054,95 @@ def delta_rejection_detail(verdict: str, budget: AttemptBudget, releases: Collec
 
 async def _settle_review(attempt: _Attempt, build: DividedConstruction | None, assessment: CoverageAssessment,
                          assessment_data: dict[str, Any]) -> Literal["accept", "revise", "delta_revised"]:
-    """A rejected delta is revised or falls back first; any other review is checkpointed and charged as before."""
+    """A rejected delta is revised or falls back first; any other review is checkpointed and charged as before.
+
+    Every settled review is a round of the executable review loop (maintainer ruling 2026-12-04): its open findings
+    are counted, and once three rounds in a row leave no fewer than the fewest seen, the attempt holds. The revision
+    budget is charged first, so it stays the outer limit."""
+    _remember_round(attempt, assessment)
     if await _require_delta_accepted(attempt, build, assessment):
+        await hold_if_not_converging(attempt.budget, "coverage")
         return "delta_revised"
     await _checkpoint_finding_review(attempt.budget, assessment, assessment_data)
-    return "accept" if assessment.verdict == "accept" else "revise"
+    if assessment.verdict == "accept":
+        return "accept"
+    await hold_if_not_converging(attempt.budget, "coverage")
+    return "revise"
+
+
+def coverage_identity(budget: AttemptBudget, identity: Mapping[str, Any]) -> str:
+    """The executable review memory's identity: source commit, image and capabilities (without the cache mount, which
+    each execution repair relocates) and the review policy. Nothing is carried across a change of any of them."""
+    capabilities = identity.get("execution_capabilities")
+    stable = ({key: value for key, value in capabilities.items() if key != "cache_mount_path"}
+              if isinstance(capabilities, dict) else None)
+    return review_identity(budget, source_commit=identity.get("source_commit"),
+                           capabilities_digest=hashlib.sha256(_json(stable).encode()).hexdigest())
+
+
+def cited_records(manifest: EnvironmentManifest) -> Callable[[Collection[str]], Any]:
+    """The candidate's records a finding names, as its resolution was decided on: each named record with everything
+    it depends on, named requirements and criterion mappings. A finding naming none was decided on the whole candidate."""
+    def view(ids: Collection[str]) -> Any:
+        if not ids:
+            return {"manifest_digest": manifest.digest()}
+        named = finding_records(manifest, ids)
+        return {"records": depends_on_closure(manifest, named),
+                "requirements": {item.id: item.model_dump(mode="json") for item in manifest.requirements if item.id in named},
+                "criterion_checks": {criterion: list(checks) for criterion, checks in manifest.criterion_checks.items()
+                                     if criterion in named}}
+    return view
+
+
+def _cited_ids(attempt: _Attempt) -> Callable[[Any], set[str]]:
+    """A finding's own affected ids and those of the author response the reviewer adjudicated it with."""
+    responses = {response.finding_id: response for response in attempt.discovery.finding_responses}
+
+    def cited(record: Any) -> set[str]:
+        response = responses.get(record.id)
+        return {*record.proposal.affected_ids, *(response.affected_ids if response is not None else ())}
+    return cited
+
+
+def _remember_round(attempt: _Attempt, assessment: CoverageAssessment) -> None:
+    budget = attempt.budget
+    ledger = cast("FindingLedger", assessment.finding_ledger)
+    state = loop_state(budget, "coverage", coverage_identity(budget, attempt.identity))
+    if attempt.prior_manifests:
+        remember_resolutions(state, ledger, cited_ids=_cited_ids(attempt), view=cited_records(attempt.prior_manifests[-1]))
+    record_round(budget, "coverage", ledger.open_ids(), assessment.verdict)
+
+
+def _refuse_unchanged_reopens(attempt: _Attempt, manifest: EnvironmentManifest, data: dict[str, Any],
+                              reads: dict[str, str]) -> tuple[dict[str, Any], dict[str, str]]:
+    """A resolved finding stays resolved while nothing it was decided on changed (maintainer ruling 2026-12-04): a
+    reviewer reopening it is refused for that finding, which keeps its last resolved decision, and the refusal is
+    recorded. A revision left with nothing open or new is then an acceptance."""
+    budget, ledger = attempt.budget, attempt.budget.finding_ledger
+    if ledger is None or not ledger.reviews or data.get("verdict") != "revise":
+        return data, reads
+    state = loop_state(budget, "coverage", coverage_identity(budget, attempt.identity))
+    last = ledger.reviews[-1]
+    prior = {decision.finding_id: decision.model_dump(mode="json") for decision in last.decisions}
+    decisions, refused = refuse_unchanged_reopens(state, ledger, list(data.get("decisions") or []),
+                                                  is_open=lambda decision: decision.get("status") == "open",
+                                                  prior=prior, view=cited_records(manifest))
+    if not refused:
+        return data, reads
+    note_refused(budget, "coverage", refused)
+    # The kept decision cites what its reviewer read; the source is pinned, so those reads stand.
+    reads = {**reads, **{path: last.inputs[path] for finding_id in refused for path in prior[finding_id]["sources"]
+                         if path in last.inputs}}
+    categories = {record.id: record.proposal.category for record in ledger.records}
+    open_ids = [decision["finding_id"] for decision in decisions if decision.get("status") == "open"]
+    findings = list(data.get("findings") or [])
+    updated = {**data, "decisions": decisions}
+    if not findings and not open_ids:
+        updated.update(verdict="accept", capability_unavailable=False)
+    elif data.get("capability_unavailable") and not any(categories.get(fid) == "capability" for fid in open_ids) and not any(
+            isinstance(item, dict) and item.get("category") == "capability" for item in findings):
+        updated["capability_unavailable"] = False
+    return updated, reads
 
 
 DELTA_REVISION_INSTRUCTION = (
@@ -2793,6 +2891,7 @@ async def _divided_review(build: DividedConstruction, attempt: _Attempt, manifes
     base = compact_scope_identity({key: value for key, value in attempt.identity.items() if key != 'bound_scope_inputs'},
                                   build.scope)
     obligations = manifest_obligation_ids(manifest)
+    identity = coverage_identity(budget, attempt.identity)
 
     async def judge(group: CheckGroup | None) -> tuple[str, _CoverageProposal, dict[str, str]]:
         owner = GLOBAL_OWNER if group is None else group.prefix
@@ -2832,16 +2931,24 @@ async def _divided_review(build: DividedConstruction, attempt: _Attempt, manifes
         validate = partial(validate_review_part, inspection=inspection, owned=owned.get(owner, []), capacity=capacities[owner],
                            known=ReviewIds(obligations, [record.id for record in ledger.records], rulings,
                                            missing if group is None else (), ledger.records, owner=owner, groups=groups))
-        # Standing: a part with unchanged content keeps its reviewed verdict, without a new judgment.
-        key = hashlib.sha256(_json(review_part_messages(system, standing_view(shared), own)).encode()).hexdigest()
+        # Standing: a part with unchanged content keeps its reviewed verdict, without a new judgment; never across a
+        # change of the attempt's identity inputs.
+        key = hashlib.sha256((_json(review_part_messages(system, standing_view(shared), own)) + identity).encode()).hexdigest()
         saved = saved_part(budget, 'reviews', owner, key)
         if saved is not None:
             await inspection.bind_verified(saved['inputs'], phase='review')
             proposal, inputs = validate(saved['data'])
             return owner, proposal, inputs
+        carry_key = carry_digest(identity, cited_part_inputs(shared, own, owner))
+        if (carried := await _carried_part(budget, owner, carry_key, inspection, validate)) is not None:
+            proposal, inputs, prior = carried
+            save_part(budget, 'reviews', owner, key, data=prior['data'], inputs=prior['inputs'], cited=carry_key, carried=True)
+            note_carried(budget, 'coverage', owner, carry_key)
+            return owner, proposal, inputs
         proposal, inputs = await run_agent(build.context, inspection, messages,
                                            AgentTask('assessment', validate, decision_ids=owned.get(owner, [])))
-        save_part(budget, 'reviews', owner, key, data={'assessment': proposal.model_dump(mode='json')}, inputs=inputs)
+        save_part(budget, 'reviews', owner, key, data={'assessment': proposal.model_dump(mode='json')}, inputs=inputs,
+                  cited=carry_key)
         await budget.flush()
         return owner, proposal, inputs
 
@@ -2853,6 +2960,40 @@ async def _divided_review(build: DividedConstruction, attempt: _Attempt, manifes
     for _owner, _proposal, inputs in parts:
         reads.update(inputs)
     return combine_review([(owner, proposal) for owner, proposal, _inputs in parts], ledger), reads
+
+
+# What a review part's verdict does not rest on: the ledger's remaining finding capacity (it shrinks whenever any part
+# raises a finding) and the authors' responses, which a part that last accepted had nothing open to weigh against.
+CARRY_EXCLUDED = frozenset({'findings_capacity', 'finding_responses'})
+
+
+def cited_part_inputs(shared: Mapping[str, Any], own: Mapping[str, Any], owner: str) -> dict[str, Any]:
+    """The inputs a review part cites (maintainer ruling 2026-12-04): its own records, criteria and mappings, the
+    digest of every record they depend on, its mandatory evidence, the findings it decides, and the attempt context.
+
+    The global part's summary is left out: what a group's checks rest on is in their dependency digest. The global
+    author answers every revision round, so with it every group reviewer ran again though nothing it cites changed.
+    """
+    context = {key: value for key, value in standing_view(shared).items() if key != 'global_part'}
+    return {'owner': owner, 'context': context, 'own': {key: value for key, value in own.items() if key not in CARRY_EXCLUDED}}
+
+
+async def _carried_part(budget: AttemptBudget, owner: str, cited: str, inspection: _Inspection,
+                        validate: Callable[[dict[str, Any]], tuple[_CoverageProposal, dict[str, str]]],
+                        ) -> tuple[_CoverageProposal, dict[str, str], dict[str, Any]] | None:
+    """The part's last review, carried without a model call, when it accepted and every input it cites is unchanged.
+
+    A part that did not accept is always reviewed again: its findings are now ledger records it must decide."""
+    saved = ((budget.executable_parts or {}).get('reviews') or {}).get(owner)
+    if (not isinstance(saved, dict) or saved.get('cited') != cited or not isinstance(saved.get('data'), dict)
+            or (saved['data'].get('assessment') or {}).get('verdict') != 'accept'):
+        return None
+    await inspection.bind_verified(saved['inputs'], phase='review')
+    try:
+        proposal, inputs = validate(saved['data'])
+    except (ValidationError, FindingValidationError):
+        return None
+    return proposal, inputs, saved
 
 
 def _dependency_ids(manifest: EnvironmentManifest, part: Mapping[str, Any], group: CheckGroup | None) -> list[str]:

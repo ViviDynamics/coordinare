@@ -77,6 +77,12 @@ from coordinare.services.environment_response_schema import (
     invoke_recorded,
     response_schema,
 )
+from coordinare.services.environment_review_memory import (
+    carry_digest,
+    loop_state,
+    note_carried,
+    reopen_refused,
+)
 from coordinare.services.environment_scope import (
     GRANULARITY_GUIDANCE,
     PHASE_CONTRACT,
@@ -98,6 +104,8 @@ from coordinare.services.environment_scope import (
     preserve_scope,
     released_criteria,
     run_scope,
+    scope_identity,
+    scope_view,
     uninspected_sources_errors,
     unknown_applicability_errors,
 )
@@ -1208,6 +1216,38 @@ class ShardedScope:
                 targets.append(shard)
         return targets
 
+    def _carryable(self, definition: ScopeDefinition, ledger: FindingLedger) -> dict[str, dict[str, Any]]:
+        """The last review's resolved decisions whose findings' cited criteria are unchanged, by finding id."""
+        record = self.budget.scope_assessment
+        if record is None or not ledger.reviews or record.review_sequence != len(ledger.reviews):
+            return {}
+        state = loop_state(self.budget, 'scope', scope_identity(self.budget, definition))
+        view = scope_view(definition)
+        decisions = {decision.finding_id: decision.model_dump(mode='json') for decision in record.assessment.decisions}
+        return {finding_id: decision for finding_id, decision in decisions.items()
+                if decision.get('disposition') != 'source_gap' and reopen_refused(state, ledger, finding_id, view)}
+
+    def _carry_decisions(self, data: dict[str, Any], definition: ScopeDefinition, ledger: FindingLedger, *,
+                         owned: Mapping[str, list[str]], carryable: Mapping[str, dict[str, Any]],
+                         previous: Mapping[str, str], reviewer: SourceInspection) -> dict[str, Any]:
+        """The round's assessment with the carried shards' resolved decisions; each carried shard is recorded."""
+        carried = {owner: ids for owner, ids in owned.items() if ids and set(ids) <= carryable.keys()}
+        if not carried:
+            return data
+        state = loop_state(self.budget, 'scope', scope_identity(self.budget, definition))
+        assessment = data['scope_assessment']
+        decisions = {item['finding_id']: item for item in assessment['decisions']}
+        for owner, ids in sorted(carried.items()):
+            for finding_id in ids:
+                decision = carryable[finding_id]
+                decisions.setdefault(finding_id, decision)
+                reviewer.inputs.update({path: previous[path] for path in decision.get('sources', []) if path in previous})
+            note_carried(self.budget, 'scope', owner, carry_digest(state['identity'], {
+                'owner': owner, 'findings': {finding_id: state['resolved'][finding_id]['digest'] for finding_id in ids}}))
+        order = {record.id: index for index, record in enumerate(ledger.records)}
+        ordered = sorted(decisions.values(), key=lambda item: order.get(item['finding_id'], 0))
+        return {**data, 'scope_assessment': {**assessment, 'decisions': ordered}}
+
     async def review_round(self, definition: ScopeDefinition) -> ScopeContract | None:
         budget = self.budget
         ledger = budget.scope_findings
@@ -1215,12 +1255,17 @@ class ShardedScope:
             _fail('scope_source_identity')
         await self.load_spine()
         owned = self._owned(definition, ledger)
+        # Maintainer ruling 2026-12-04: a shard whose findings are all resolved, with the criteria each was decided on
+        # unchanged, is not reviewed again for them; their resolved decisions are carried (and recorded as carried).
+        carryable = self._carryable(definition, ledger)
+        pending = {owner: ids for owner, ids in owned.items()
+                   if owner == MERGE_OWNER or not set(ids) <= carryable.keys()}
         # Earlier independent reads stand for unchanged shards: the pinned bytes are identical. A reused contract
         # brings its accepting reviewer's reads (environment_scope_reuse); a read stands only for the digest it saw,
         # and shard ids carry a hash of their paths, so progress from another shard plan matches no shard here.
         previous = (budget.scope_assessment.reviewer_inputs if budget.scope_assessment is not None
                     else dict((budget.scope_shards or {}).get(REUSED_REVIEWER_INPUTS) or {}))
-        targets = self._review_targets(definition, owned, previous)
+        targets = self._review_targets(definition, pending, previous)
         # Inputs no authored shard owns (files read through references) get their own reviewers, never one merge reviewer.
         inputs = {**definition.inputs, **budget.scope_inputs}
         unowned = {path: self.entries[path] for path in inputs
@@ -1253,6 +1298,9 @@ class ShardedScope:
         data = combine_round(parts, ledger=ledger)
         reviewer = self.view(name='scope_review')
         reviewer.inputs.update(carried)
+        data = self._carry_decisions(data, definition, ledger, owned={owner: ids for owner, ids in owned.items()
+            if owner != MERGE_OWNER and owner not in {target.id for target in targets}}, carryable=carryable,
+            previous=previous, reviewer=reviewer)
         for _owner, _assessment, inputs in parts:
             reviewer.inputs.update(inputs)
         try:

@@ -57,7 +57,7 @@ async def test_retained_input_outside_authored_shards_gets_a_reference_reviewer(
     budget.scope_findings = FindingLedger(source_commit='a' * 40)
     async def load_spine():
         pass
-    scope = SimpleNamespace(budget=budget, load_spine=load_spine, _owned=lambda *_: {},
+    scope = SimpleNamespace(budget=budget, load_spine=load_spine, _owned=lambda *_: {}, _carryable=lambda *_: {},
         _review_targets=lambda *_: [], work=SimpleNamespace(owners={}),
         plan=SimpleNamespace(spine=(), share=4096), entries={PATH: InventoryEntry(PATH, len(TEXT), '100644')},
         request=SimpleNamespace(limits=DiscoveryLimits()), concurrency=1)
