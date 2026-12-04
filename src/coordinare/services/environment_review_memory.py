@@ -207,17 +207,18 @@ def reopen_refused(state: Mapping[str, Any], ledger: FindingLedger, finding_id: 
     return bool(kept.get('digest') == finding_digest(record, kept.get('ids', []), view))
 
 
-def refuse_unchanged_reopens(state: Mapping[str, Any], ledger: FindingLedger, decisions: Sequence[dict[str, Any]], *,
-                             is_open: Callable[[Mapping[str, Any]], bool],
+def refuse_unchanged_reopens(decisions: Sequence[dict[str, Any]], *, is_open: Callable[[Mapping[str, Any]], bool],
                              prior: Mapping[str, dict[str, Any]],
-                             view: Callable[[Collection[str]], Any]) -> tuple[list[dict[str, Any]], list[str]]:
-    """Each decision reopening a resolved finding with unchanged inputs is replaced by its prior resolved decision."""
+                             refused_reopen: Callable[[str], bool]) -> tuple[list[dict[str, Any]], list[str]]:
+    """Each decision reopening a resolved finding with unchanged inputs is replaced by its prior resolved decision.
+
+    `refused_reopen` is `reopen_refused` bound to the loop's state, ledger and view."""
     kept: list[dict[str, Any]] = []
     refused: list[str] = []
     for decision in decisions:
         finding_id = decision.get('finding_id')
         if (isinstance(finding_id, str) and is_open(decision) and finding_id in prior
-                and reopen_refused(state, ledger, finding_id, view)):
+                and refused_reopen(finding_id)):
             kept.append(dict(prior[finding_id]))
             refused.append(finding_id)
         else:

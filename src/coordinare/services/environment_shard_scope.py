@@ -1228,12 +1228,14 @@ class ShardedScope:
                 if decision.get('disposition') != 'source_gap' and reopen_refused(state, ledger, finding_id, view)}
 
     def _carry_decisions(self, data: dict[str, Any], definition: ScopeDefinition, ledger: FindingLedger, *,
-                         owned: Mapping[str, list[str]], carryable: Mapping[str, dict[str, Any]],
-                         previous: Mapping[str, str], reviewer: SourceInspection) -> dict[str, Any]:
-        """The round's assessment with the carried shards' resolved decisions; each carried shard is recorded."""
+                         owned: Mapping[str, list[str]],
+                         carryable: Mapping[str, dict[str, Any]]) -> tuple[dict[str, Any], set[str]]:
+        """The round's assessment with the carried shards' resolved decisions, and the sources those decisions cite;
+        each carried shard is recorded."""
         carried = {owner: ids for owner, ids in owned.items() if ids and set(ids) <= carryable.keys()}
+        sources: set[str] = set()
         if not carried:
-            return data
+            return data, sources
         state = loop_state(self.budget, 'scope', scope_identity(self.budget, definition))
         assessment = data['scope_assessment']
         decisions = {item['finding_id']: item for item in assessment['decisions']}
@@ -1241,12 +1243,12 @@ class ShardedScope:
             for finding_id in ids:
                 decision = carryable[finding_id]
                 decisions.setdefault(finding_id, decision)
-                reviewer.inputs.update({path: previous[path] for path in decision.get('sources', []) if path in previous})
+                sources.update(decision.get('sources', []))
             note_carried(self.budget, 'scope', owner, carry_digest(state['identity'], {
                 'owner': owner, 'findings': {finding_id: state['resolved'][finding_id]['digest'] for finding_id in ids}}))
         order = {record.id: index for index, record in enumerate(ledger.records)}
         ordered = sorted(decisions.values(), key=lambda item: order.get(item['finding_id'], 0))
-        return {**data, 'scope_assessment': {**assessment, 'decisions': ordered}}
+        return {**data, 'scope_assessment': {**assessment, 'decisions': ordered}}, sources
 
     async def review_round(self, definition: ScopeDefinition) -> ScopeContract | None:
         budget = self.budget
@@ -1298,9 +1300,10 @@ class ShardedScope:
         data = combine_round(parts, ledger=ledger)
         reviewer = self.view(name='scope_review')
         reviewer.inputs.update(carried)
-        data = self._carry_decisions(data, definition, ledger, owned={owner: ids for owner, ids in owned.items()
-            if owner != MERGE_OWNER and owner not in {target.id for target in targets}}, carryable=carryable,
-            previous=previous, reviewer=reviewer)
+        data, carried_sources = self._carry_decisions(data, definition, ledger, owned={
+            owner: ids for owner, ids in owned.items()
+            if owner != MERGE_OWNER and owner not in {target.id for target in targets}}, carryable=carryable)
+        reviewer.inputs.update({path: previous[path] for path in carried_sources if path in previous})
         for _owner, _assessment, inputs in parts:
             reviewer.inputs.update(inputs)
         try:

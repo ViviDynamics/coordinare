@@ -177,6 +177,7 @@ from coordinare.services.environment_review_memory import (
     record_round,
     refuse_unchanged_reopens,
     remember_resolutions,
+    reopen_refused,
     review_identity,
 )
 from coordinare.services.environment_scope import (
@@ -1863,9 +1864,8 @@ async def _discover_attempt(
                 prior_manifests.append(manifest := validate_candidate(candidate))
                 if await _url_revision(attempt, divided_build, candidate, manifest):
                     continue
-                assessment_data, reviewer_reads = await _review(attempt, divided_build, manifest)
-                assessment_data, reviewer_reads = _refuse_unchanged_reopens(attempt, manifest, assessment_data,
-                                                                            reviewer_reads)
+                assessment_data, reviewer_reads = _refuse_unchanged_reopens(
+                    attempt, manifest, *await _review(attempt, divided_build, manifest))
                 attempt.reported_urls.update(item['url'] for item in attempt.missing_urls)
                 assessment = _validated_assessment(assessment_data, reviewer_reads, manifest, require_accept=False,
                                                    ledger=budget.finding_ledger)
@@ -2124,9 +2124,9 @@ def _refuse_unchanged_reopens(attempt: _Attempt, manifest: EnvironmentManifest, 
     state = loop_state(budget, "coverage", coverage_identity(budget, attempt.identity))
     last = ledger.reviews[-1]
     prior = {decision.finding_id: decision.model_dump(mode="json") for decision in last.decisions}
-    decisions, refused = refuse_unchanged_reopens(state, ledger, list(data.get("decisions") or []),
-                                                  is_open=lambda decision: decision.get("status") == "open",
-                                                  prior=prior, view=cited_records(manifest))
+    decisions, refused = refuse_unchanged_reopens(
+        list(data.get("decisions") or []), is_open=lambda decision: decision.get("status") == "open", prior=prior,
+        refused_reopen=partial(reopen_refused, state, ledger, view=cited_records(manifest)))
     if not refused:
         return data, reads
     note_refused(budget, "coverage", refused)
