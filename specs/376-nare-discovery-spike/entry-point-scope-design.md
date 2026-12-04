@@ -5,11 +5,11 @@ Status: approved by maintainer on 2026-12-02 (all slices); implementation follow
 
 ## Problem
 
-Monorepo was the first large monorepo run through the model half (8,388 files, about 50 CI jobs in its pull request
-workflow, a Go, Python, Node and Rails stack). The model-stages run held at the 8 hour attempt deadline while still
+A large, diverse microservice monorepo was the first large repository run through the model half (several
+thousand files, dozens of CI jobs per pull request, several language stacks). The model-stages run held at the 8 hour attempt deadline while still
 writing scope shards. It never reached consolidation, review or manifest authoring.
 
-Run monorepo-scope-003 (GLM 5.3 Flash, no execution):
+The large-monorepo model-stages run (GLM 5.3 Flash, no execution):
 
 | Measure | Value |
 | --- | --- |
@@ -22,7 +22,7 @@ Even a finished scope would have failed: 668 is over the 512 criterion bound (`s
 phase (consolidation, shard review, merge review, revision, manifest authoring, executable review) scales with the
 number of criteria.
 
-Three causes, all generic rather than specific to Monorepo:
+Three causes, all generic rather than specific to that repository:
 
 1. **Shared root files are restated by every shard.** Every shard agent receives the repository's small root files as
    shared context and is told to report every obligation "your shard or the spine establishes". 222 of the 668
@@ -31,8 +31,8 @@ Three causes, all generic rather than specific to Monorepo:
 2. **Scope is driven by files, not by operations.** Triage names every file that could define the environment, each
    shard reports every obligation its files establish, and follow-up rounds chase every file a shard mentions, with no
    bound on rounds. For a monorepo that is most of the tree.
-3. **The requested scope is fixed as the whole documented development and test environment.** For Monorepo that includes
-   GPU inference lanes, macOS and Windows installers, full-stack browser end-to-end suites and guest image builds. The
+3. **The requested scope is fixed as the whole documented development and test environment.** For a large monorepo that
+   includes hardware-specific lanes, other operating systems' installers, full-stack browser suites and image builds. The
    model has no anchor for what a developer or CI actually runs, so it treats all of it as obligations.
 
 ## Decision requested: what scope means
@@ -70,7 +70,7 @@ Entry points are recognized by the model from paths and contents, as triage alre
   shard; a criterion citing only shared root files is refused with a correction naming the rule.
 - One dedicated agent authors the obligations the shared root files establish on their own.
 
-This alone would have removed about a third of Monorepo's criteria. It also helps nare and Dettmore and costs fewer calls on
+This alone would have removed about a third of the monorepo's criteria. It also helps nare and Dettmore and costs fewer calls on
 every repository. It does not change what scope means, so it can ship before the rest.
 
 ### 2. Operation inventory
@@ -103,29 +103,29 @@ Each task becomes smaller and more structured: list the jobs in one file, decide
 list, then author criteria for a few operations. The model no longer has to judge from a 60 file shard which of
 hundreds of possible obligations matter.
 
-## Expected effect on Monorepo
+## Expected effect on the large monorepo
 
-Rough count: about 45 workflow files, most of them release, deploy, scheduled or hardware lanes that would be
-excluded by reason, plus about 50 pull request jobs and about 40 Makefile targets that overlap heavily. That suggests
+Rough count: dozens of workflow files, most of them release, deploy, scheduled or hardware lanes that would be
+excluded by reason, plus the pull request jobs and task-runner targets, which overlap heavily. That suggests
 roughly 60 to 120 criteria instead of 668, and a scope that finishes within one attempt. This is an estimate, not a
 measurement.
 
 ## Delivery and validation
 
-1. **Shared root files authored once.** Unit tests, plus a replay of monorepo-scope-003's saved shard summaries counting the
+1. **Shared root files authored once.** Unit tests, plus a replay of the large-monorepo run's saved shard summaries counting the
    criteria the new rule refuses.
 2. **Operation inventory and `entry_point` triage verdict.** Unit tests with fixture repositories of different stacks.
 3. **Operation-anchored authoring and bounded follow-up.** Unit tests, including the two-round bound.
 4. **Review contract, requested scope value and policy version.** Unit tests, and old saved scopes still load.
 5. **Model-stage runs with GLM 5.3 Flash.** nare and Dettmore first, compared check by check against their known-good
-   manifests (the planned scorecard), then Monorepo.
+   manifests (the planned scorecard), then the large monorepo.
 
 Each slice follows the usual gate: related suites, exact-head preflight, push.
 
 ## Acceptance
 
 - nare and Dettmore: the new scope still produces a manifest that covers every check in their known-good manifests.
-- Monorepo: scope accepted within one attempt, under the criterion bound, with every pull request CI job accounted for as
+- The large monorepo: scope accepted within one attempt, under the criterion bound, with every pull request CI job accounted for as
   in scope or excluded with a reason.
 - A guard test confirms product code names no language, framework, package manager, CI system or service.
 
@@ -135,5 +135,5 @@ Each slice follows the usual gate: related suites, exact-head preflight, push.
   missed up front; reviewers are the backstop.
 - The model must recognize entry points in repositories it has never seen. Triage already does a similar job from
   listings, and the reviewer checks the inventory.
-- This does not address Monorepo's runtime cost. Monorepo needs the emulated x86_64 guest, so its execution will be slow
+- This does not address the large monorepo's runtime cost. It needs the emulated foreign-architecture guest, so its execution will be slow
   regardless.

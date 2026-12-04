@@ -1,6 +1,6 @@
 """Shared root files are authored once, by their own agent; every other shard sees them as context only.
 
-monorepo-scope-003: every shard agent was told to report what "your shard or the spine" establishes, so 32 shards each
+A large-monorepo run: every shard agent was told to report what "your shard or the spine" establishes, so 32 shards each
 restated the root files' obligations and 222 of 668 criteria cited only root files.
 """
 from __future__ import annotations

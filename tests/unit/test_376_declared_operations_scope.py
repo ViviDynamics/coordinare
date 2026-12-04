@@ -1,6 +1,6 @@
 """Issue 376 entry-point scope: a repository with entry points is scoped to the operations they declare.
 
-monorepo-scope-003 authored every environment file of an 8,388-file monorepo and ran out its 8 hour attempt with 668
+A large-monorepo run authored every environment file of a monorepo of several thousand files and ran out its 8 hour attempt with 668
 criteria. Entry points are now listed operation by operation; only what in-scope operations reference is authored,
 the rest stays unread for reviewers, and reviewers judge coverage operation by operation.
 """

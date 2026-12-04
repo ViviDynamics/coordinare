@@ -1,4 +1,4 @@
-"""A provider failure in one pooled agent stays resumable while the pool cancels the others (monorepo-scope-002)."""
+"""A provider failure in one pooled agent stays resumable while the pool cancels the others (a large-monorepo run)."""
 from __future__ import annotations
 
 import asyncio
