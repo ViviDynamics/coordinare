@@ -183,7 +183,7 @@ with candidate_image(args.base, IMAGE_OUTPUT, allow_local_image_id=True) as imag
         '--api-key-env', route['api_key_env'], '--max-tokens', '32768', '--effort', 'low',
         '--max-review-context-bytes', '1048576', '--phase-timeout', '7200', '--structured-transport', 'json_object',
         '--max-total-reads', '8192', '--max-model-calls', '1024', '--context-tokens', '262144',
-        '--agent-concurrency', '6', '--max-schema-repairs', '8', '--max-coverage-revisions', '8',
+        '--agent-concurrency', '12', '--max-schema-repairs', '8', '--max-coverage-revisions', '8',
         '--max-scope-revisions', '8', '--max-execution-repairs', '8', '--approval-timeout', '1800',
         '--save-transcripts',
         *(['--reuse-scope-from', str(args.reuse_scope_from)] if args.reuse_scope_from is not None else []),

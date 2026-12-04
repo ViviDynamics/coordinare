@@ -8,7 +8,7 @@ scripts/validate_environment_repositories.main with unchanged gates. Budgets: 8 
 4 execution repairs (raised from 2 by Jason's ruling, 2026-10-31). Runtime: 8 CPUs (the guest gets half), 4096 MiB, 7200 s sessions, native guest plus the other
 CPU's guest as alternate.
 
-usage: 353-launch.py REPO LABEL --base sha256:IMAGE --head SHA [--reuse-scope-from DIR] [--no-execute] [--unattended]
+usage: 353-launch.py REPO LABEL --base sha256:IMAGE --head SHA [--reuse-scope-from DIR | --reuse-authored-scope-from DIR] [--no-execute] [--unattended]
        [--resume-from DIR [--resume-mode debug|reviewed] [--resume-attempt N] [--resume-max-repairs N]
         [--resume-seconds S]]
 
@@ -54,6 +54,9 @@ parser.add_argument('label', help='fresh profile label, e.g. dettmore-e2e-01')
 parser.add_argument('--base', required=True, help='local immutable carrier image id')
 parser.add_argument('--head', required=True, help='commit whose full local suite and preflight passed')
 parser.add_argument('--reuse-scope-from', type=Path, default=None)
+# Jason ruling 2026-12-04: a relaunch may seed from a crashed run's authored, unreviewed scope; the scope is then
+# reviewed afresh from round 1. DIR is the crashed run's output directory (holding REPO/environment-attempt.json).
+parser.add_argument('--reuse-authored-scope-from', type=Path, default=None)
 parser.add_argument('--no-execute', action='store_true', help='discovery and review only (Monorepo scope lane)')
 parser.add_argument('--unattended', action='store_true', help='no operator approval gates (daemon path)')
 parser.add_argument('--resume-from', type=Path, default=None,
@@ -114,6 +117,11 @@ for _module in (coordinare, coordinare_service_inference, _harness):
 proof = json.loads((STATE/f'376-local-validation-{head}.json').read_text())
 require(proof.get('head_sha') == head and proof.get('test_all') == 'pass' and proof.get('preflight') == 'pass',
         'exact-head full local suite and preflight must pass (CI may still be running; stop the run if it fails)')
+if args.reuse_authored_scope_from is not None:
+    require(args.reuse_scope_from is None, '--reuse-authored-scope-from cannot be combined with --reuse-scope-from')
+    require(args.resume_from is None, '--reuse-authored-scope-from cannot be combined with --resume-from')
+    require((args.reuse_authored_scope_from/args.repo/'environment-attempt.json').is_file(),
+            'authored scope source journal missing')
 if args.reuse_scope_from is not None:
     require((args.reuse_scope_from/args.repo/'environment-attempt.json').is_file(), 'scope source journal missing')
 require(args.request_timeout is None or 60 <= args.request_timeout <= 3600, '--request-timeout must be 60 to 3600')
@@ -245,7 +253,7 @@ with candidate_image(args.base, IMAGE_OUTPUT, allow_local_image_id=True) as imag
         *(['--request-timeout', str(args.request_timeout)] if args.request_timeout is not None else []),
         '--max-review-context-bytes', '1048576', '--phase-timeout', '7200', '--structured-transport', 'json_object',
         '--max-total-reads', '8192', '--context-tokens', '262144',
-        '--agent-concurrency', '6', '--max-schema-repairs', '16', '--max-coverage-revisions', '8',
+        '--agent-concurrency', '12', '--max-schema-repairs', '16', '--max-coverage-revisions', '8',
         '--max-scope-revisions', '8', '--approval-timeout', '1800',
         '--save-transcripts',
         *(['--max-model-calls', '2048', '--attempt-timeout', '28800', '--max-execution-repairs', '8']
@@ -258,6 +266,8 @@ with candidate_image(args.base, IMAGE_OUTPUT, allow_local_image_id=True) as imag
            '--resume-mode', args.resume_mode,
            *(['--resume-attempt', str(args.resume_attempt)] if args.resume_attempt is not None else [])]),
         *(['--reuse-scope-from', str(args.reuse_scope_from)] if args.reuse_scope_from is not None else []),
+        *(['--reuse-authored-scope-from', str(args.reuse_authored_scope_from.resolve())]
+          if args.reuse_authored_scope_from is not None else []),
         *([] if args.no_execute else ['--execute']),
         *(['--unattended'] if args.unattended else [])]
     raise SystemExit(validation.main())
