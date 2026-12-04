@@ -56,6 +56,8 @@ class NareRuntime:
     async def run(self, request: AgentRequest) -> AgentResult:
         execution = _Execution(request)
         transport = self._transport
+        # Each request asks for at most its phase's output cap; the call log records the same effective value.
+        config = self._config.for_phase(request.identity.phase) if self._config is not None else None
         try:
             request.budget.check()
             schema = _native_schema(request.answer_schema)
@@ -72,10 +74,10 @@ class NareRuntime:
                 if request.effects is not None and request.checkpoint_store is not None:
                     request.effects.persist = execution.save
                 if transport is None:
-                    if self._config is None:
+                    if config is None:
                         refuse_agent('Native model route is unavailable.', code='agent_context_missing')
-                    transport = self._config.transport(request.instructions)
-                await self._converse(execution, transport, schema)
+                    transport = config.transport(request.instructions)
+                await self._converse(execution, transport, schema, config)
             execution.classify()
         except TimeoutError:
             execution.hold_code = 'attempt_deadline' if time.monotonic() >= request.budget.deadline else 'phase_deadline'
@@ -115,16 +117,17 @@ class NareRuntime:
         except Exception:
             execution.status, execution.hold_code = 'held', 'agent_checkpoint_persistence'
 
-    async def _converse(self, execution: _Execution, transport: Transport, schema: JsonObject) -> None:
+    async def _converse(self, execution: _Execution, transport: Transport, schema: JsonObject,
+                        config: AgentModelConfig | None) -> None:
         request = execution.request
         validate_transport = getattr(request.request_stage, 'validate_transport', None)
         if callable(validate_transport):
             validate_transport(transport)
         wrapped = BudgetTransport(transport, execution.bridge, TransportContext(session_id=execution.session.id,
-            before_send=execution.before_send, calls=self._calls, config=self._config, instructions=request.instructions,
+            before_send=execution.before_send, calls=self._calls, config=config, instructions=request.instructions,
             max_output_bytes=request.max_output_bytes, max_context_bytes=request.max_context_bytes,
             answer_schema=schema, request_stage=request.request_stage))
-        mode = self._config.structured_transport if self._config is not None else None
+        mode = config.structured_transport if config is not None else None
         try:
             check_structured_output(wrapped, schema, mode)
         except ValueError:

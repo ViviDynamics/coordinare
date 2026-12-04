@@ -25,6 +25,29 @@ DIGITS = re.compile(r'[0-9]+')
 REPETITION_FINISH = 'repetition'
 
 
+# Output caps (including hidden reasoning) where valid replies are far below the global maximum: a backstop for
+# repetition the stream guard cannot see. Keyed by phase name, which both bootstrap routes share: the chat route sets
+# the cap for each call (environment_response_schema.invoke_recorded) and the native route lowers each request's
+# max_tokens to it (AgentModelConfig.for_phase). Largest valid replies in the low-effort regression captures: triage
+# 4,875; scope authoring, review and revision 4,147; executable review 11,494; check authors 14,969. The
+# executable author ('discovery') writes whole manifests of about 17 K and keeps the configured maximum: its largest
+# native reply below the limit was 15,370 (nare-native-047), and it grows with the repository. The operation inventory
+# reads one entry point per call; its largest native reply was 4,149 over 518 calls in three runs on two repositories.
+OUTPUT_CAPS: dict[str, int] = {'scope_triage': 16384, 'scope_shard_author': 12288, 'scope_shard_review': 12288,
+    'scope_merge_review': 12288, 'scope_revision': 12288, 'review': 24576, 'executable_checks': 24576,
+    'scope_operation_inventory': 8192}
+
+# The reasoning efforts the caps were measured at; None is a model without an effort setting. Hidden reasoning counts
+# against the cap, and at medium effort valid native replies exceed it (nare-native-049: scope shard review 25,929,
+# shard author 24,326, triage 16,421, revision 15,640, merge review 13,136), so the native route caps only these.
+CAPPED_EFFORTS: frozenset[str | None] = frozenset({None, 'low'})
+
+
+def phase_output_cap(phase: str) -> int | None:
+    """The output cap for a phase, or None when the phase keeps the configured maximum."""
+    return OUTPUT_CAPS.get(phase)
+
+
 def capped(configured: int) -> int:
     cap = output_token_cap.get()
     return min(configured, cap) if cap is not None and cap > 0 else configured
