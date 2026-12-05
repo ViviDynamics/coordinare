@@ -142,6 +142,7 @@ def test_the_global_part_keeps_a_retired_check_without_counting_it_removed() -> 
     merge.construction = SimpleNamespace(budget=SimpleNamespace(scope_contract=scope_of([make_criterion(1)])),
                                          capabilities=SimpleNamespace(runtime=None, platform='linux/aarch64'))
     merge.required_ids = {'requirements': set(), 'checks': {'toolchain'}, 'install': set(), 'services': set()}
+    merge.obligation_ledger = discovery_module._ObligationLedger()
     retired = global_part(checks=[{'id': 'toolchain', 'argv': ['true'], 'required': False},
                                   {'id': 'toolchain-r1', 'argv': ['true', 'fixed']}])
     merge.budget = SimpleNamespace(finding_ledger=None, executed_manifests=[], retirable_checks=frozenset({'toolchain'}))

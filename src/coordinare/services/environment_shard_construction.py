@@ -33,7 +33,7 @@ from coordinare_service_inference.environment.static_rules import (
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from pydantic_core import PydanticCustomError
 
-from coordinare.services.environment_admission import GRAPH_GUIDANCE
+from coordinare.services.environment_admission import GRAPH_GUIDANCE, kept_of_pairs
 from coordinare.services.environment_agent_pool import ShardOverflowError, run_pool
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
 from coordinare.services.environment_delta_schema import apply_group_delta
@@ -314,11 +314,37 @@ def shown_fixed(fixed: Mapping[str, dict[str, Any]], inherited: Inheritance,
             for identifier in sorted(inherited.own) if identifier in fixed]
 
 
+def naming_kept(exc: ValidationError, fixed: Collection[str]) -> ValidationError | None:
+    """A part's duplicate_command_content refusal with each pair's fixed check named in ``keep``, or None when no pair
+    has exactly one. The part's model reports a duplicate alone, after every field parsed.
+
+    Dettmore resume-012c: the c00 author, told to keep one of a duplicate pair, dropped the executed check."""
+    errors = exc.errors(include_url=False)
+    if len(errors) != 1 or errors[0]['type'] != 'duplicate_command_content':
+        return None
+    context = dict(errors[0].get('ctx') or {})
+    if not (keep := kept_of_pairs(context.get('pairs') or [], fixed)):
+        return None
+    return ValidationError.from_exception_data(exc.title, [{
+        'type': PydanticCustomError('duplicate_command_content', 'identical commands repeat an earlier command',
+                                    {**context, 'keep': keep}),
+        'loc': errors[0]['loc'], 'input': errors[0].get('input')}])
+
+
+def _parsed_part(data: dict[str, Any], frozen: Collection[str]) -> ShardChecks:
+    try:
+        return ShardChecksEnvelope.model_validate(data).shard_checks
+    except ValidationError as exc:
+        if (named := naming_kept(exc, frozen)) is None:
+            raise
+        raise named from exc
+
+
 def validate_group(data: dict[str, Any], *, group: CheckGroup, summary: Mapping[str, Any],
                    inherited: Inheritance | None = None, frozen: Collection[str] = ()) -> ShardChecks:
     """Own prefix, known dependencies, and exactly the assigned criteria mapped to required unscoped checks."""
     inherited = inherited or Inheritance()
-    part = ShardChecksEnvelope.model_validate(data).shard_checks
+    part = _parsed_part(data, frozen)
     errors: list[dict[str, Any]] = []
     own = {check.id: check for check in part.checks}
     global_checks = {item['id']: item for item in summary['checks'] if item.get('id')}

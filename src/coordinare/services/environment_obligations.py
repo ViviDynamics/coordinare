@@ -20,6 +20,7 @@ from coordinare_service_inference.environment.runner import stopped_at_limit
 from coordinare_service_inference.environment.static_rules import activation_path_sources
 from pydantic import ValidationError
 
+from coordinare.services.environment_admission import retirement_guidance
 from coordinare.services.environment_attempt import REPAIR_LIMITS, EnvironmentDiscoveryError
 from coordinare.services.environment_repair_triage import ACTIVATION, is_admission
 from coordinare.services.environment_repeated_failure import runs_statement
@@ -385,15 +386,20 @@ def duplicate_aliases(previous: EnvironmentManifest, candidate: EnvironmentManif
 
 
 def _preserve_criterion_checks(manifest: EnvironmentManifest, previous: EnvironmentManifest, released: set[str],
-                               aliases: Mapping[str, str] | None = None) -> None:
+                               aliases: Mapping[str, str] | None = None, retirable: Collection[str] = ()) -> None:
     # Every lost mapping at once: one per merge round left v24's author fixing them one criterion at a time.
     aliases = aliases or {}
-    lost = [f'{_id(identifier)} must still include {_ids(missing)}'
-            for identifier, ids in sorted(previous.criterion_checks.items())
+    lost = {identifier: missing for identifier, ids in sorted(previous.criterion_checks.items())
             if identifier not in released and (missing := {item for item in ids if item not in _mapped(manifest, identifier)
-                                                         and aliases.get(item) not in _mapped(manifest, identifier)})]
+                                                         and aliases.get(item) not in _mapped(manifest, identifier)})}
     if lost:
-        message = f"required source criterion coverage removed during repair: criterion_checks for {'; '.join(lost[:16])}"
+        shown = list(lost.items())[:16]
+        message = ("required source criterion coverage removed during repair: criterion_checks for "
+                   + '; '.join(f'{_id(identifier)} must still include {_ids(missing)}' for identifier, missing in shown))
+        # Dettmore resume-012c: the correction said only to map a failed check back, never that it may be retired
+        # with its criteria mapped to a replacement, as every other correction about such a check says.
+        if retire := sorted({item for _identifier, missing in shown for item in missing if item in retirable}):
+            message += '. ' + retirement_guidance(retire, 'instead of mapping it back, each may be retired')
         raise EnvironmentDiscoveryError(message, code='obligation_removed')
 
 
@@ -411,9 +417,10 @@ def _mapped(manifest: EnvironmentManifest, criterion: str) -> list[str]:
 
 
 def preserve_obligations(manifest: EnvironmentManifest, previous: EnvironmentManifest,
-                         retired: Collection[str] = ()) -> None:
+                         retired: Collection[str] = (), retirable: Collection[str] = ()) -> None:
     """A fresh judgment can add coverage, never waive a previously required obligation (a retired check's obligations
-    are judged by validate_retirements, so it is judged here as still required)."""
+    are judged by validate_retirements, so it is judged here as still required). ``retirable`` are the checks that may
+    be retired instead (failed in an execution, never passed), which a lost coverage correction offers as well."""
     manifest = preservation_view(manifest, previous, retired)
     aliases = duplicate_aliases(previous, manifest)
     if previous.scope_contract is not None and manifest.scope_contract is None:
@@ -425,7 +432,7 @@ def preserve_obligations(manifest: EnvironmentManifest, previous: EnvironmentMan
                 if manifest.scope_contract is not None else set())
     if previous.scope_contract is not None and manifest.scope_contract is not None:
         preserve_scope(previous.scope_contract.definition, manifest.scope_contract.definition, released=released)
-    _preserve_criterion_checks(manifest, previous, released, aliases)
+    _preserve_criterion_checks(manifest, previous, released, aliases, retirable)
     retired = _released_checks(previous, released)
     for group in ("requirements", "install", "checks", "services"):
         current = {item.id: item for item in getattr(manifest, group) if item.required}

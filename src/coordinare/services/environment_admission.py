@@ -20,7 +20,7 @@ from coordinare.services.environment_proposal_patch import MAX_PATH_DEPTH, PATCH
 from coordinare.services.model_output_cap import REPETITION_FINISH
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from pydantic import ValidationError
 
@@ -349,6 +349,49 @@ def _cache_variables(error: Mapping[str, Any]) -> dict[str, Any]:
 PAIR_SIZE = len(('first', 'second'))
 
 
+def _graph_id(identifier: str) -> str:
+    return identifier if GRAPH_ID.fullmatch(identifier) else '(unnamed)'
+
+
+def retirement_guidance(retire: Sequence[str], instead: str) -> str:
+    """How to retire checks that failed in an execution and never passed, naming only their ids (maintainer ruling
+    2026-11-29: such a check may be retired and replaced). ``instead`` says what the retirement replaces, such as
+    removing the check. One wording for every correction that offers a retirement: the candidate's lock, the global
+    author's own phase and the criterion coverage rule."""
+    names = ', '.join(_graph_id(identifier) for identifier in retire)
+    return (f"{names} failed in an execution and never passed, so {instead}: keep it in checks exactly as it ran with "
+            f"required false, and add a new required check under a new id (such as {_graph_id(retire[0] + '-r1')}) that "
+            "takes its place in criterion_checks, in every requirement and in every depends_on")
+
+
+DUPLICATE_KEEP_GUIDANCE = ("An execution fixed each id in keep: of a pair that names one, keep that id exactly as "
+                           "fixed_checks gives it and drop the other, remapping its criteria and depends_on to the kept "
+                           "id. A replacement for a retired check must differ from it in argv, cwd, env or scope.")
+
+
+def kept_of_pairs(pairs: Sequence[Sequence[str]], fixed: Collection[str]) -> list[str]:
+    """The fixed (executed) check of each duplicate pair that has exactly one, which the correction names as the one
+    to keep. Dettmore resume-012c: told to keep one of a duplicate pair, a check author dropped the executed one."""
+    return sorted({identifier for pair in pairs for identifier in pair
+                   if identifier in fixed and sum(other in fixed for other in pair) == 1})
+
+
+def _context_ids(error: Mapping[str, Any], key: str) -> list[str]:
+    """A daemon-composed id list from the error's context; anything not id-shaped is dropped, never echoed."""
+    values = (error.get('ctx') or {}).get(key) or []
+    return [value for value in values if isinstance(value, str) and GRAPH_ID.fullmatch(value)][:16]
+
+
+def _name_choices(code: str, error: Mapping[str, Any], detail: dict[str, Any]) -> None:
+    """The choice a correction may name from the daemon's own context: a removed global check that may be retired
+    instead, and the fixed check of a duplicate pair to keep."""
+    if code == 'global_obligation_removed' and (retire := [identifier for identifier in _context_ids(error, 'retirable')
+                                                           if identifier in detail.get('unavailable', [])]):
+        detail['guidance'] = f"{detail['guidance']} {retirement_guidance(retire, 'retire each instead of removing it')}."
+    if code == 'duplicate_command_content' and (keep := kept_of_pairs(detail['pairs'], _context_ids(error, 'keep'))):
+        detail.update(keep=keep, guidance=f"{detail['guidance']} {DUPLICATE_KEEP_GUIDANCE}")
+
+
 def _id_pairs(error: Mapping[str, Any]) -> list[list[str]]:
     """Each pair names two schema-validated command ids; a malformed pair is dropped, never echoed."""
     pairs = (error.get('ctx') or {}).get('pairs') or []
@@ -479,6 +522,7 @@ def _validation_feedback(exc: ValidationError) -> list[dict[str, Any]]:
             detail.update(_graph_ids(error), guidance=GRAPH_GUIDANCE[code])
         if code == 'duplicate_command_content':
             detail['pairs'] = _id_pairs(error)
+        _name_choices(code, error, detail)
         detail.update({'runtime_endpoints': _endpoint_values(error)} if code == 'runtime_endpoint_removed' else {})
         if (code == "extra_forbidden" and location[1:2] == ["finding_responses"] and location[0] != "*") or (
                 code == "missing" and location == ["finding_responses"]):

@@ -147,11 +147,25 @@ def _restore_activation(base: Mapping[str, Any], candidate: Any, releasable: Col
             'env': {**new_env, **old_env}}
 
 
+def _renamed(renamed: Mapping[str, str], identifier: Any) -> Any:
+    """The replacement of a retired check id; anything that is not an id is left for admission to report."""
+    return renamed.get(identifier, identifier) if isinstance(identifier, str) else identifier
+
+
+def _list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def _str_id(item: Any) -> str | None:
+    identifier = item.get('id') if isinstance(item, dict) else None
+    return identifier if isinstance(identifier, str) else None
+
+
 def _redepend(item: Any, renamed: Mapping[str, str]) -> Any:
     """A required command that depended on a retired check depends on its replacement instead."""
     if not isinstance(item, dict) or not isinstance(depends := item.get('depends_on'), list) or item.get('required') is False:
         return item
-    return {**item, 'depends_on': [renamed.get(identifier, identifier) for identifier in depends]}
+    return {**item, 'depends_on': [_renamed(renamed, identifier) for identifier in depends]}
 
 
 def retirement_renames(base: Mapping[str, Any], candidate: Mapping[str, Any]) -> dict[str, str]:
@@ -244,28 +258,31 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
     """
     if not originals or not isinstance(candidate.get('checks'), list):
         return RetiredRewrites(candidate)
-    taken = {item.get('id') for key in ('install', 'checks') for item in candidate.get(key) or [] if isinstance(item, dict)}
-    taken |= {command.get('id') for service in candidate.get('services') or [] if isinstance(service, dict)
-              for command in (service.get(phase) for phase in ('init', 'start', 'health', 'stop'))
-              if isinstance(command, dict)}
+    # The global author's own phase converts its reply before admission parses it (Dettmore resume-012c), so every id
+    # read here may be anything: what is not an id is left as written, for admission to report.
+    taken = {_str_id(item) for key in ('install', 'checks') for item in _list(candidate.get(key))}
+    taken |= {_str_id(command) for service in _list(candidate.get('services')) if isinstance(service, dict)
+              for command in (service.get(phase) for phase in ('init', 'start', 'health', 'stop'))}
     # nare-native-026: the author both rewrote a check in place and added its own replacement with the same
     # command; a second copy under a derived id was refused as duplicate content. That replacement takes over.
-    existing = {key: item['id'] for item in candidate['checks'] if isinstance(item, dict)
-                and item.get('id') not in originals and (key := _content(item)) is not None}
+    existing = {key: item['id'] for item in candidate['checks'] if (identifier := _str_id(item)) is not None
+                and identifier not in originals and (key := _content(item)) is not None}
     # Ids the candidate still maps a criterion or requirement to: a retirement left holding them is no retirement the
     # author finished, and its rewrite is converted as before (nare-native-024's author marked the check retired and
     # kept every mapping on it).
-    mapped = {identifier for ids in (candidate.get('criterion_checks') or {}).values() if isinstance(ids, list)
-              for identifier in ids}
-    mapped |= {identifier for requirement in candidate.get('requirements') or [] if isinstance(requirement, dict)
-               and isinstance(requirement.get('checks'), list) for identifier in requirement['checks']}
+    criterion_checks = candidate.get('criterion_checks')
+    mapped = {identifier for ids in (criterion_checks.values() if isinstance(criterion_checks, dict) else [])
+              if isinstance(ids, list) for identifier in ids if isinstance(identifier, str)}
+    mapped |= {identifier for requirement in _list(candidate.get('requirements')) if isinstance(requirement, dict)
+               and isinstance(requirement.get('checks'), list) for identifier in requirement['checks']
+               if isinstance(identifier, str)}
     renamed: dict[str, str] = {}
     restored: list[str] = []
     checks: list[Any] = []
     lengthened = False
     for item in candidate['checks']:
-        identifier = item.get('id') if isinstance(item, dict) else None
-        original = originals.get(identifier) if isinstance(identifier, str) else None
+        identifier = _str_id(item)
+        original = originals.get(identifier) if identifier is not None else None
         if original is None or _same_command(item, original):
             kept = item if original is None else _as_ran(item, original)
             lengthened |= kept is not item
@@ -289,17 +306,16 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
         checks += [retired, {**item, 'id': new_id, 'required': True}]
     # Each replacement carries its retired check's obligations, so it is required.
     replacements = set(renamed.values())
-    checks = [{**item, 'required': True} if isinstance(item, dict) and item.get('id') in replacements else item
-              for item in checks]
+    checks = [{**item, 'required': True} if _str_id(item) in replacements else item for item in checks]
     if not renamed:
         changed = lengthened or bool(restored)
         return RetiredRewrites({**candidate, 'checks': checks} if changed else candidate, restored=tuple(restored))
     result = {**candidate, 'checks': checks}
     if isinstance(mapping := candidate.get('criterion_checks'), dict):
-        result['criterion_checks'] = {criterion: [renamed.get(identifier, identifier) for identifier in ids]
+        result['criterion_checks'] = {criterion: [_renamed(renamed, identifier) for identifier in ids]
                                       if isinstance(ids, list) else ids for criterion, ids in mapping.items()}
     if isinstance(requirements := candidate.get('requirements'), list):
-        result['requirements'] = [{**requirement, 'checks': [renamed.get(identifier, identifier)
+        result['requirements'] = [{**requirement, 'checks': [_renamed(renamed, identifier)
                                                              for identifier in requirement['checks']]}
                                   if isinstance(requirement, dict) and isinstance(requirement.get('checks'), list)
                                   else requirement for requirement in requirements]
