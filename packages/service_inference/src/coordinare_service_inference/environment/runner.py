@@ -48,8 +48,24 @@ OUTPUT_LIMIT = 4096
 ERROR_EXCERPT_LINES = 8
 ERROR_EXCERPT_LINE_BYTES = 240
 ERROR_EXCERPT_LIMIT = 1024
+# A cut output keeps its first lines too, within the same OUTPUT_LIMIT, and says where its middle was cut.
+OUTPUT_HEAD_LIMIT = 1024
+OUTPUT_CUT = b"\n[... middle of the output cut]"
+EARLIER_ERRORS = b"\n[error lines from earlier output]\n"
+OUTPUT_TAIL = b"\n[... output tail]\n"
 _ERROR_LINE = re.compile(rb"(?i)\b(error|fatal|failed|failure|exception|not available|not found|cannot|could not|denied)\b")
 _STACK_FRAME = re.compile(rb"^\s*(from\s+)?\S+:\d+:in\b|^\s+at\s")
+# A traceback's exception line. Ruby prints it in a frame's shape ("erb.rb:9:in '<module:Handlers>': uninitialized
+# constant ENCODING_FLAG (NameError)"), so the stack frame filter dropped it: Dettmore scope-012's repairs saw only the
+# frames under it for four generations. Python ends a traceback with "ModuleNotFoundError: No module named 'x'".
+RUBY_EXCEPTION = r"\((?:[A-Z][A-Za-z0-9_]*::)*[A-Z][A-Za-z0-9_]*(?:Error|Exception|NotFound)\)\s*$"
+PYTHON_EXCEPTION = r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*(?:Error|Exception|Exit|Interrupt)(?::\s.*)?$"
+_EXCEPTION_LINE = re.compile(f"{RUBY_EXCEPTION}|{PYTHON_EXCEPTION}".encode())
+_RUBY_EXCEPTION_TEXT = re.compile(RUBY_EXCEPTION)
+_PYTHON_EXCEPTION_TEXT = re.compile(PYTHON_EXCEPTION)
+# A leading frame location's directories, which only repeat the generation's cache path.
+_FRAME_DIRECTORIES = re.compile(r"^(?:from\s+)?/(?:[^\s:/]+/)+")
+EXCEPTION_LINE_CHARS = 256
 ATTEMPT_OUTPUT_LIMIT = 256 * 1024
 GENERATED_NAMES_ENV = "COORDINARE_ENV_GENERATED_NAMES"
 # Every manifest and probe command's temporary directory, on the container's own filesystem. The carrier's /tmp may be
@@ -287,11 +303,25 @@ def _bound_outputs(results: dict[str, CheckResult]) -> None:
         budget -= len(result.output.encode())
 
 
+def exception_line(output: str) -> str:
+    """The exception line of a Ruby or Python traceback in an output, or "" when it has none.
+
+    Ruby states its exception first, so the first such line is taken; Python states the one it raised last, so the last.
+    A Ruby line's leading directories are dropped and a long line keeps its end, where the exception class is.
+    """
+    lines = [line.strip() for line in output.splitlines()]
+    ruby = next((line for line in lines if _RUBY_EXCEPTION_TEXT.search(line)), None)
+    found = ruby if ruby is not None else next(
+        (line for line in reversed(lines) if _PYTHON_EXCEPTION_TEXT.search(line)), "")
+    found = _FRAME_DIRECTORIES.sub("", found)
+    return found if len(found) <= EXCEPTION_LINE_CHARS else "..." + found[-(EXCEPTION_LINE_CHARS - 3):]
+
+
 class _ErrorLines:
     """Streaming record of the latest error lines, each with the line after it (the message often follows)."""
 
     def __init__(self) -> None:
-        self.lines: list[tuple[int, bytes]] = []
+        self.lines: list[tuple[int, int, bytes]] = []
         self._partial = bytearray()
         self._offset = 0
         self._follow = False
@@ -302,21 +332,64 @@ class _ErrorLines:
         kept = rest[-ERROR_EXCERPT_LINE_BYTES * 4:]
         self._partial = bytearray(kept)
         for line in complete:
-            end = self._offset + len(line) + 1
-            if self._follow and line.strip() and not _STACK_FRAME.search(line):
-                self.lines.append((end, line[:ERROR_EXCERPT_LINE_BYTES]))
-            self._follow = False
-            if _ERROR_LINE.search(line) and not _STACK_FRAME.search(line):
-                self.lines.append((end, line[:ERROR_EXCERPT_LINE_BYTES]))
-                self._follow = True
+            start, end = self._offset, self._offset + len(line) + 1
+            stripped = line.strip()
+            exception = _EXCEPTION_LINE.search(stripped) is not None
+            error = exception or (_ERROR_LINE.search(line) is not None and not _STACK_FRAME.search(line))
+            if exception:
+                # It keeps its end, where the class is; the frame location's directories before it are dropped.
+                trimmed = _FRAME_DIRECTORIES.sub("", stripped.decode(errors="replace")).encode()
+                self.lines.append((start, end, trimmed[-ERROR_EXCERPT_LINE_BYTES:]))
+            elif error or (self._follow and stripped and not _STACK_FRAME.search(line)):
+                self.lines.append((start, end, line[:ERROR_EXCERPT_LINE_BYTES]))
+            self._follow = error
             self._offset = end
             del self.lines[:-ERROR_EXCERPT_LINES]
         # A runaway partial line is trimmed; its dropped bytes still count toward later offsets.
         self._offset += len(rest) - len(kept)
 
-    def before(self, offset: int) -> bytes:
-        """Recorded lines that ended before the kept tail began."""
-        return b"\n".join(line for end, line in self.lines if end <= offset)[-ERROR_EXCERPT_LIMIT:]
+    def between(self, start: int, end: int) -> bytes:
+        """Recorded lines that began after the kept head and ended before the kept tail began."""
+        return b"\n".join(line for begun, ended, line in self.lines if begun >= start and ended <= end)[-ERROR_EXCERPT_LIMIT:]
+
+
+def _head_lines(head: bytes, values: frozenset[str]) -> tuple[bytes, int]:
+    """An output's first lines within OUTPUT_HEAD_LIMIT, redacted, and how many raw bytes they took.
+
+    The cut falls at a line end where one is near, so it never splits a URL's credentials, and text that ends with the
+    start of a secret value is cut before it.
+    """
+    cut = head[:OUTPUT_HEAD_LIMIT]
+    if (end := cut.rfind(b"\n")) >= OUTPUT_HEAD_LIMIT // 2:
+        cut = cut[:end + 1]
+    text = cut.decode(errors="ignore")
+    for value in values:
+        size = next((size for size in range(min(len(value) - 1, len(text)), 0, -1) if text.endswith(value[:size])), 0)
+        text = text[:len(text) - size]
+    return _redact(text, {}, extra_values=values).encode()[:OUTPUT_HEAD_LIMIT], len(cut)
+
+
+def _excerpt(head: bytes, tail: bytes, total: int, errors: _ErrorLines, values: frozenset[str]) -> tuple[bytes, bool]:
+    """The output a result keeps within OUTPUT_LIMIT, and whether any of it was cut.
+
+    A longer output keeps its first lines and its last, with a marker where the middle was cut and, between them, the
+    error lines recorded from that middle. Dettmore scope-012: only the tail was kept, and it held the frames of a Ruby
+    traceback whose exception line came before it, so four repairs never saw what failed. ``values`` are the secret
+    values to redact.
+    """
+    cleaned = _redact(tail.decode(errors="replace"), {}, extra_values=values).encode()
+    if len(tail) >= total and len(cleaned) <= OUTPUT_LIMIT:
+        return cleaned, False
+    lead, consumed = _head_lines(head, values)
+    prefix = lead.rstrip(b"\n") + OUTPUT_CUT
+    # The tail's least room, once an excerpt is added: a line near its start may be shown twice, never lost.
+    room = OUTPUT_LIMIT - len(prefix) - len(EARLIER_ERRORS) - ERROR_EXCERPT_LIMIT - len(OUTPUT_TAIL)
+    middle = errors.between(consumed, total - room)
+    if middle:
+        excerpt = _redact(middle.decode(errors="replace"), {}, extra_values=values).encode()[-ERROR_EXCERPT_LIMIT:]
+        prefix += EARLIER_ERRORS + excerpt
+    prefix += OUTPUT_TAIL
+    return prefix + cleaned[-(OUTPUT_LIMIT - len(prefix)):], True
 
 
 def _template_preflight(manifest: EnvironmentManifest, roots: dict[str, str], *, install: bool,
@@ -552,6 +625,7 @@ async def _execute(
     control_read = control_write = None
     drain = None
     tail = bytearray()
+    head = bytearray()
     total = 0
     errors = _ErrorLines()
     child_env = dict(env)
@@ -617,6 +691,7 @@ async def _execute(
             assert process is not None and process.stdout is not None
             while chunk := await process.stdout.read(8192):
                 total += len(chunk)
+                head.extend(chunk[:OUTPUT_HEAD_LIMIT - len(head)])
                 tail.extend(chunk)
                 errors.feed(chunk)
                 if len(tail) > retained_limit:
@@ -639,8 +714,8 @@ async def _execute(
                     # Dettmore e2e-54: start-maxio exited 1 after this first moment, and its result kept only the
                     # output of the first 0.1 s (none). The drain keeps reading; teardown takes its final output.
                     def final_output() -> str:
-                        cleaned = _redact(tail.decode(errors="replace"), child_env, extra_values=known_secrets)
-                        return cleaned.encode()[-OUTPUT_LIMIT:].decode(errors="ignore")
+                        values = frozenset(_secret_values(child_env)) | known_secrets
+                        return _excerpt(bytes(head), bytes(tail), total, errors, values)[0].decode(errors="ignore")
                     finalizers[process.pid] = final_output
                 if sys.platform == 'linux':
                     result.status = "pass"
@@ -687,14 +762,8 @@ async def _execute(
                 output='command supervisor did not confirm descendant cleanup',
             )
         result.duration_seconds = time.monotonic() - started
-        cleaned = _redact(tail.decode(errors="replace"), child_env, extra_values=known_secrets).encode()
-        result.output_truncated = total > OUTPUT_LIMIT or len(cleaned) > OUTPUT_LIMIT
-        output = cleaned[-OUTPUT_LIMIT:]
-        earlier = errors.before(total - len(output)) if result.output_truncated else b""
-        if earlier:
-            excerpt = _redact(earlier.decode(errors="replace"), child_env, extra_values=known_secrets).encode()
-            excerpt = b"[error lines from earlier output]\n" + excerpt[-ERROR_EXCERPT_LIMIT:] + b"\n[... output tail]\n"
-            output = excerpt + output[-(OUTPUT_LIMIT - len(excerpt)):]
+        values = frozenset(_secret_values(child_env)) | known_secrets
+        output, result.output_truncated = _excerpt(bytes(head), bytes(tail), total, errors, values)
         if result.status == "fail" and (logs := _referenced_logs(output.decode(errors="ignore"), roots)) is not None:
             excerpt = _redact(logs.decode(errors="replace"), child_env, extra_values=known_secrets).encode()
             output = (excerpt + b"\n[... output]\n")[:FAILED_OUTPUT_LIMIT - len(output)] + output

@@ -22,12 +22,14 @@ from pydantic import ValidationError
 
 from coordinare.services.environment_attempt import REPAIR_LIMITS, EnvironmentDiscoveryError
 from coordinare.services.environment_repair_triage import ACTIVATION, is_admission
+from coordinare.services.environment_repeated_failure import runs_statement
 from coordinare.services.environment_scope import preserve_scope, released_criteria
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
 
     from coordinare.services.environment_repair_triage import RepairTriage
+    from coordinare.services.environment_repeated_failure import RepeatedFailure
 
 
 def _required_execution_commands(manifest: EnvironmentManifest) -> list[Command]:
@@ -627,11 +629,39 @@ class PartView:
     installs: frozenset[str]
     candidate_installs: frozenset[str]
     environment_changed: bool = False
+    # Records that failed the same way in the last two executions and that this repair may change (repeated_roots).
+    repeated: tuple[RepeatedFailure, ...] = ()
 
 
 def unrepaired_roots(before: RecordSet, after: RecordSet, triage: RepairTriage, view: PartView) -> list[str]:
-    """Failed commands a repair part leaves exactly as they ran while nothing they could rely on changes. Each would
-    fail the same way again.
+    """Failed commands a repair part leaves exactly as they ran while nothing they could rely on changes, and each
+    repeated failure it does not repair (repeated_roots). Each would fail the same way again."""
+    return sorted({*_unchanged_roots(before, after, triage, view), *repeated_roots(before, after, triage, view)})
+
+
+def repeated_roots(before: RecordSet, after: RecordSet, triage: RepairTriage, view: PartView) -> list[str]:
+    """Records that failed the same way in the last two executions which this part leaves exactly as they ran, or whose
+    failing statement it still runs (issue 376, maintainer ruling 2026-12-05).
+
+    No change elsewhere excuses one: Dettmore scope-012 rebuilt Ruby, the install's prerequisite, for three repairs
+    while install-bundle's own trailing ``ruby -e 'require ...'`` line failed identically. A retired check runs its
+    failing statement through a record the repair added, such as the required check that replaces it.
+    """
+    added = [command for identifier, command in after.commands.items() if identifier not in before.commands and command.required]
+    found: list[str] = []
+    for failure in view.repeated:
+        old, new = before.commands.get(failure.id), after.commands.get(failure.id)
+        if old is None or new is None or not old.required or failure.id not in triage.roots:
+            continue
+        holders = [new, *added] if new.required else added
+        if (new.model_dump(mode="json") == old.model_dump(mode="json")
+                or any(runs_statement(command, failure.statement) for command in holders)):
+            found.append(failure.id)
+    return found
+
+
+def _unchanged_roots(before: RecordSet, after: RecordSet, triage: RepairTriage, view: PartView) -> list[str]:
+    """Failed commands a repair part leaves exactly as they ran while nothing they could rely on changes.
 
     Nothing is judged when an install is added, activation changes, or the view says something outside the part may
     change. A failed install is also excused by a change to
@@ -659,12 +689,24 @@ def unrepaired_roots(before: RecordSet, after: RecordSet, triage: RepairTriage, 
 
 
 def refuse_unrepaired_roots(before: RecordSet, after: RecordSet, triage: RepairTriage, view: PartView) -> None:
-    if unchanged := unrepaired_roots(before, after, triage, view):
-        message = (f"repair leaves failed commands exactly as they ran, and nothing they rely on changed: "
-                   f"{_ids(set(unchanged))}. Each would fail the same way again: change it, or what it relies on, to "
-                   "address its failure in the execution feedback (a timeout that expired may only be increased; a "
-                   "failed check is retired and replaced by rewriting it).")
-        raise EnvironmentDiscoveryError(message, code=REPAIR_ROOT_UNCHANGED)
+    """One correction for both kinds of unrepaired root; ids only, never output or command text."""
+    repeated = set(repeated_roots(before, after, triage, view))
+    unchanged = set(_unchanged_roots(before, after, triage, view)) - repeated
+    parts = []
+    if unchanged:
+        parts.append(f"repair leaves failed commands exactly as they ran, and nothing they rely on changed: "
+                     f"{_ids(unchanged)}. Each would fail the same way again: change it, or what it relies on, to "
+                     "address its failure in the execution feedback (a timeout that expired may only be increased; a "
+                     "failed check is retired and replaced by rewriting it).")
+    if repeated:
+        parts.append(f"repair does not change the failing statement of records that failed the same way in the last "
+                     f"two executions: {_ids(repeated)}. Each is left exactly as it ran or still runs the "
+                     "failing_statement that repeated_failures in the execution feedback quotes beside its "
+                     "error_line. Change or remove that statement in the record itself; rebuilding a prerequisite or "
+                     "changing other records does not repair it. Remove an assertion only where that entry's "
+                     "statement_removable is true.")
+    if parts:
+        raise EnvironmentDiscoveryError(" ".join(parts), code=REPAIR_ROOT_UNCHANGED)
 
 
 def guard_repair_diff(candidate: EnvironmentManifest, previous: EnvironmentManifest, triage: RepairTriage) -> None:

@@ -51,6 +51,8 @@ if TYPE_CHECKING:
 
     from coordinare_service_inference.environment.models import EnvironmentManifest
 
+    from coordinare.services.environment_repeated_failure import RepeatedFailure
+
 # Failures a delta repair does not correct in place: the full repair runs instead while budget remains.
 # nare-native-036: a group's mappings still named global checks the global author retired, and the error held the
 # attempt with 5.8 hours left; the full repair can re-derive every mapping.
@@ -327,6 +329,9 @@ class DeltaPlan:
     restored: set[str] = field(default_factory=set, compare=False, hash=False)
     # The attempt's validation codes (the budget's own list), where a retirement put back as it ran is recorded.
     validation_codes: list[str] = field(default_factory=list, compare=False, hash=False)
+    # Records that failed the same way in the last two executions (budget.repeated_failures): guard_part refuses a
+    # part that leaves one as it ran or still runs its failing statement.
+    repeated: tuple[RepeatedFailure, ...] = ()
 
     @property
     def closure(self) -> frozenset[str]:
@@ -472,7 +477,14 @@ class DeltaPlan:
         # the closure leaves the global part untouched, so nothing it relies on can change elsewhere.
         refuse_unrepaired_roots(before, after, self.triage, PartView(
             _ids_of(base.get('install')), _ids_of(candidate.get('install')),
-            environment_changed='install' not in base and GLOBAL in self.touched))
+            environment_changed='install' not in base and GLOBAL in self.touched, repeated=self.repairable_repeats))
+
+    @property
+    def repairable_repeats(self) -> tuple[RepeatedFailure, ...]:
+        """The repeated failures this repair may change: a command an execution fixed (fixed_ids) may change only its
+        timeout unless it is a failed check that can be retired, so it is never demanded."""
+        locked = self.fixed - self.retirable
+        return tuple(failure for failure in self.repeated if failure.id not in locked)
 
     def base_proposal(self) -> dict[str, Any]:
         return proposal_of(self.base)

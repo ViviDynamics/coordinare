@@ -47,6 +47,7 @@ from coordinare.services.environment_findings import BARE_INDETERMINATE, MAX_FIN
 from coordinare.services.environment_inspection import SourceInspection
 from coordinare.services.environment_obligations import RETIRE_FAILED_CHECK
 from coordinare.services.environment_repair_triage import is_admission
+from coordinare.services.environment_repeated_failure import REPEATED_FAILURE_INSTRUCTION
 from coordinare.services.environment_scope import _ResponseReferenceError, released_criteria
 from coordinare.services.environment_shard_scope import (
     MIN_SPLIT,
@@ -787,6 +788,7 @@ class DividedConstruction:
                                                                        if owns(group.prefix, identifier))) else {}),
             'assigned_criteria': [criterion.model_dump(mode='json') for criterion in assigned],
             'global_part': dict(summary), 'probe_evidence': list(probes), 'bound_inputs': index,
+            **repeat_pointer(self.feedback.get(group.prefix, self.feedback.get(base_prefix(group.prefix)))),
             'untrusted_feedback': self.feedback.get(group.prefix, self.feedback.get(base_prefix(group.prefix)))}).decode()
         captured: dict[str, Any] = {}
 
@@ -846,6 +848,7 @@ class DividedConstruction:
                                                        if identifier in self.fixed]) else {}),
             **({'retirable_check_ids': retirable} if (retirable := sorted(inherited.own & self.retirable)) else {}),
             'sibling_check_ids': sorted(inherited.siblings),
+            **repeat_pointer(self.feedback.get(group.prefix, self.feedback.get(base_prefix(group.prefix)))),
             'untrusted_feedback': self.feedback.get(group.prefix, self.feedback.get(base_prefix(group.prefix)))}).decode()
         validate = partial(validate_group, group=group, summary=summary, inherited=inherited, frozen=self.fixed)
         key = hashlib.sha256(brief.encode()).hexdigest()
@@ -969,8 +972,10 @@ def admission_feedback_by_group(feedback: Mapping[str, Any], groups: Sequence[Ch
 
 
 def execution_feedback_by_group(feedback: Mapping[str, Any], groups: Sequence[CheckGroup]) -> dict[str, Any]:
-    """A failed check reaches the group that owns it; installation and service failures stay with the global author."""
+    """A failed check reaches the group that owns it; installation and service failures stay with the global author.
+    So does a repeated failure (environment_repeated_failure) of a check the group owns."""
     results = feedback.get('results') or []
+    repeated = feedback.get('repeated_failures')
     routed: dict[str, Any] = {}
     for group in groups:
         failed = [result for result in results if isinstance(result, dict) and isinstance(result.get('id'), str)
@@ -978,7 +983,16 @@ def execution_feedback_by_group(feedback: Mapping[str, Any], groups: Sequence[Ch
         if failed:
             routed[group.prefix] = {'untrusted_execution_failures': failed,
                                     'rejected_manifest_digest': feedback.get('rejected_manifest_digest')}
+            if isinstance(repeated, dict) and (records := [record for record in repeated.get('records') or []
+                                                           if owns(group.prefix, str(record.get('id')))]):
+                routed[group.prefix]['repeated_failures'] = {**repeated, 'records': records}
     return routed
+
+
+def repeat_pointer(feedback: Any) -> dict[str, str]:
+    """The trusted instruction a part's brief carries beside feedback that names repeated failures."""
+    return ({'repeated_failure_instruction': REPEATED_FAILURE_INSTRUCTION}
+            if isinstance(feedback, dict) and feedback.get('repeated_failures') else {})
 
 
 def finding_parts(affected_ids: Sequence[str], groups: Sequence[CheckGroup]) -> list[str]:
