@@ -639,3 +639,16 @@ def test_the_time_estimate_uses_the_last_full_execution_after_a_reusing_one():
     assert repair_time_estimate([full, reusing], install_only=False)['execution_seconds'] == 2400.0
     assert repair_time_estimate([reusing], install_only=False)['execution_seconds'] == 300.0
     assert repair_time_estimate([reusing, entry(1800.0)], install_only=False)['execution_seconds'] == 1800.0
+
+
+def test_a_debug_resume_reuses_installs_and_a_reviewed_resume_never_does(tmp_path):
+    # A debug resume is never gate evidence; a reviewed resume may be, so its generations always install from empty.
+    from scripts.validate_environment_repositories import Profile, reuse_allowed
+
+    def profile(**changes):
+        return Profile(model='m', base_url='http://127.0.0.1:1', api_key_env='K', **changes)
+
+    assert reuse_allowed(profile())
+    assert reuse_allowed(profile(resume_from=tmp_path, resume_mode='debug'))
+    assert not reuse_allowed(profile(resume_from=tmp_path, resume_mode='reviewed'))
+    assert not reuse_allowed(profile(install_reuse=False))
