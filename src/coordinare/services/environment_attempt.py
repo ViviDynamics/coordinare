@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from coordinare.services.agent_runtime.checkpoint import CheckpointReference
     from coordinare.services.environment_agent import EnvironmentAgentContext
     from coordinare.services.environment_repair_triage import RepairTriage
+    from coordinare.services.environment_repeated_failure import RepeatedFailure
 
 
 MAX_ATTEMPT_SECONDS = 3600
@@ -184,6 +185,9 @@ class AttemptBudget:
     retirable_checks: frozenset[str] = frozenset()
     execution_review_evidence: list[dict[str, Any]] = field(default_factory=list, repr=False)
     execution_attempt_history: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    # Records that failed the same way in the last two executions (environment_repeated_failure): the delta guard
+    # refuses a repair that leaves one as it ran or still runs its failing statement.
+    repeated_failures: list[RepeatedFailure] = field(default_factory=list, repr=False)
     # This repair's trial results (environment_repair_trial), shown to its reviewers as untrusted observations.
     trial_observations: list[dict[str, Any]] = field(default_factory=list, repr=False)
     # Failed checks the full repair's author rewrote in place, each mapped to the required check the daemon made of

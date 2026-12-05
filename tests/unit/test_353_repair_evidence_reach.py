@@ -11,11 +11,11 @@ import json
 from coordinare.services.environment_repair import (
     FEEDBACK_MAX_BYTES,
     HISTORY_MAX_BYTES,
-    first_error_line,
     keep_ends,
     repair_attempt_history,
     repair_feedback,
 )
+from coordinare.services.environment_repeated_failure import first_error_line
 
 EXCERPT = ('[tail of the build log this output names]\nopenssl:\n\tOpenSSL library directory could not be found\n'
            '[... output]\n')

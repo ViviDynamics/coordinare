@@ -83,6 +83,12 @@ from coordinare.services.environment_repair_triage import (
     triage_failure,
 )
 from coordinare.services.environment_repair_trial import MAX_TRIALS_PER_REPAIR
+from coordinare.services.environment_repeated_failure import (
+    RepeatedFailure,
+    error_line,
+    repeated_failures,
+    repeated_feedback,
+)
 from coordinare.services.environment_review_memory import reset_convergence
 from coordinare.services.environment_scope import preserve_scope, released_criteria
 from coordinare.services.environment_scope_investigation import validate_investigation_history
@@ -697,9 +703,10 @@ def _budget(journal: RepairJournal, now: float) -> AttemptBudget:
 
 
 def _restore_repair(budget: AttemptBudget, journal: RepairJournal) -> None:
-    """What the pending repair repairs: an execution's triage and delta state, or the admission refusal a reviewed
-    resume's admission repair began with (issue 376)."""
+    """What the pending repair repairs: an execution's triage and delta state, the records that failed the same way in
+    its last two executions, or the admission refusal a reviewed resume's admission repair began with (issue 376)."""
     budget.repair_triage = repair_triage_for(journal)
+    budget.repeated_failures = repeated_failures(journal.rejected)
     budget.admission_repair = (json.loads(json.dumps(journal.admission_repair))
                                if journal.admission_repair is not None else None)
     _restore_delta(budget, journal)
@@ -1096,8 +1103,6 @@ HISTORY_MAX_BYTES = 48 * 1024
 HISTORY_COMMAND_BYTES = 2048
 HISTORY_ENTRY_COMMANDS_BYTES = 8 * 1024
 _SUMMARY_IDS = 6
-_ERROR_WORDS = re.compile(r'(?i)could not be found|not found|no such file|loaderror|cannot|could not|denied|'
-                          r'\berror\b|\bfatal\b|\bfailed\b|returned error|undefined reference|missing')
 
 
 def _commands_by_id(manifest: Mapping[str, Any]) -> dict[str, Any]:
@@ -1116,13 +1121,6 @@ def _commands_by_id(manifest: Mapping[str, Any]) -> dict[str, Any]:
     return commands
 
 
-def first_error_line(output: str) -> str:
-    """The first line of an output that states an error (the runner's leading excerpt first), else its last line."""
-    lines = [line.strip() for line in output.splitlines() if line.strip() and not line.startswith('[')]
-    found = next((line for line in lines if _ERROR_WORDS.search(line)), lines[-1] if lines else '')
-    return found[:FEEDBACK_FIELD_CHARS]
-
-
 def _history_line(number: int, changed: list[str], previous_exists: bool, failed: list[Mapping[str, Any]]) -> str:
     if not previous_exists:
         change = 'first execution'
@@ -1132,7 +1130,7 @@ def _history_line(number: int, changed: list[str], previous_exists: bool, failed
     else:
         change = 'no command changed'
     failure = (f'{len(failed)} required failed; first error {failed[0]["id"]}: '
-               f'{first_error_line(str(failed[0].get("output") or "")) or "(no output)"}') if failed else 'no required failure'
+               f'{error_line(str(failed[0].get("output") or "")) or "(no output)"}') if failed else 'no required failure'
     return f'attempt {number}: {change}; {failure}'
 
 
@@ -1187,7 +1185,7 @@ def _review_failure_output(entry: Mapping[str, Any]) -> list[dict[str, Any]]:
     feedback = repair_feedback(entry["manifest_digest"], list(entry["report"]["results"]),
                                install_ids=_install_ids(entry["manifest"]))
     return [{"id": item["id"], "output": item["output"], "output_truncated": item["output_truncated"],
-             **{key: item[key] for key in ("blocked_by", "probable_cause") if key in item}}
+             **{key: item[key] for key in ("error_line", "blocked_by", "probable_cause") if key in item}}
             for item in feedback["results"] if item["status"] in _FEEDBACK_ORDER and item["output"]]
 
 
@@ -1242,14 +1240,15 @@ def _failure_causes(results: Sequence[Mapping[str, Any]], install_ids: Collectio
 
 
 def repair_feedback(rejected_digest: str, results: list[dict[str, Any]], *,
-                    install_ids: Collection[str] = ()) -> dict[str, Any]:
+                    install_ids: Collection[str] = (), repeated: Sequence[RepeatedFailure] = ()) -> dict[str, Any]:
     """The bounded failures a repair's authors see: failed first, then indeterminate, then not_run, shared fairly
     between the parts that own them, and within the serialized byte bound.
 
     Dettmore e2e-06: a template refusal left 44 commands not_run and 9 failed; the first 16 in report order were all
     consequences, so no author saw the nine failures or their reason, and the repair changed nothing that mattered.
     Each owner (a check group, or the global part) gets one result per round, its most informative first, so one
-    part's many failures never starve another's.
+    part's many failures never starve another's. Each failed or indeterminate result names its error line, and
+    ``repeated`` (repeated_failures) adds the records that failed the same way in the last two executions.
     """
     entries = [(_FEEDBACK_ORDER.get(result['status'], 2), index, result)
                for index, result in enumerate(item for item in results if item['status'] != 'pass')]
@@ -1266,7 +1265,9 @@ def repair_feedback(rejected_digest: str, results: list[dict[str, Any]], *,
     # is bounded: the feedback already names the rejected manifest, so each result's digest is left out.
     causes = _failure_causes(results, install_ids)
     selected = [{**_feedback_projection(entry[2]), **causes.get(str(entry[2]['id']), {})} for entry in chosen]
-    feedback = {'rejected_manifest_digest': rejected_digest, 'results': selected}
+    feedback: dict[str, Any] = {'rejected_manifest_digest': rejected_digest, 'results': selected}
+    if (block := repeated_feedback(repeated)) is not None:
+        feedback['repeated_failures'] = block
 
     def size() -> int:
         return len(json.dumps(feedback).encode())
@@ -1302,11 +1303,15 @@ def repair_feedback(rejected_digest: str, results: list[dict[str, Any]], *,
 
 
 def _feedback_projection(result: Mapping[str, Any]) -> dict[str, Any]:
+    """A result as authors see it. A failed one names its error line, taken before any halving cuts the output
+    (Dettmore scope-012: the exception line was gone from the kept output, and only frames were left)."""
     exit_code = result.get('exit_code')
+    output = str(result.get('output') or '')
     return {'id': str(result['id'])[:FEEDBACK_ID_CHARS], 'status': result['status'], 'required': bool(result.get('required', True)),
             'exit_code': exit_code if isinstance(exit_code, int) and -2**31 <= exit_code < 2**31 else None,
-            'duration_seconds': result.get('duration_seconds', 0), 'output': str(result.get('output') or ''),
+            'duration_seconds': result.get('duration_seconds', 0), 'output': output,
             'output_truncated': bool(result.get('output_truncated', False)),
+            **({'error_line': error_line(output)} if result['status'] in _FEEDBACK_ORDER and output else {}),
             'context': str(result.get('context') or '')[:FEEDBACK_FIELD_CHARS]}
 
 
@@ -1480,7 +1485,8 @@ def prepare_repair(cache: EnvCacheState, *, now: float | None = None) -> tuple[E
     cache.provenance_digest = None
     cache.cache_dir_ready = False
     feedback = repair_feedback(previous.digest(), entry['report']['results'],
-                               install_ids={command.id for command in previous.install})
+                               install_ids={command.id for command in previous.install},
+                               repeated=repeated_failures(journal.rejected))
     if len(json.dumps(feedback).encode()) > FEEDBACK_MAX_BYTES:
         _refuse('environment repair feedback exceeds its bound')
     return previous, feedback
@@ -1515,7 +1521,8 @@ def repair_context(cache: EnvCacheState) -> tuple[EnvironmentManifest | None, di
     entry = journal.rejected[-1]
     previous = EnvironmentManifest.model_validate(entry['manifest'])
     return previous, repair_feedback(previous.digest(), entry['report']['results'],
-                                     install_ids={command.id for command in previous.install})
+                                     install_ids={command.id for command in previous.install},
+                                     repeated=repeated_failures(journal.rejected))
 
 
 def finish_attempt(cache: EnvCacheState, success: bool, evidence: dict[str, Any] | None,
