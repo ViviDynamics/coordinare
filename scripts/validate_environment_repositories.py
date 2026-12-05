@@ -33,6 +33,7 @@ from scripts.environment_validation_resume import (
     ResumeRefusedError,
     ResumeSource,
     admission_repair_held_record,
+    apply_operator_edit,
     archived_attempt,
     load_source,
     rebind,
@@ -135,6 +136,8 @@ class Profile:
     resume_from: Path | None = None
     resume_attempt: int | None = None
     resume_mode: str = "debug"
+    # A debug resume only: an operator edit replacing existing command records (apply_operator_edit); never reviewed.
+    resume_edit: Path | None = None
 
 
 def _profile_record(profile: Profile) -> dict[str, Any]:
@@ -924,6 +927,7 @@ async def validate_repository(
     started = time.monotonic()
     resume: ResumeSource | None = None
     resume_refusal = None
+    operator_edit: dict[str, Any] | None = None
     reviewed = profile.resume_from is not None and profile.resume_mode == "reviewed"
     if profile.resume_from is not None:
         if profile.resume_mode not in RESUME_MODES:
@@ -935,6 +939,8 @@ async def validate_repository(
         else:
             try:
                 resume = load_source(profile.resume_from, snapshot.name, profile.resume_attempt)
+                if profile.resume_edit is not None:
+                    resume, operator_edit = apply_operator_edit(resume, profile.resume_edit)
             except ResumeRefusedError as exc:
                 resume_refusal = str(exc)
         if resume is not None and reviewed and archived_attempt(resume) is None:
@@ -1035,7 +1041,8 @@ async def validate_repository(
     if profile.resume_from is not None:
         # Not gate evidence unless a reviewed resume's fresh review accepts the rebound contract in this run.
         result.update(gate_eligible=False, mode=RESUME_MODES.get(profile.resume_mode, "resume_debug"),
-                      stage="resume_review" if reviewed else "resume")
+                      stage="resume_review" if reviewed else "resume",
+                      **({"resume_operator_edit": operator_edit} if operator_edit is not None else {}))
     native_model = None
     native_calls = None
     # A debug resume without repairs makes no model call, so it needs no model credential.
@@ -1386,6 +1393,9 @@ def main(argv: list[str] | None = None) -> int:
                              "accepts it in this run; no revision is authored")
     parser.add_argument("--resume-attempt", type=int, default=None,
                         help="the source run's attempt-00N to resume from (default: its last accepted attempt)")
+    parser.add_argument("--resume-edit", type=Path, default=None,
+                        help="debug resume only: JSON {reason, replace: [command records]} replacing existing commands "
+                             "by id before execution; recorded in result.json, never reviewed, never gate evidence")
     args = parser.parse_args(argv)
     if args.unattended and not args.execute:
         parser.error("--unattended requires --execute")
@@ -1397,8 +1407,10 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--resume-from cannot be combined with --reuse-scope-from")
         if not args.execute:
             parser.error("--resume-from requires --execute: a resumed run exists only to execute")
-    elif args.resume_attempt is not None or args.resume_mode != "debug":
-        parser.error("--resume-attempt and --resume-mode require --resume-from")
+        if args.resume_edit is not None and args.resume_mode != "debug":
+            parser.error("--resume-edit is for a debug resume only: an edited manifest was never reviewed")
+    elif args.resume_attempt is not None or args.resume_mode != "debug" or args.resume_edit is not None:
+        parser.error("--resume-attempt, --resume-mode and --resume-edit require --resume-from")
     if args.max_execution_repairs is None:
         # A resumed run's failure holds with its real reason code unless repairs are asked for.
         args.max_execution_repairs = 0 if args.resume_from is not None else REPAIR_LIMITS["execution"]
@@ -1433,6 +1445,7 @@ def main(argv: list[str] | None = None) -> int:
         resume_from=args.resume_from,
         resume_attempt=args.resume_attempt,
         resume_mode=args.resume_mode,
+        resume_edit=args.resume_edit,
     )
     revision = subprocess.check_output([shutil.which("git") or "/usr/bin/git", "rev-parse", "HEAD"], text=True).strip()
     _write(
