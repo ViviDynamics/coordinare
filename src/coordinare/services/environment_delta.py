@@ -57,7 +57,8 @@ if TYPE_CHECKING:
 DELTA_FALLBACK = frozenset({"attempt_schema_limit", "repair_delta_rejected", "executable_merge_invalid", "repair_triage_stale",
                             "execution_command_changed", "criterion_mapping_invalid", "inherited_mapping_missing"})
 # Proposal fields a manifest's standing review depends on; provenance and cache-only facts never change a judgment.
-STANDING_EXCLUDED = frozenset({"manifest_digest", "probe_evidence", "untrusted_execution_history",
+STANDING_EXCLUDED = frozenset({"manifest_digest", "probe_evidence", "untrusted_execution_history", "repaired_commands",
+                               "repaired_commands_note",
                                "untrusted_trial_observations", "daemon_restored_records", "daemon_retired_checks",
                                "daemon_retired_checks_note", "fixed_ids",
                                "execution_capabilities", "capabilities_digest"})
