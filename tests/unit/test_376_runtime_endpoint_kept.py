@@ -83,3 +83,24 @@ def test_feedback_rebuilds_forwards_from_typed_fields_only():
         check(global_part(services=services, runtime_endpoints=[]))
     [feedback] = [item for item in _validation_feedback(caught.value) if item['code'] == 'runtime_endpoint_removed']
     assert feedback['runtime_endpoints'] == [FORWARD]
+
+
+def carrier_mock(port: int = 4569) -> dict:
+    """A mock server the carrier runs itself, as dettmore-scope-011's maxio-mock did."""
+    return {'id': 'mock', 'start': {'id': 'mock-start', 'argv': ['bundle', 'exec', 'bin/mock', '--port', str(port)]},
+            'health': {'id': 'mock-health', 'argv': ['curl', '-sf', f'http://127.0.0.1:{port}/healthz']},
+            'stop': {'id': 'mock-stop', 'argv': ['echo', 'mock']}}
+
+
+def test_a_forward_for_a_server_the_carrier_runs_itself_may_be_removed():
+    # dettmore-scope-011: six findings asked to drop this forward (only a port a guest container publishes may have
+    # one); the guard put it back on every answer because the mock's own commands name its port.
+    mock_forward = {'id': 'mock', 'bind_address': '127.0.0.1', 'guest_port': 4569, 'outer_port': 4569}
+    check = discovery_module._global_rules(merge({4569: mock_forward, 5432: FORWARD}))
+    removed = global_part(services=[database(), carrier_mock()], runtime_endpoints=[FORWARD])
+    assert check(removed) == removed
+    # The container's forward is still defended in the same answer.
+    with pytest.raises(ValidationError) as caught:
+        check(global_part(services=[database(), carrier_mock()], runtime_endpoints=[]))
+    [feedback] = [item for item in _validation_feedback(caught.value) if item['code'] == 'runtime_endpoint_removed']
+    assert feedback['unavailable'] == ['database']
