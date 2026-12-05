@@ -2524,6 +2524,7 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
             # Recorded so a held attempt shows what the merge rejected.
             budget.validation_codes.extend(str(error.get('code')) for error in errors)
             redo = _unrepeated(seen, errors, _attributed(_group_errors(errors, pinned), exc, parts, promoted), exc)
+            _drop_answered_merge_errors(build.feedback, errors, redo)
             for group in redo:
                 build.feedback[group.prefix] = {**build.feedback.get(group.prefix, {}), 'merge_errors': errors}
                 build.previous[group.prefix] = parts[group.prefix][1].model_dump(mode='json')
@@ -2546,6 +2547,21 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
         return merged
     message = 'divided executable proposal could not be merged'
     raise EnvironmentDiscoveryError(message, code='executable_merge_invalid', detail=merge_detail(errors))
+
+
+def _drop_answered_merge_errors(feedback: Mapping[str, Any], errors: list[dict[str, Any]],
+                                redo: Sequence[CheckGroup]) -> None:
+    """An earlier round's merge errors leave every group this round does not send them to: the group's last part
+    answered them, and this merge no longer names it. A group still holding this round's own errors keeps them.
+
+    Dettmore resume-012c: the first round told c00 its criteria must still map a failed executed check, and c00
+    answered by retiring that check. The next round's errors went to the global author, so every group re-authored, and c00 was
+    shown the first round's error again beside its own retirement. It put the failed check back as required, a
+    duplicate correction then led it to drop the check, and the last merge round held the attempt on that removal."""
+    sent = {group.prefix for group in redo}
+    for prefix, entry in feedback.items():
+        if isinstance(entry, dict) and prefix not in sent and entry.get('merge_errors', errors) != errors:
+            entry.pop('merge_errors')
 
 
 def _unrepeated(seen: set[str], errors: list[dict[str, Any]], redo: list[CheckGroup], exc: Exception) -> list[CheckGroup]:

@@ -299,6 +299,21 @@ def inherit(previous: Mapping[str, dict[str, Any]], group: CheckGroup, parent: C
                                            and not checks[identifier].get('scope')))
 
 
+def shown_fixed(fixed: Mapping[str, dict[str, Any]], inherited: Inheritance,
+                retirable: Collection[str]) -> list[dict[str, Any]]:
+    """The group's fixed checks as its author must return them: each as it ran, and a retirable one that previous_part
+    already retired with required false.
+
+    Dettmore resume-012c: the reviewed part retired a failed executed c00 check, but fixed_checks gave it required true,
+    to be returned "exactly as fixed_checks gives it, whatever previous_part shows". In two of three merge rounds the c00
+    author returned it required again; the second time a duplicate correction then led it to drop the check, and the
+    last merge round refused the removal."""
+    retired = {check['id'] for check in (inherited.part or {}).get('checks') or []
+               if isinstance(check, dict) and check.get('id') in retirable and check.get('required') is False}
+    return [{**fixed[identifier], 'required': False} if identifier in retired else fixed[identifier]
+            for identifier in sorted(inherited.own) if identifier in fixed]
+
+
 def validate_group(data: dict[str, Any], *, group: CheckGroup, summary: Mapping[str, Any],
                    inherited: Inheritance | None = None, frozen: Collection[str] = ()) -> ShardChecks:
     """Own prefix, known dependencies, and exactly the assigned criteria mapped to required unscoped checks."""
@@ -331,11 +346,15 @@ def validate_group(data: dict[str, Any], *, group: CheckGroup, summary: Mapping[
                        'missing': sorted(group.ids - mapped)[:32], 'unexpected': sorted(mapped - group.ids)[:32],
                        'guidance': 'Map exactly every assigned criterion id, and no other.'})
 
-    missing = sorted(inherited.required - set(own))
+    # A fixed check is kept even when previous_part retired it: every later rule refuses its removal, and Dettmore
+    # resume-012c's c00 author, told to keep one of a duplicate pair, dropped a retired executed check that the merge
+    # then refused on its last round.
+    missing = sorted((inherited.required | (inherited.own & set(frozen))) - set(own))
     if missing:
         errors.append({'code': 'inherited_check_missing', 'location': ['shard_checks', 'checks'], 'missing': missing[:32],
-                       'guidance': 'Keep every keep_check_ids check that was required; revise it in place (a '
-                                   'fixed_checks check exactly as fixed_checks gives it), never drop it.'})
+                       'guidance': 'Keep every keep_check_ids check that was required and every fixed_checks check; '
+                                   'revise it in place (a fixed_checks check exactly as fixed_checks gives it), never '
+                                   'drop it.'})
     # A retired check leaves its criteria to new checks; admission judges that the replacements are there. So does one
     # the global part retired: nare-native-029's global author retired check-nare-imports, and the c00-
     # author was told both to keep it mapped and that it was unusable, until its corrections ran out.
@@ -844,8 +863,7 @@ class DividedConstruction:
             'assigned_criteria': [criterion.model_dump(mode='json') for criterion in group.criteria],
             'global_part': dict(summary), 'probe_evidence': list(probes), 'bound_inputs': index,
             'previous_part': inherited.part, 'keep_check_ids': sorted(inherited.own),
-            **({'fixed_checks': fixed} if (fixed := [self.fixed[identifier] for identifier in sorted(inherited.own)
-                                                       if identifier in self.fixed]) else {}),
+            **({'fixed_checks': fixed} if (fixed := shown_fixed(self.fixed, inherited, self.retirable)) else {}),
             **({'retirable_check_ids': retirable} if (retirable := sorted(inherited.own & self.retirable)) else {}),
             'sibling_check_ids': sorted(inherited.siblings),
             **repeat_pointer(self.feedback.get(group.prefix, self.feedback.get(base_prefix(group.prefix)))),
