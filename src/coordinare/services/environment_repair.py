@@ -781,7 +781,7 @@ def _validate_established_candidate(journal: RepairJournal, candidate: Environme
         executed = executed_manifests(journal.rejected, source_commit=journal.source_commit)
         retired = validate_retirements(candidate, [journal.coverage_manifest],
                                        retirable_check_ids(journal.rejected, source_commit=journal.source_commit),
-                                       fixed_commands(executed))
+                                       fixed_commands(executed), executed)
         preserve_obligations(candidate, journal.coverage_manifest, retired)
         if any(candidate.inputs.get(path) != digest for path, digest in journal.coverage_manifest.inputs.items()):
             _refuse('established source evidence changed', code='source_identity')

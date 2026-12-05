@@ -1342,7 +1342,7 @@ class _CandidateValidator:
                                                       [{'type': exc, 'loc': (), 'input': None}]) from exc
         executed_manifests = self.budget.executed_manifests
         retired = validate_retirements(manifest, [*self.prior_manifests, *executed_manifests], self.budget.retirable_checks,
-                                       fixed_commands(executed_manifests))
+                                       fixed_commands(executed_manifests), executed_manifests)
         for prior in self.prior_manifests:
             _preserve_obligations(manifest, prior, retired, self.may_retire)
             if any(manifest.inputs.get(path) != digest for path, digest in prior.inputs.items()):

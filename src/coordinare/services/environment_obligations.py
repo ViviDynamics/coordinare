@@ -204,8 +204,15 @@ def retired_checks(manifest: EnvironmentManifest, retirable: Collection[str]) ->
     return frozenset(check.id for check in manifest.checks if check.id in retirable and not check.required)
 
 
+def _served_when_ran(identifier: str, old: Sequence[str], ran: Sequence[Sequence[str]] | None) -> set[str]:
+    """The checks a retired check's replacement must differ from: those beside it in ``old``, or, given ``ran`` (the
+    same criterion's or requirement's checks in each executed manifest), those that served it when it executed."""
+    return set(old) if ran is None else {identifier, *(item for ids in ran for item in ids)}
+
+
 def _retirement_errors(manifest: EnvironmentManifest, previous: Sequence[EnvironmentManifest],
-                       retired: frozenset[str], fixed: Mapping[str, Mapping[str, Any]]) -> list[str]:
+                       retired: frozenset[str], fixed: Mapping[str, Mapping[str, Any]],
+                       executed: Sequence[EnvironmentManifest] = ()) -> list[str]:
     errors: list[str] = []
     checks = {check.id: check for check in manifest.checks}
     commands = [*manifest.install, *manifest.checks,
@@ -222,24 +229,38 @@ def _retirement_errors(manifest: EnvironmentManifest, previous: Sequence[Environ
         if any(identifier in ids for ids in manifest.criterion_checks.values()) or any(
                 identifier in requirement.checks for requirement in manifest.requirements):
             errors.append(f"{_id(identifier)} must leave criterion_checks and every requirement")
+        current = {requirement.id: requirement for requirement in manifest.requirements}
         for old in previous:
             errors.extend(f"criterion {_id(criterion)} needs a new required check in place of {_id(identifier)}"
                           for criterion, ids in old.criterion_checks.items()
-                          if identifier in ids and not set(manifest.criterion_checks.get(criterion, [])) - set(ids))
-            current = {requirement.id: requirement for requirement in manifest.requirements}
+                          if identifier in ids and not set(manifest.criterion_checks.get(criterion, [])) - _served_when_ran(
+                              identifier, ids, [ran.criterion_checks.get(criterion, []) for ran in executed]
+                              if executed else None))
             errors.extend(f"requirement {_id(requirement.id)} needs a new check in place of {_id(identifier)}"
                           for requirement in old.requirements
                           if identifier in requirement.checks and (
                               requirement.id not in current
-                              or not set(current[requirement.id].checks) - set(requirement.checks)))
+                              or not set(current[requirement.id].checks) - _served_when_ran(
+                                  identifier, requirement.checks,
+                                  [item.checks for ran in executed for item in ran.requirements
+                                   if item.id == requirement.id] if executed else None)))
     return sorted(set(errors))
 
 
 def validate_retirements(manifest: EnvironmentManifest, previous: Sequence[EnvironmentManifest],
-                         retirable: Collection[str], fixed: Mapping[str, Mapping[str, Any]]) -> frozenset[str]:
-    """The checks this manifest retires, refusing a retirement that keeps any of its obligation unserved."""
+                         retirable: Collection[str], fixed: Mapping[str, Mapping[str, Any]],
+                         executed: Sequence[EnvironmentManifest] = ()) -> frozenset[str]:
+    """The checks this manifest retires, refusing a retirement that keeps any of its obligation unserved.
+
+    With ``executed``, a replacement is any required check that did not serve the criterion or requirement when the
+    retired check executed, including one an earlier unexecuted candidate already mapped beside it. Dettmore
+    resume-012d: a reviewed candidate kept a failed check required beside the replacement its author had added, and
+    the revision that then retired it was told each criterion "needs a new required check". A copy of the replacement
+    under another id was refused as a duplicate, and the merge held on its last round. Retiring and replacing in one
+    candidate was admitted all along; the order the author did it in no longer decides. Review still judges the
+    retirement (RETIREMENT_REVIEW)."""
     retired = retired_checks(manifest, retirable)
-    if errors := _retirement_errors(manifest, previous, retired, fixed):
+    if errors := _retirement_errors(manifest, previous, retired, fixed, executed):
         message = f"a retired check must leave its obligations to new checks: {'; '.join(errors[:16])}"
         raise EnvironmentDiscoveryError(message, code="obligation_removed")
     return retired
