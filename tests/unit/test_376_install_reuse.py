@@ -623,3 +623,19 @@ async def test_the_next_generation_gets_the_carried_cache_and_the_run_removes_it
     else:
         assert second is None
         assert first_cache[0] in removed_before  # removed before the next generation, as before
+
+
+def test_the_time_estimate_uses_the_last_full_execution_after_a_reusing_one():
+    # Maintainer ruling 2026-12-05: a fast reusing run understates the next generation, which still needs a clean full
+    # run to pass, so the estimate takes the last execution that installed from an empty cache.
+    from coordinare.services.environment_repair import repair_time_estimate
+
+    def entry(execution, reused=None):
+        return {'timing': {'generation': 1, 'install_only': False, 'discovery_seconds': 600.0,
+                           'execution_seconds': execution},
+                'report': {'reused_installs': reused} if reused else {}}
+
+    full, reusing = entry(2400.0), entry(300.0, ['install-ruby'])
+    assert repair_time_estimate([full, reusing], install_only=False)['execution_seconds'] == 2400.0
+    assert repair_time_estimate([reusing], install_only=False)['execution_seconds'] == 300.0
+    assert repair_time_estimate([reusing, entry(1800.0)], install_only=False)['execution_seconds'] == 1800.0

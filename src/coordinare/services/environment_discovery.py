@@ -122,6 +122,7 @@ from coordinare.services.environment_obligations import (
     guard_repair_diff,
     preservation_view,
     preserve_execution_commands,
+    refuse_repeated_roots,
     restore_execution_commands,
     validate_retirements,
 )
@@ -1339,6 +1340,10 @@ class _CandidateValidator:
         if self.budget.repair_delta and self.budget.repair_triage is not None and self.prior_manifests:
             guard_repair_diff(preservation_view(manifest, self.prior_manifests[0], retired), self.prior_manifests[0],
                               self.budget.repair_triage)
+        if self.budget.repeated_failures and self.budget.repair_triage is not None and self.prior_manifests:
+            refuse_repeated_roots(manifest, self.prior_manifests[0], self.budget.repair_triage,
+                                  self.budget.repeated_failures,
+                                  fixed_command_ids(executed_manifests) - set(self.budget.retirable_checks))
         validate_finding_responses(self.discovery.finding_responses, ledger=cast("FindingLedger", self.budget.finding_ledger),
                                    inspected=self.discovery.inputs, manifest=manifest)
         check_project_files(self.discovery.source_files)
