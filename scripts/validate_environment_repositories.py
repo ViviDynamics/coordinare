@@ -150,6 +150,11 @@ class Profile:
     install_reuse: bool = True
 
 
+def reuse_allowed(profile: Profile) -> bool:
+    """Whether repair generations may reuse the previous generation's unchanged passing installs."""
+    return profile.install_reuse and (profile.resume_from is None or profile.resume_mode == "debug")
+
+
 def _profile_record(profile: Profile) -> dict[str, Any]:
     """The profile as JSON: paths are recorded as strings."""
     return {key: str(value) if isinstance(value, Path) else value for key, value in asdict(profile).items()}
@@ -1281,8 +1286,10 @@ async def validate_repository(
     attempt_target = output
     kept: KeptGeneration | None = None
     # Issue 376 install reuse: the previous generation's last installer run, whose unchanged passing installs the next
-    # generation reuses. A resumed run keeps the semantics it had: every generation installs from an empty cache.
-    reuse_enabled = profile.install_reuse and profile.resume_from is None
+    # generation reuses. A debug resume's repair generations reuse too: it is never gate evidence, and a generation
+    # that passes with reuse still gets the clean full run (testing approach, 2026-12-05). A reviewed resume, which
+    # may be gate evidence, keeps every generation installing from an empty cache.
+    reuse_enabled = reuse_allowed(profile)
     carried: CarriedInstall | None = None
     try:
         if resume_refusal is not None:
