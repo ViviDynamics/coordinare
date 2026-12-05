@@ -998,7 +998,8 @@ def _rejected_evidence(cache: EnvCacheState, data: dict[str, Any]) -> dict[str, 
     if manifest is None:
         _refuse('execution repair requires independent acceptance', code='execution_unaccepted')
     evidence_text = json.dumps({key: data[key] for key in ('platform', 'manifest_digest', 'execution_source_digest', 'scope', 'results',
-                                                                    'runtime_digest', 'runtime_phase', 'runtime_artifacts', 'runtime_cleanup')
+                                                                    'runtime_digest', 'runtime_phase', 'runtime_artifacts', 'runtime_cleanup',
+                                                                    'reused_installs')
                                           if key in data})
     report = (failed_installer_report(evidence_text, cache) if data.get('runtime_phase') == 'installer'
               else execution_report(evidence_text, cache, publish=False))

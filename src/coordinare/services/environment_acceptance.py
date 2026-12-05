@@ -179,6 +179,11 @@ def _bound_execution_report(text: str, cache: EnvCacheState, *, publish: bool,
         message = 'required execution source identity differs'
         raise ValueError(message)
     _validate_execution_results(report, manifest, installer=runtime_phase == 'installer')
+    if report.reused_installs and not failed_installer:
+        # Issue 376 (maintainer ruling 2026-12-05): an installer run that reused the previous repair generation's
+        # installs is repair evidence only. Readiness needs one clean full run from an empty cache, then the consumer.
+        message = 'an installer run that reused installs is not acceptance evidence; a clean full run must follow'
+        raise ValueError(message)
 
     if failed_installer:
         if not any(result.required and (result.status == 'fail' or stopped_at_limit(result)) for result in report.results):

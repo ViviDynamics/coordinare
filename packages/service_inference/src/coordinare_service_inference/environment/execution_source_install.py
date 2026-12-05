@@ -13,8 +13,9 @@ from typing import TYPE_CHECKING
 
 from coordinare_service_inference.environment.execution_source import ExecutionSourceIdentity
 from coordinare_service_inference.environment.execution_source_checkout import checkout_identity
+from coordinare_service_inference.environment.install_reuse import InstallReuse
 from coordinare_service_inference.environment.models import EnvironmentManifest
-from coordinare_service_inference.environment.runner import run_manifest
+from coordinare_service_inference.environment.runner import mark_reused, run_manifest
 from coordinare_service_inference.environment.runtime_cli import run_cli
 from coordinare_service_inference.environment.runtime_execution import PrivateRuntimeIncompleteError
 from coordinare_service_inference.environment.runtime_transport import consume_runtime_controls
@@ -27,6 +28,8 @@ if TYPE_CHECKING:
 # requirements) gets the same again. Dettmore e2e-19's 608 KB manifest, a 518 KB contract after several reviewed reuses,
 # crashed the installer against the old fixed 512 KiB bound before any command ran.
 MAX_CONTRACT_BYTES = 2 * SCOPE_CONTRACT_MAX_BYTES
+# Issue 376 install reuse: optional fields a repair generation's installer contract may add (install_reuse).
+OPTIONAL_CONTRACT_FIELDS = frozenset({"reuse", "keep_carry"})
 
 
 def main() -> None:
@@ -40,10 +43,15 @@ def main() -> None:
     if len(raw) > MAX_CONTRACT_BYTES:
         raise ValueError("installer source contract exceeds byte bound")
     data = json.loads(raw)
-    if not isinstance(data, dict) or set(data) != {"manifest", "execution_source"}:
+    if (not isinstance(data, dict) or not {"manifest", "execution_source"} <= set(data)
+            or set(data) - {"manifest", "execution_source"} - OPTIONAL_CONTRACT_FIELDS):
         raise ValueError("installer source contract invalid")
     manifest = EnvironmentManifest.model_validate(data["manifest"])
     expected = ExecutionSourceIdentity.model_validate(data["execution_source"])
+    reuse = InstallReuse.model_validate(data["reuse"]) if data.get("reuse") is not None else None
+    keep_carry = data.get("keep_carry", False)
+    if not isinstance(keep_carry, bool):
+        raise ValueError("installer source contract invalid")
     runtime_deadline, runtime_artifacts = consume_runtime_controls(required=manifest.runtime is not None, install=True)
 
     async def install() -> VerificationReport:
@@ -72,12 +80,13 @@ def main() -> None:
                     install=True,
                     execution_source_digest=actual.digest(),
                     runtime_deadline=runtime_deadline, runtime_artifacts=runtime_artifacts,
+                    reuse=reuse, keep_carry=keep_carry,
                 )
             except PrivateRuntimeIncompleteError as exc:
                 # The run holds either way; emit the evidence instead of only a traceback.
                 if exc.report is None:
                     raise
-                return exc.report
+                return mark_reused(exc.report, reuse)
 
     report = run_cli(install())
     sys.stdout.write(report.model_dump_json() + "\n")

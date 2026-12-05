@@ -171,5 +171,40 @@ class TrialReceipt(RuntimeContract):
             raise ValueError('trial disk identity differs from its failed generation')
 
 
+# Issue 376 (maintainer ruling 2026-12-05): install reuse across execution-repair generations. A failed generation's
+# guest disk, kept so the next generation's installer can boot it and skip the installs that passed unchanged. The
+# runtime seals it as CARRY_DISK; a generation that sealed a trial or installed disk instead carries that one. Before
+# the next installer boots it, the disk is moved to CARRY_BASE, so a new seal into the same cache never collides.
+CARRY_DISK = 'carry.qcow2'
+CARRY_BASE = 'carry-base.qcow2'
+CARRIED_DISKS = frozenset({CARRY_DISK, CARRY_BASE, TRIAL_DISK, 'installed.qcow2'})
+
+
+class CarryReceipt(RuntimeContract):
+    """A generation's guest disk kept only for the next repair generation's install reuse.
+
+    Its own type, so it can never be read as a consumer's RuntimeArtifactReceipt: an installer that boots it reuses
+    installs, and a run that reuses installs is never acceptance evidence (a clean full run must follow).
+    """
+
+    schema_version: Literal[1]
+    carry: Literal[True]
+    manifest_digest: str = Field(pattern=SHA256)
+    source_digest: str = Field(pattern=SHA256)
+    runtime_digest: str = Field(pattern=SHA256)
+    artifact: RuntimeArtifact
+
+    @model_validator(mode='after')
+    def carried_disk(self) -> Self:
+        if self.artifact.path not in CARRIED_DISKS:
+            raise ValueError('carry receipt names another artifact')
+        return self
+
+    def require_binding(self, *, source_digest: str, runtime_digest: str) -> None:
+        """The carried disk was built from the same source tree by the same runtime (base, carrier and platform)."""
+        if (self.source_digest, self.runtime_digest) != (source_digest, runtime_digest):
+            raise ValueError('carried disk identity differs from this installer')
+
+
 RUNTIME_OWNED_ENV = frozenset({'DOCKER_HOST', 'DOCKER_CONFIG', 'DOCKER_CONTEXT',
                                'DOCKER_TLS_VERIFY', 'DOCKER_CERT_PATH', 'SSH_AUTH_SOCK'})
