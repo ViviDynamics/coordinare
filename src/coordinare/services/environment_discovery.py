@@ -46,11 +46,14 @@ from coordinare.services.agent_runtime.errors import refuse_agent
 from coordinare.services.agent_runtime.evidence import EvidenceSource
 from coordinare.services.agent_runtime.schema import native_tool_schema
 from coordinare.services.environment_admission import (
+    DUPLICATE_KEEP_GUIDANCE,
     CorrectionContext,
     _checked_inventory,
     _decode_reply,
     _repair,
     _validation_feedback,
+    kept_of_pairs,
+    retirement_guidance,
 )
 from coordinare.services.environment_agent import (
     EnvironmentPhaseRequest,
@@ -78,6 +81,7 @@ from coordinare.services.environment_construction import ReviewedConstruction, S
 from coordinare.services.environment_delta import (
     DELTA_FALLBACK,
     DeltaPlan,
+    RetiredRewrites,
     changed_ids,
     dependency_digest,
     proposal_of,
@@ -1232,19 +1236,25 @@ class _CandidateValidator:
         self.endpoints = {endpoint['guest_port']: endpoint for endpoint in lockable.get('runtime_endpoints') or []
                           if isinstance(endpoint, dict) and isinstance(endpoint.get('guest_port'), int)}
 
+    @property
+    def may_retire(self) -> frozenset[str]:
+        """The checks a candidate may retire: fixed by an execution, failed in one and passed in none."""
+        return self.budget.retirable_checks & self.obligation_ledger.fixed
+
     def _retire_instead(self, removed: set[str]) -> str:
         """How to retire, naming the ids, when a removed check is one that may be retired (maintainer ruling
         2026-11-29: a plain removal is still refused). nare-review-002's author removed two failed checks and was told
         only to restore them, so it went back to rewriting them in place."""
-        retire = sorted(identifier for identifier in removed
-                        if identifier in self.budget.retirable_checks and identifier in self.obligation_ledger.fixed)
+        retire = sorted(removed & self.may_retire)
         if not retire:
             return ""
-        return (f". {', '.join(_safe_id(identifier) for identifier in retire)} failed in an execution and never passed, "
-                "so retire each instead of removing it: keep it in checks exactly as it ran with required false, and "
-                f"add a new required check under a new id (such as {_safe_id(retire[0] + '-r1')}) that takes its place "
-                "in criterion_checks, in every requirement and in every depends_on. Rewriting such a check in place "
-                "does the same: the daemon keeps the executed record, retired, and adds the rewrite as the new check")
+        return (". " + retirement_guidance(retire, "retire each instead of removing it") + ". Rewriting such a check "
+                "in place does the same: the daemon keeps the executed record, retired, and adds the rewrite as the new "
+                "check")
+
+    def rewrites_retired(self, data: dict[str, Any]) -> dict[str, Any]:
+        """The candidate as retire_rewrites leaves it, recording nothing: ``data`` itself when nothing converts."""
+        return self._rewrites(data).candidate
 
     def __call__(self, data: dict[str, Any]) -> EnvironmentManifest:
         # Dettmore e2e-94: a refused correction added a pgvector-postgres service, the lock then required it in every
@@ -1273,14 +1283,7 @@ class _CandidateValidator:
         becomes a new required check that takes over its mappings and dependents, and a retirement the author made is
         put back as it ran. Any other fixed command is still refused when it changes. Retirement rules and review
         still judge the result."""
-        retirable, executed = self.budget.retirable_checks, self.budget.executed_manifests
-        # A delta converts only inside its closure (DeltaPlan.retire_edited); the closure guard judges the rest.
-        if not retirable or not executed or self.budget.repair_delta:
-            return
-        checks = {check.id for manifest in executed for check in manifest.checks}
-        originals = {identifier: record for identifier, record in fixed_commands(executed).items()
-                     if identifier in retirable and identifier in checks}
-        result = retire_rewrites(originals, data, keep_retirements=True)
+        result = self._rewrites(data)
         if result.candidate is data:
             return
         data.update(result.candidate)
@@ -1289,6 +1292,16 @@ class _CandidateValidator:
             self.budget.retired_in_place.update(result.renamed)
         if result.restored:
             self.budget.validation_codes.append("retirement_restored")
+
+    def _rewrites(self, data: dict[str, Any]) -> RetiredRewrites:
+        retirable, executed = self.budget.retirable_checks, self.budget.executed_manifests
+        # A delta converts only inside its closure (DeltaPlan.retire_edited); the closure guard judges the rest.
+        if not retirable or not executed or self.budget.repair_delta:
+            return RetiredRewrites(data)
+        checks = {check.id for manifest in executed for check in manifest.checks}
+        originals = {identifier: record for identifier, record in fixed_commands(executed).items()
+                     if identifier in retirable and identifier in checks}
+        return retire_rewrites(originals, data, keep_retirements=True)
 
     def _admit(self, data: dict[str, Any]) -> EnvironmentManifest:
         if strip_install_dependencies(data):
@@ -1331,7 +1344,7 @@ class _CandidateValidator:
         retired = validate_retirements(manifest, [*self.prior_manifests, *executed_manifests], self.budget.retirable_checks,
                                        fixed_commands(executed_manifests))
         for prior in self.prior_manifests:
-            _preserve_obligations(manifest, prior, retired)
+            _preserve_obligations(manifest, prior, retired, self.may_retire)
             if any(manifest.inputs.get(path) != digest for path, digest in prior.inputs.items()):
                 message = "repair must independently read every previous input"
                 raise EnvironmentDiscoveryError(message, code="source_identity")
@@ -2521,6 +2534,7 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
                 raise
             errors = (_validation_feedback(exc) if isinstance(exc, ValidationError)
                       else [{'location': [], 'code': exc.code, 'guidance': str(exc)}])
+            _name_kept(errors, attempt.obligation_ledger.fixed)
             # Recorded so a held attempt shows what the merge rejected.
             budget.validation_codes.extend(str(error.get('code')) for error in errors)
             redo = _unrepeated(seen, errors, _attributed(_group_errors(errors, pinned), exc, parts, promoted), exc)
@@ -2562,6 +2576,14 @@ def _drop_answered_merge_errors(feedback: Mapping[str, Any], errors: list[dict[s
     for prefix, entry in feedback.items():
         if isinstance(entry, dict) and prefix not in sent and entry.get('merge_errors', errors) != errors:
             entry.pop('merge_errors')
+
+
+def _name_kept(errors: list[dict[str, Any]], fixed: Collection[str]) -> None:
+    """Each merge duplicate_command_content error names in ``keep`` the fixed check of a pair that has exactly one, as
+    a part's own duplicate refusal does (validate_group)."""
+    for error in errors:
+        if error.get('code') == 'duplicate_command_content' and (keep := kept_of_pairs(error.get('pairs') or [], fixed)):
+            error.update(keep=keep, guidance=f"{error.get('guidance') or ''} {DUPLICATE_KEEP_GUIDANCE}".strip())
 
 
 def _unrepeated(seen: set[str], errors: list[dict[str, Any]], redo: list[CheckGroup], exc: Exception) -> list[CheckGroup]:
@@ -2776,6 +2798,18 @@ def _global_rules(merge: Callable[[dict[str, Any]], Any] | None) -> Callable[[di
         return validate_global
 
     def check(data: dict[str, Any]) -> dict[str, Any]:
+        """The part judged as the merge will judge it: after the merge's own conversion of a rewritten failed check
+        (retire_rewrites), which the part keeps as written so the merge converts it with every group's mappings.
+
+        Dettmore resume-012c: the global author rewrote a failed check into its replacement's exact command. The merge
+        retires such a check in place and keeps the replacement, but this phase refused the pair as duplicate content
+        first, and three corrections later the merge minted a second replacement."""
+        if isinstance(data, dict) and 'criterion_checks' in data:
+            data['criterion_checks'] = {}
+        rules(merge.rewrites_retired(data) if isinstance(data, dict) else data)
+        return data
+
+    def rules(data: dict[str, Any]) -> None:
         validate_global(data)
         _response_ids_in_phase(merge.discovery, merge.budget)
         proposal = EnvironmentManifestProposal.model_validate(data)
@@ -2816,12 +2850,14 @@ def _global_rules(merge: Callable[[dict[str, Any]], Any] | None) -> Callable[[di
                                                        if item.get('required', True) or item.get('id') in retirable}
                          if not PREFIX.match(identifier))
         if missing:
+            # A removed failed check may be retired instead, as the lock's correction says (_retire_instead).
+            retire = sorted(set(missing[:16]) & merge.may_retire)
             errors.append({'type': PydanticCustomError('global_obligation_removed', 'required records removed',
-                                                       {'unavailable': missing[:16]}), 'loc': (), 'input': None})
+                                                       {'unavailable': missing[:16], 'retirable': retire}),
+                           'loc': (), 'input': None})
         errors.extend(_endpoint_errors(merge, proposal))
         if errors:
             raise ValidationError.from_exception_data('EnvironmentManifestProposal', errors)
-        return data
 
     return check
 

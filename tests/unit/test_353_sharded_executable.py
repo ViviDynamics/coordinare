@@ -513,7 +513,7 @@ async def test_a_redone_group_that_splits_replaces_its_earlier_part(monkeypatch)
 
     monkeypatch.setattr(discovery_module, '_phase', phase)
     budget = AttemptBudget(max_calls=1024, max_reads=8192, max_coverage_revisions=8)
-    attempt = SimpleNamespace(budget=budget, required_ids={}, obligation_ledger=SimpleNamespace(coverage={}, checks={}), delta=None, messages=[{'role': 'system', 'content': ''}, {'role': 'user', 'content': '{}'}],
+    attempt = SimpleNamespace(budget=budget, required_ids={}, obligation_ledger=SimpleNamespace(coverage={}, checks={}, fixed=frozenset()), delta=None, messages=[{'role': 'system', 'content': ''}, {'role': 'user', 'content': '{}'}],
                               chat=None, prior_manifests=[], discovery=SimpleNamespace(budget=budget, inputs={}, finding_responses=[]),
                               construction=SimpleNamespace(observe_sources=lambda _inputs: asyncio.sleep(0)))
     merged = await discovery_module._divided_candidate(build, attempt, validate)
@@ -805,6 +805,7 @@ def test_the_global_author_hears_of_a_criterion_id_and_a_dropped_obligation_in_i
                                          capabilities=SimpleNamespace(runtime=None, platform='linux/aarch64'))
     merge.required_ids = {'requirements': set(), 'checks': {'toolchain', 'c00-owned'}, 'install': set(),
                           'services': {'billingvendor-mock'}}
+    merge.obligation_ledger = discovery_module._ObligationLedger()
     check = discovery_module._global_rules(merge)
     with pytest.raises(ValidationError) as caught:
         check(global_part(checks=[{'id': criterion.id, 'argv': ['true']}]))
