@@ -33,7 +33,11 @@ from coordinare_service_inference.environment.static_rules import (
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from pydantic_core import PydanticCustomError
 
-from coordinare.services.environment_admission import GRAPH_GUIDANCE, kept_of_pairs
+from coordinare.services.environment_admission import (
+    GRAPH_GUIDANCE,
+    kept_of_pairs,
+    retirement_guidance,
+)
 from coordinare.services.environment_agent_pool import ShardOverflowError, run_pool
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
 from coordinare.services.environment_delta_schema import apply_group_delta
@@ -331,6 +335,16 @@ def naming_kept(exc: ValidationError, fixed: Collection[str]) -> ValidationError
         'loc': errors[0]['loc'], 'input': errors[0].get('input')}])
 
 
+def _retire_option(identifiers: Iterable[str], inherited: Inheritance, instead: str) -> str:
+    """The retirement a group correction offers for its own listed checks that may be retired, or nothing.
+
+    Dettmore resume-012d: a c00 author dropped a failed executed check and was told only to keep it as fixed_checks
+    gives it (required) and to keep its criteria mapping it. It put the check back required beside its replacement,
+    and the revision that later retired it held the merge."""
+    retire = sorted({identifier for identifier in identifiers if identifier in inherited.own & inherited.retirable})
+    return f' {retirement_guidance(retire, instead)}.' if retire else ''
+
+
 def _parsed_part(data: dict[str, Any], frozen: Collection[str]) -> ShardChecks:
     try:
         return ShardChecksEnvelope.model_validate(data).shard_checks
@@ -380,7 +394,7 @@ def validate_group(data: dict[str, Any], *, group: CheckGroup, summary: Mapping[
         errors.append({'code': 'inherited_check_missing', 'location': ['shard_checks', 'checks'], 'missing': missing[:32],
                        'guidance': 'Keep every keep_check_ids check that was required and every fixed_checks check; '
                                    'revise it in place (a fixed_checks check exactly as fixed_checks gives it), never '
-                                   'drop it.'})
+                                   'drop it.' + _retire_option(missing, inherited, 'retire each instead of removing it')})
     # A retired check leaves its criteria to new checks; admission judges that the replacements are there. So does one
     # the global part retired: nare-native-029's global author retired check-nare-imports, and the c00-
     # author was told both to keep it mapped and that it was unusable, until its corrections ran out.
@@ -394,7 +408,9 @@ def validate_group(data: dict[str, Any], *, group: CheckGroup, summary: Mapping[
         errors.append({'code': 'inherited_mapping_missing', 'location': ['shard_checks', 'criterion_checks'],
                        'missing': dict(list(unmapped.items())[:32]),
                        'guidance': ('Each listed criterion must still map every listed check, as the reviewed manifest '
-                                    'did: add checks to a criterion, never remove one.')})
+                                    'did: add checks to a criterion, never remove one.' + _retire_option(
+                                        [item for ids in unmapped.values() for item in ids], inherited,
+                                        'instead of mapping it back, each may be retired'))})
 
     def usable(identifier: str) -> bool:
         if identifier in inherited.siblings:
