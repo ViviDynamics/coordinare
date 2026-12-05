@@ -2704,6 +2704,8 @@ async def _global_and_groups(build: DividedConstruction, attempt: _Attempt, vali
 
 GLOBAL_RECORDS = ('requirements', 'checks', 'install', 'services')
 PORT_PATTERN = r'(?<![0-9]){port}(?![0-9])'
+# A service command that runs or manages a guest container, whose published ports need a forward.
+_CONTAINER_COMMAND = re.compile(r'\b(?:docker|podman|nerdctl)\b')
 
 
 def _removed_endpoints(previous: Mapping[int, dict[str, Any]], proposal: EnvironmentManifestProposal) -> list[dict[str, Any]]:
@@ -2713,11 +2715,17 @@ def _removed_endpoints(previous: Mapping[int, dict[str, Any]], proposal: Environ
     endpoint list with a brace where its bracket belonged. The resend after the schema correction left the optional
     field out, and the reviewers reopened the same gap each round until the revisions ran out. A forward is daemon
     state the author already wrote, so it is named back to the author exactly; a port no service uses any more may go.
+
+    Only a port a guest container publishes keeps its forward (GUEST_PORT_GUIDANCE). dettmore-scope-011: the author
+    removed a forward for a mock server that runs directly on the carrier, as six review findings asked, and this guard
+    put it back on every answer because the mock's own commands name its port.
     """
     kept = {endpoint.guest_port for endpoint in proposal.runtime_endpoints}
-    services = json.dumps([service.model_dump(mode='json') for service in proposal.services])
+    containers = [json.dumps(command.model_dump(mode='json')) for service in proposal.services
+                  for command in (service.init, service.start, service.health, service.stop)
+                  if command is not None and _CONTAINER_COMMAND.search(json.dumps(command.argv))]
     return [endpoint for port, endpoint in sorted(previous.items())
-            if port not in kept and re.search(PORT_PATTERN.format(port=port), services)]
+            if port not in kept and any(re.search(PORT_PATTERN.format(port=port), text) for text in containers)]
 
 
 def _endpoint_errors(merge: object, proposal: EnvironmentManifestProposal) -> list[InitErrorDetails]:
