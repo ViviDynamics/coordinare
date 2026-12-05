@@ -325,6 +325,27 @@ def _graph_ids(error: Mapping[str, Any]) -> dict[str, Any]:
     return found
 
 
+ENV_NAME = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,63}')
+
+
+def _cache_variables(error: Mapping[str, Any]) -> dict[str, Any]:
+    """The variables a credential-using command assigns into {cache}, and which of them activation already sets for
+    every command; names only, each matched against the variable-name pattern, never the command's text."""
+    context = error.get("ctx") or {}
+    names = [value for value in context.get("cache_variables") or [] if isinstance(value, str) and ENV_NAME.fullmatch(value)]
+    if not names:
+        return {}
+    preset = [value for value in context.get("activation_sets") or [] if value in names]
+    detail: dict[str, Any] = {'cache_variables': names[:8]}
+    if preset:
+        detail['activation_sets'] = preset[:8]
+        detail['guidance'] = (f"{LOCAL_CREDENTIAL_GUIDANCE['local_credential_cache_data']} activation.env already sets "
+                              f"{', '.join(preset[:8])} for every command: delete those assignments from this command "
+                              "(export lines and env entries alike) and rely on activation. Assign no other "
+                              "variable a {cache} path here.")
+    return detail
+
+
 PAIR_SIZE = len(('first', 'second'))
 
 
@@ -452,6 +473,8 @@ def _validation_feedback(exc: ValidationError) -> list[dict[str, Any]]:
             detail.update(_credential_detail(error, location))
         if code in LOCAL_CREDENTIAL_GUIDANCE:
             detail.update(_graph_ids(error), guidance=LOCAL_CREDENTIAL_GUIDANCE[code])
+            # Only local_credential_cache_data carries cache variable names; for the rest this adds nothing.
+            detail.update(_cache_variables(error))
         if code in GRAPH_GUIDANCE:
             detail.update(_graph_ids(error), guidance=GRAPH_GUIDANCE[code])
         if code == 'duplicate_command_content':
