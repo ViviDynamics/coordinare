@@ -699,14 +699,27 @@ def refuse_unrepaired_roots(before: RecordSet, after: RecordSet, triage: RepairT
                      "address its failure in the execution feedback (a timeout that expired may only be increased; a "
                      "failed check is retired and replaced by rewriting it).")
     if repeated:
-        parts.append(f"repair does not change the failing statement of records that failed the same way in the last "
-                     f"two executions: {_ids(repeated)}. Each is left exactly as it ran or still runs the "
-                     "failing_statement that repeated_failures in the execution feedback quotes beside its "
-                     "error_line. Change or remove that statement in the record itself; rebuilding a prerequisite or "
-                     "changing other records does not repair it. Remove an assertion only where that entry's "
-                     "statement_removable is true.")
+        parts.append(_repeated_message(repeated))
     if parts:
         raise EnvironmentDiscoveryError(" ".join(parts), code=REPAIR_ROOT_UNCHANGED)
+
+
+def _repeated_message(repeated: Collection[str]) -> str:
+    return (f"repair does not change the failing statement of records that failed the same way in the last two "
+            f"executions: {_ids(set(repeated))}. Each is left exactly as it ran or still runs the failing_statement "
+            "that repeated_failures in the execution feedback quotes beside its error_line. Change or remove that "
+            "statement in the record itself; rebuilding a prerequisite or changing other records does not repair it. "
+            "Remove an assertion only where that entry's statement_removable is true.")
+
+
+def refuse_repeated_roots(candidate: EnvironmentManifest, previous: EnvironmentManifest, triage: RepairTriage,
+                          repeated: Sequence[RepeatedFailure], locked: Collection[str] = ()) -> None:
+    """The repeat rule over a whole repaired manifest: a full repair, including one a delta fell back to, is held to it
+    as each delta part is (issue 376, maintainer ruling 2026-12-05). ``locked`` are commands an execution fixed and the
+    repair may not change (fixed and not retirable), which are never demanded. Ids only in the correction."""
+    view = PartView(frozenset(), frozenset(), repeated=tuple(failure for failure in repeated if failure.id not in locked))
+    if found := repeated_roots(manifest_records(previous), manifest_records(candidate), triage, view):
+        raise EnvironmentDiscoveryError(_repeated_message(found), code=REPAIR_ROOT_UNCHANGED)
 
 
 def guard_repair_diff(candidate: EnvironmentManifest, previous: EnvironmentManifest, triage: RepairTriage) -> None:

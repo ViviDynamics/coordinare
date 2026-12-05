@@ -228,3 +228,22 @@ def test_a_fixed_command_that_cannot_be_retired_is_never_demanded():
     plan(repeated, roots={'c00-x': 'command'}, fixed=frozenset({'c00-x'})).guard_part(whole, rebuilt)
     with pytest.raises(EnvironmentDiscoveryError, match='c00-x'):
         plan(repeated, roots={'c00-x': 'command'}).guard_part(whole, rebuilt)
+
+
+def test_a_full_repair_is_held_to_the_repeat_rule_as_a_delta_part_is():
+    """Maintainer ruling 2026-12-05: a delta that falls back to a full repair was told about the repeat but nothing
+    refused it; the whole repaired manifest is now judged the same way."""
+    from coordinare.services.environment_obligations import refuse_repeated_roots
+    from tests.unit.test_353_repair_freeze import build
+
+    triage = SimpleNamespace(roots={'install-bundle': 'command'}, closure_ids=['install-ruby', 'install-bundle'])
+    previous = build(install=[ruby(), bundle()])
+    rebuilt = build(install=[ruby('3.4.7'), bundle()])
+    with pytest.raises(EnvironmentDiscoveryError) as raised:
+        refuse_repeated_roots(rebuilt, previous, triage, [REPEATED])  # type: ignore[arg-type]
+    assert raised.value.code == REPAIR_ROOT_UNCHANGED and 'install-bundle' in str(raised.value)
+    assert 'require' not in str(raised.value)
+    fixed = build(install=[ruby(), bundle(f'set -euo pipefail; cd {{repo}}; {INSTALL}')])
+    refuse_repeated_roots(fixed, previous, triage, [REPEATED])  # type: ignore[arg-type]
+    # A command an execution fixed and the repair may not change is never demanded.
+    refuse_repeated_roots(rebuilt, previous, triage, [REPEATED], locked={'install-bundle'})  # type: ignore[arg-type]

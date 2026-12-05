@@ -1377,24 +1377,33 @@ def _discovery_seconds(timing: Mapping[str, Any], *, delta: bool) -> float:
     return float(split if split is not None else timing['discovery_seconds'])
 
 
+def _reused(entry: Mapping[str, Any]) -> bool:
+    """Whether a rejected execution reused earlier installs (it then ran only the invalidated ones)."""
+    report = entry.get('report')
+    return bool(report.get('reused_installs')) if isinstance(report, dict) else False
+
+
 def repair_time_estimate(rejected: Sequence[Mapping[str, Any]], *, install_only: bool, delta: bool = False,
                          margin: float = REPAIR_TIME_MARGIN_SECONDS) -> dict[str, float] | None:
     """Seconds the next repair generation is expected to need, from this attempt's own measured generations.
 
     Discovery: the latest measured repair of the same kind (install-only or not), else the latest repair, else the
     first generation's, capped. A repair that fell back counts its delta when the next repair is a delta (the fallback
-    is gated on its own when it happens) and its full repair otherwise. Execution: the latest execution. None without
-    any measurement.
+    is gated on its own when it happens) and its full repair otherwise. Execution: the latest execution that installed
+    from an empty cache. A reusing execution ran only some installs, and a generation that passes that way still needs
+    a clean full run (maintainer ruling 2026-12-05), so it is used only when no full execution was measured. None
+    without any measurement.
     """
     timings = [entry['timing'] for entry in rejected if isinstance(entry.get('timing'), dict)]
     if not timings:
         return None
+    full = [entry['timing'] for entry in rejected if isinstance(entry.get('timing'), dict) and not _reused(entry)]
     repairs = [timing for timing in timings if timing.get('generation')]
     same = [timing for timing in repairs if bool(timing.get('install_only')) == install_only]
     source = (same or repairs or [None])[-1]
     discovery = (_discovery_seconds(source, delta=delta) if source is not None
                  else min(float(timings[0]['discovery_seconds']), FIRST_REPAIR_DISCOVERY_SECONDS))
-    execution = float(timings[-1]['execution_seconds'])
+    execution = float((full or timings)[-1]['execution_seconds'])
     return {'discovery_seconds': discovery, 'execution_seconds': execution, 'margin_seconds': margin,
             'total_seconds': discovery + execution + margin}
 
@@ -1411,7 +1420,9 @@ def fallback_time_estimate(journal: RepairJournal) -> float | None:
     fallbacks = [timing for timing in timings if timing.get('fallback_seconds') is not None]
     if not fallbacks:
         return None
-    return float(fallbacks[-1]['fallback_seconds']) + float(timings[-1]['execution_seconds']) + _time_margin(journal)
+    full = [entry['timing'] for entry in journal.rejected
+            if isinstance(entry.get('timing'), dict) and not _reused(entry)]
+    return float(fallbacks[-1]['fallback_seconds']) + float((full or timings)[-1]['execution_seconds']) + _time_margin(journal)
 
 
 def _time_gate(cache: EnvCacheState, journal: RepairJournal, *, install_only: bool, delta: bool, now: float) -> None:
