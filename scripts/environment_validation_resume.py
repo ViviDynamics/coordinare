@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from dataclasses import replace as replace_source
 from pathlib import Path
 from typing import Any
 
@@ -142,6 +143,74 @@ def load_source(source_dir: Path, repo: str, attempt: int | None = None) -> Resu
     return ResumeSource(source_dir=root, repo=repo, attempt=number, attempt_dir=directory, manifest=manifest,
                         assessment=assessment, execution_source=identity.model_dump(mode='json'),
                         capabilities=capabilities if isinstance(capabilities, dict) else None)
+
+
+_EDITABLE_GROUPS = ('install', 'checks')
+_SERVICE_PHASES = ('init', 'start', 'health', 'stop')
+
+
+def apply_operator_edit(source: ResumeSource, edit_path: Path) -> tuple[ResumeSource, dict[str, Any]]:
+    """A debug resume's operator edit: replace existing command records by id, and nothing else.
+
+    Testing approach adopted 2026-12-05 (issue 376): a saved manifest whose only failure is one statement is executed
+    with that statement changed, to see the services and checks behind it without another multi-hour run. The edit
+    file is ``{"reason": "...", "replace": [<command record with an existing id>, ...]}``. No record is added or
+    removed and no other field changes. The saved review is moved onto the edited manifest as a rebind moves it onto a
+    new runtime binding, so the result is debug evidence only: the edited records were never reviewed, and reviewed
+    mode refuses an edit. The returned record says what changed.
+    """
+    data = _read_json(edit_path)
+    if not isinstance(data, dict) or not isinstance(data.get('reason'), str) or not data['reason'].strip():
+        raise ResumeRefusedError('operator edit needs a non-empty reason')
+    replace = data.get('replace')
+    if not isinstance(replace, list) or not replace or not all(isinstance(item, dict) for item in replace):
+        raise ResumeRefusedError('operator edit needs a non-empty replace list of command records')
+    if extra := sorted(set(data) - {'reason', 'replace'}):
+        raise ResumeRefusedError('operator edit has unknown keys: ' + ', '.join(extra))
+    by_id = {item.get('id'): item for item in replace}
+    if len(by_id) != len(replace) or not all(isinstance(key, str) for key in by_id):
+        raise ResumeRefusedError('operator edit replaces each command id once')
+    manifest = source.manifest.model_dump(mode='json')
+    found: set[str] = set()
+    for group in _EDITABLE_GROUPS:
+        for index, command in enumerate(manifest.get(group) or []):
+            if command.get('id') in by_id:
+                manifest[group][index] = by_id[command['id']]
+                found.add(command['id'])
+    for service in manifest.get('services') or []:
+        for phase in _SERVICE_PHASES:
+            command = service.get(phase)
+            if isinstance(command, dict) and command.get('id') in by_id:
+                service[phase] = by_id[command['id']]
+                found.add(command['id'])
+    if missing := sorted(set(by_id) - found):
+        raise ResumeRefusedError('operator edit names commands the saved manifest does not have: ' + ', '.join(missing))
+    try:
+        edited = EnvironmentManifest.model_validate(manifest)
+    except ValueError as exc:
+        message = f'edited manifest fails the current models: {type(exc).__name__}'
+        raise ResumeRefusedError(message) from None
+    ledger = _edited_ledger(source.assessment.finding_ledger, source.manifest.digest(), edited.digest())
+    review = source.assessment.model_dump(mode='json')
+    review.update(manifest_digest=edited.digest(), finding_ledger=ledger.model_dump(mode='json'),
+                  finding_ledger_digest=ledger.digest())
+    try:
+        assessment = CoverageAssessment.model_validate(review)
+        validate_current_coverage(edited, assessment)
+    except ValueError as exc:
+        message = f'edited contract is not accepted under the current policy: {type(exc).__name__}'
+        raise ResumeRefusedError(message) from None
+    record = {'reason': data['reason'].strip(), 'edited_ids': sorted(found),
+              'original_manifest_digest': source.manifest.digest(), 'edited_manifest_digest': edited.digest(),
+              'edit_file': str(edit_path)}
+    return replace_source(source, manifest=edited, assessment=assessment), record
+
+
+def _edited_ledger(ledger: FindingLedger | None, old_digest: str, new_digest: str) -> FindingLedger:
+    try:
+        return _rebound_ledger(ledger, old_digest, new_digest)
+    except ResumeRefusedError as exc:
+        raise ResumeRefusedError(str(exc).replace('rebind refused', 'operator edit refused')) from None
 
 
 def archived_attempt(source: ResumeSource) -> dict[str, Any] | None:

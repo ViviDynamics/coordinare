@@ -65,6 +65,8 @@ parser.add_argument('--resume-mode', choices=['debug', 'reviewed'], default='deb
                     help='debug (default, never gate evidence): no review. reviewed: gate evidence only after a fresh '
                          'independent review of the rebound contract accepts it in this run')
 parser.add_argument('--resume-attempt', type=int, default=None, help='the source attempt-00N (default: the last accepted)')
+parser.add_argument('--resume-edit', type=Path, default=None,
+                    help='debug resume only: JSON {reason, replace: [command records]} replacing existing commands by id')
 parser.add_argument('--resume-max-repairs', type=int, default=0, help='execution repairs for a resumed run (default 0)')
 # Maintainer ruling 2026-11-28: one trial at normal (medium) effort, compared against nare-native-043 (effort low).
 parser.add_argument('--effort', choices=['low', 'medium', 'high'], default='low',
@@ -131,12 +133,14 @@ if args.resume_from is not None:
     require((args.resume_from/args.repo/'result.json').is_file(), 'resume source has no result.json (unfinished run)')
     require(0 <= args.resume_max_repairs <= 8, '--resume-max-repairs must be between 0 and 8')
     require(args.resume_seconds is None or 600 <= args.resume_seconds <= 28800, '--resume-seconds must be 600 to 28800')
+    require(args.resume_edit is None or (args.resume_mode == 'debug' and args.resume_edit.is_file()),
+            '--resume-edit needs an existing file and a debug resume (an edited manifest is never reviewed)')
     if args.resume_mode == 'reviewed':
         require((args.resume_from/args.repo/'environment-attempt.json').is_file(),
                 'a reviewed resume reviews the source run\'s scope afresh; its environment-attempt.json is missing')
 else:
     require(args.resume_attempt is None and args.resume_max_repairs == 0 and args.resume_seconds is None
-            and args.resume_mode == 'debug',
+            and args.resume_mode == 'debug' and args.resume_edit is None,
             '--resume-mode, --resume-attempt, --resume-max-repairs and --resume-seconds require --resume-from')
 space = subprocess.run(['docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--read-only', '--cap-drop',
     'ALL', '--security-opt', 'no-new-privileges', '--entrypoint', 'python', args.base,
@@ -216,7 +220,8 @@ def annotated_write(path, value):
         if args.resume_from is not None:
             value['resumed_from'] = {'source_dir': str(args.resume_from.resolve()), 'attempt': args.resume_attempt,
                                      'mode': args.resume_mode, 'max_execution_repairs': args.resume_max_repairs,
-                                     'attempt_seconds': args.resume_seconds}
+                                     'attempt_seconds': args.resume_seconds,
+                                     'edit': str(args.resume_edit.resolve()) if args.resume_edit is not None else None}
             if args.resume_mode == 'debug':
                 value['gate_eligible'] = False  # A reviewed resume's result.json decides, after its fresh review.
     original_write(path, value)
@@ -264,7 +269,8 @@ with candidate_image(args.base, IMAGE_OUTPUT, allow_local_image_id=True) as imag
                                     else min(28800, RESUME_ATTEMPT_SECONDS + 3600 * args.resume_max_repairs)),
            '--max-execution-repairs', str(args.resume_max_repairs), '--resume-from', str(args.resume_from.resolve()),
            '--resume-mode', args.resume_mode,
-           *(['--resume-attempt', str(args.resume_attempt)] if args.resume_attempt is not None else [])]),
+           *(['--resume-attempt', str(args.resume_attempt)] if args.resume_attempt is not None else []),
+           *(['--resume-edit', str(args.resume_edit.resolve())] if args.resume_edit is not None else [])]),
         *(['--reuse-scope-from', str(args.reuse_scope_from)] if args.reuse_scope_from is not None else []),
         *(['--reuse-authored-scope-from', str(args.reuse_authored_scope_from.resolve())]
           if args.reuse_authored_scope_from is not None else []),
