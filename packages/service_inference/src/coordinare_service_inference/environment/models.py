@@ -477,10 +477,22 @@ def validate_local_credentials(local_credentials: Sequence[LocalCredential], ser
         via_activation = any(re.search(r"\$(?:\{" + re.escape(key) + r"\}|" + re.escape(key) + r"(?![A-Za-z0-9_]))", text)
                              for key in cached for text in texts)
         if (referenced := set(names) & _references(command)) and (via_activation or any("{cache}" in text for text in texts)):
-            raise _graph_error("local_credential_cache_data",
-                               "commands using generated credentials cannot reference {cache}", command.id, referenced)
+            # dettmore-scope-010: authors re-exported BUNDLE_PATH={cache}/gems, which activation already sets, in five
+            # merge rounds; told only "do not reference {cache}", they never saw which assignment it meant.
+            assigned = {match.group(1) for text in command.argv for match in _CACHE_ASSIGNMENT.finditer(text)}
+            assigned |= {key for key, value in command.env.items() if key != "PATH" and "{cache}" in value}
+            cache_variables = sorted(assigned)[:GRAPH_IDS]
+            context = {'command_id': command.id, 'unavailable': sorted(referenced)[:GRAPH_IDS],
+                       **({'cache_variables': cache_variables,
+                           'activation_sets': sorted(set(cache_variables) & set(activation.env))} if cache_variables else {})}
+            raise PydanticCustomError("local_credential_cache_data",
+                                      "commands using generated credentials cannot reference {cache}", context)
     if complete and (unused := set(names) - used):
         raise _graph_error("local_credential_unused", "every local credential must be referenced as ${NAME}", "", unused)
+
+
+# NAME={cache}... in a command's argv: the variable assignments a credential-using command must not make.
+_CACHE_ASSIGNMENT = re.compile(r"(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]*)=[^\s;&|]*\{cache\}")
 
 
 def _graph_error(code: str, message: str, command_id: str, unavailable: set[str],
