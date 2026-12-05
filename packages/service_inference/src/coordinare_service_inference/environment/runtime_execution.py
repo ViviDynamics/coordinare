@@ -13,13 +13,21 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from .runner import COMMAND_RESIDUAL_GUIDANCE
 from .runtime_io import settle as _settle
-from .runtime_supervisor import CLEANUP_SECONDS, RuntimeScanStoppedError, open_runtime, seal_runtime, seal_trial
+from .runtime_supervisor import (
+    CLEANUP_SECONDS,
+    RuntimeScanStoppedError,
+    open_runtime,
+    seal_carry,
+    seal_runtime,
+    seal_trial,
+    stage_carry,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
     from .models import CheckResult, Command, EnvironmentManifest, LocalCredential, Service, VerificationReport
-    from .runtime import RuntimeArtifactReceipt, TrialReceipt
+    from .runtime import CarryReceipt, RuntimeArtifactReceipt, TrialReceipt
     from .runtime_supervisor import RuntimeLease
 
 
@@ -379,13 +387,21 @@ async def execute_with_runtime(
     install: bool, scope: str, secret_names: Sequence[str], execution_source_digest: str | None,
     runtime_artifacts: RuntimeArtifactReceipt | None, runtime_deadline: float | None,
     runtime_lease: RuntimeLease | None, commands: Callable[..., Awaitable[VerificationReport]],
-    redact_values: frozenset[str] = frozenset(),
+    redact_values: frozenset[str] = frozenset(), carry: CarryReceipt | None = None, reusing: bool = False,
+    keep_carry: bool = False,
 ) -> VerificationReport:
+    """``carry``/``reusing``: an installer reusing the previous repair generation's installs boots that generation's
+    guest disk, and a passing run seals nothing, since it is never acceptance evidence (issue 376). ``keep_carry``: a
+    failed installer some install of which passed seals its disk for the next generation's reuse."""
     spec = manifest.runtime
     if spec is None or execution_source_digest is None:
         raise ValueError('private runtime requires accepted manifest and complete source identity')
     kwargs = {"cache": cache, "repo": repo, "scratch": scratch, "install": install, "scope": scope,
               "secret_names": secret_names, "execution_source_digest": execution_source_digest}
+    if (carry is not None or reusing or keep_carry) and (not install or runtime_lease is not None):
+        raise ValueError('install reuse applies to an owned installer run only')
+    if reusing and carry is None:
+        raise ValueError('a private runtime installer reuses installs only on their carried guest disk')
     if runtime_lease is not None:
         if (runtime_lease.spec != spec or runtime_lease.manifest_digest != manifest.digest()
                 or runtime_lease.source_digest != execution_source_digest):
@@ -410,10 +426,12 @@ async def execute_with_runtime(
         kwargs['scratch'] = owned_scratch
         lease = await open_runtime(spec, artifacts=runtime_artifacts, repo=Path(repo), cache=Path(cache),
             scratch=Path(owned_scratch), install=install, deadline=deadline,
-            manifest_digest=manifest.digest(), source_digest=execution_source_digest)
+            manifest_digest=manifest.digest(), source_digest=execution_source_digest,
+            carry=stage_carry(Path(cache), carry) if carry is not None else None)
         report = None
         receipt = runtime_artifacts
         trial: TrialReceipt | None = None
+        carried: CarryReceipt | None = None
         incomplete: list[str] = []
         cause: BaseException | None = None
         progress: dict[str, CheckResult] = {}
@@ -445,7 +463,10 @@ async def execute_with_runtime(
             else:
                 await _reclaim_residual_state(lease, manifest, report, deadline=deadline, secret_names=secret_names,
                                               redact_values=redact_values)
-                if install and report.passed:
+                if install and report.passed and reusing:
+                    # Never acceptance evidence, so no consumer receipt: the generation's clean full run seals its own.
+                    pass
+                elif install and report.passed:
                     lease.installation_passed = True
                     try:
                         receipt = await seal_runtime(lease, manifest_digest=manifest.digest(),
@@ -458,6 +479,8 @@ async def execute_with_runtime(
                         cause = exc
                 elif install and installs_passed(manifest, report):
                     trial = await _seal_trial(lease, manifest, execution_source_digest, deadline)
+                elif install and keep_carry and some_install_passed(manifest, report):
+                    carried = await _seal_carry(lease, manifest, execution_source_digest, deadline)
         finally:
             try:
                 cleanup = await lease.close(deadline=deadline)
@@ -487,6 +510,7 @@ async def execute_with_runtime(
         report.runtime_phase = 'installer' if install else 'consumer'
         report.runtime_artifacts = receipt
         report.trial_artifacts = trial
+        report.carry_artifacts = carried
         report.runtime_cleanup = True
         return report
 
@@ -518,6 +542,23 @@ def installs_passed(manifest: EnvironmentManifest, report: VerificationReport) -
     return bool(manifest.install) and all(
         results.get(command.id) is not None and results[command.id].status == 'pass' for command in manifest.install
     ) and getattr(results.get('activation'), 'status', 'pass') == 'pass'
+
+
+def some_install_passed(manifest: EnvironmentManifest, report: VerificationReport) -> bool:
+    """Some install command passed: the next repair generation could reuse it (issue 376)."""
+    ids = {command.id for command in manifest.install}
+    return any(result.id in ids and result.status == 'pass' for result in report.results)
+
+
+async def _seal_carry(lease: RuntimeLease, manifest: EnvironmentManifest, source_digest: str,
+                      deadline: float) -> CarryReceipt | None:
+    """A carried disk is a convenience for the next repair: failing to seal one never holds the run."""
+    try:
+        return await seal_carry(lease, manifest_digest=manifest.digest(), source_digest=source_digest, deadline=deadline)
+    except (RuntimeError, ValueError, OSError, TimeoutError) as exc:
+        if _cancelling():
+            raise asyncio.CancelledError from exc
+        return None
 
 
 async def _seal_trial(lease: RuntimeLease, manifest: EnvironmentManifest, source_digest: str,

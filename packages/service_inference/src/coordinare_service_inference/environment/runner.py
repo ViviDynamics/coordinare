@@ -38,6 +38,7 @@ from .runtime_cli import run_cli
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping, Sequence
 
+    from .install_reuse import InstallReuse
     from .runtime import RuntimeArtifactReceipt, TrialReceipt
     from .runtime_supervisor import RuntimeLease
 
@@ -934,10 +935,13 @@ async def _commands(
     residual: bool = False,
     cache: Path | None = None,
     checkout: str | None = None,
+    reused: Mapping[str, CheckResult] | None = None,
 ) -> None:
     """``residual``: in a private runtime guest, Docker state a command leaves fails that command and is removed.
     ``cache``: links a command leaves pointing outside the cache fail that command (installs only).
-    ``checkout``: cache files a command writes that point back at this install-time checkout fail it (installs only)."""
+    ``checkout``: cache files a command writes that point back at this install-time checkout fail it (installs only).
+    ``reused``: installs not run, whose given result stands; their output comes with the carried cache and guest disk
+    (issue 376 install reuse). Each passed every check above when it ran in the previous generation."""
     pending = {command.id: command for command in commands}
     while pending:
         ready = [
@@ -960,6 +964,8 @@ async def _commands(
                     manifest_digest=digest,
                     context=scope,
                 )
+            elif reused is not None and command.id in reused:
+                results[command.id] = reused[command.id].model_copy(update={'context': scope})
             else:
                 before = await _guest_docker_state(env) if residual else None
                 links_before = _escaping(cache) if cache is not None else None
@@ -1264,9 +1270,11 @@ async def _run_manifest_commands(
     credentials: Mapping[str, str] | None = None,
     progress: dict[str, CheckResult] | None = None,
     command_deadline: float | None = None,
+    reuse: InstallReuse | None = None,
 ) -> VerificationReport:
     """``progress``, when given, receives each result as it lands, so an owner keeps finished results if cancelled.
-    ``command_deadline`` (monotonic) bounds the install, lifecycle and check commands; see ``_execute``."""
+    ``command_deadline`` (monotonic) bounds the install, lifecycle and check commands; see ``_execute``.
+    ``reuse`` (installer only): installs taken from the previous repair generation instead of run."""
     roots = {"cache": str(cache), "repo": str(repo), "scratch": str(scratch)}
     redactions = _runtime_secret_values(secret_names) | frozenset((credentials or {}).values())
     preflight = _template_preflight(manifest, roots, install=install, scope=scope, secret_names=secret_names,
@@ -1296,6 +1304,7 @@ async def _run_manifest_commands(
             health=True, budget=command_deadline, residual=runtime_env is not None, cache=Path(cache),
             # A private runtime's installer only: a performer's {repo} is its workspace and never moves.
             checkout=roots["repo"] if runtime_env is not None else None,
+            reused=reuse.reused_results(digest) if reuse is not None else None,
         )
         roots = {**roots, "repo": str(consumer_repo)}
         env = manifest_environment(manifest, **roots, secret_names=secret_names, runtime_env=runtime_env,
@@ -1508,7 +1517,14 @@ async def run_manifest(
     runtime_artifacts: RuntimeArtifactReceipt | None = None,
     runtime_deadline: float | None = None, runtime_lease: RuntimeLease | None = None,
     credentials: Mapping[str, str] | None = None,
+    reuse: InstallReuse | None = None, keep_carry: bool = False,
 ) -> VerificationReport:
+    """``reuse`` and ``keep_carry`` are for a repair generation's installer only (issue 376 install reuse): the
+    installs taken from the previous generation, and whether a failed run keeps its guest disk for the next one."""
+    if reuse is not None:
+        if not install or runtime_lease is not None:
+            raise ValueError("install reuse applies to an owned installer run only")
+        reuse.validate_for(manifest)
     try:
         if credentials is None:
             credentials = local_credential_values(manifest, supplied=secret_names)
@@ -1519,18 +1535,28 @@ async def run_manifest(
             scope=scope, results=[CheckResult(id="local_credentials", required=True, status="fail",
                 output="a declared local credential name is also supplied as a runtime secret",
                 manifest_digest=manifest.digest(), context=scope)])
-    commands = functools.partial(_run_manifest_commands, credentials=credentials)
+    commands = functools.partial(_run_manifest_commands, credentials=credentials, reuse=reuse)
     if manifest.runtime is not None:
         from .runtime_execution import execute_with_runtime
 
-        return await execute_with_runtime(manifest, cache=cache, repo=repo, scratch=scratch,
+        report = await execute_with_runtime(manifest, cache=cache, repo=repo, scratch=scratch,
             install=install, scope=scope, secret_names=secret_names, execution_source_digest=execution_source_digest,
             runtime_artifacts=runtime_artifacts, runtime_deadline=runtime_deadline, runtime_lease=runtime_lease,
-            commands=commands, redact_values=frozenset(credentials.values()))
-    if runtime_lease is not None or runtime_artifacts is not None:
-        raise ValueError("native manifest cannot use private runtime evidence")
-    return await commands(manifest, cache=cache, repo=repo, scratch=scratch,
-        install=install, scope=scope, secret_names=secret_names, execution_source_digest=execution_source_digest)
+            commands=commands, redact_values=frozenset(credentials.values()),
+            carry=reuse.carry if reuse is not None else None, reusing=reuse is not None, keep_carry=keep_carry)
+    else:
+        if runtime_lease is not None or runtime_artifacts is not None:
+            raise ValueError("native manifest cannot use private runtime evidence")
+        report = await commands(manifest, cache=cache, repo=repo, scratch=scratch,
+            install=install, scope=scope, secret_names=secret_names, execution_source_digest=execution_source_digest)
+    return mark_reused(report, reuse)
+
+
+def mark_reused(report: VerificationReport, reuse: InstallReuse | None) -> VerificationReport:
+    """Name the installs a run reused, so its report can never be read as acceptance evidence."""
+    if reuse is not None:
+        report.reused_installs = sorted(reuse.records)
+    return report
 
 
 async def run_trial(

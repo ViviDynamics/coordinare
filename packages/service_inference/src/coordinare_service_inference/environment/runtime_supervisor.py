@@ -20,7 +20,17 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from .runtime import TRIAL_DISK, RuntimeArtifact, RuntimeArtifactReceipt, RuntimeIdentity, RuntimeSpec, TrialReceipt
+from .runtime import (
+    CARRY_BASE,
+    CARRY_DISK,
+    TRIAL_DISK,
+    CarryReceipt,
+    RuntimeArtifact,
+    RuntimeArtifactReceipt,
+    RuntimeIdentity,
+    RuntimeSpec,
+    TrialReceipt,
+)
 from .runtime_bundle import RuntimeBundleInputs, bundle_path, inspect_bundle, read_bundle
 from .runtime_cleanup import remove_control_material, remove_owned_tree
 from .runner import COMMAND_TMPDIR
@@ -166,6 +176,9 @@ class RuntimeLease:
     close_task: asyncio.Task[RuntimeCleanupReport] | None = None
     shutdown_error: str | None = None
     purpose: RuntimePurpose = 'consumer'
+    # Issue 376: the allocation of a carried guest disk an installer booted (open_runtime ``carry``). It is a verified,
+    # unchanged input this run did not write, so it does not count against the installer's cache ceiling.
+    carried_bytes: int = 0
 
     @property
     def identity(self) -> RuntimeIdentity:
@@ -182,7 +195,8 @@ class RuntimeLease:
         require_runtime_resources(bounds)
         if shutil.disk_usage(self.scratch).free < bounds.reserve_bytes:
             raise RuntimeError('private runtime free-space reserve exhausted')
-        if _allocated(self.cache, deadline=deadline, stop=stop, limit=bounds.cache_bytes) > bounds.cache_bytes:
+        if _allocated(self.cache, deadline=deadline, stop=stop,
+                      limit=bounds.cache_bytes + self.carried_bytes) - self.carried_bytes > bounds.cache_bytes:
             raise RuntimeError('private runtime cache ceiling exhausted')
         if _allocated(self.scratch, deadline=deadline, stop=stop, limit=bounds.scratch_bytes) + _allocated(
                 self.work_root, deadline=deadline, stop=stop, limit=bounds.scratch_bytes) > bounds.scratch_bytes:
@@ -299,6 +313,33 @@ def _verify_trial(spec: RuntimeSpec, trial: TrialReceipt, manifest_digest: str |
     return trial.artifact
 
 
+def _verify_carry(spec: RuntimeSpec, carry: CarryReceipt, source_digest: str | None) -> RuntimeArtifact:
+    if source_digest is None:
+        raise ValueError('private runtime carried disk requires the installer source identity')
+    if carry.artifact.path != CARRY_BASE:
+        raise ValueError('private runtime carried disk must be staged before it boots')
+    carry.require_binding(source_digest=source_digest, runtime_digest=spec.digest())
+    return carry.artifact
+
+
+def stage_carry(cache: Path, carry: CarryReceipt) -> CarryReceipt:
+    """Move a carried disk to CARRY_BASE in ``cache`` and return its receipt there (issue 376 install reuse).
+
+    An earlier CARRY_BASE (the disk the run that sealed this one booted) is removed first. The content is not changed,
+    so the receipt keeps its digest and size; open_runtime verifies both before the disk boots.
+    """
+    source = cache / carry.artifact.path
+    target = cache / CARRY_BASE
+    if source.is_symlink() or not source.is_file():
+        raise ValueError('private runtime carried disk is missing')
+    if source != target:
+        if target.is_symlink() or (target.exists() and not target.is_file()):
+            raise ValueError('private runtime carried disk target is not a plain file')
+        target.unlink(missing_ok=True)
+        source.rename(target)
+    return carry.model_copy(update={'artifact': carry.artifact.model_copy(update={'path': CARRY_BASE})})
+
+
 def _admit(spec: RuntimeSpec, *, repo: Path, cache: Path, scratch: Path, readonly: bool,
            deadline: float, stop: Event | None = None, isolated: bool = True) -> RuntimeBundleInputs:
     actual = platform.system().lower() + '/' + platform.machine().lower()
@@ -379,20 +420,26 @@ def runtime_work_parent(scratch: Path) -> Path:
 async def open_runtime(spec: RuntimeSpec, *, artifacts: RuntimeArtifactReceipt | None,
                        repo: Path, cache: Path, scratch: Path, install: bool, deadline: float,
                        manifest_digest: str | None = None, source_digest: str | None = None,
-                       purpose: RuntimePurpose | None = None, trial: TrialReceipt | None = None) -> RuntimeLease:
+                       purpose: RuntimePurpose | None = None, trial: TrialReceipt | None = None,
+                       carry: CarryReceipt | None = None) -> RuntimeLease:
     """Create only an owned guest after all source-independent admission checks.
 
-    A trial boots a failed generation's trial disk read-only and isolated, for a repair's diagnostic run only.
+    A trial boots a failed generation's trial disk read-only and isolated, for a repair's diagnostic run only. An
+    installer given ``carry`` boots the previous repair generation's guest disk instead of the base image, so the
+    installs it reuses keep their guest state (issue 376); such a run is never acceptance evidence.
     """
     deadline = min(deadline, time.monotonic()+spec.policy.resources.max_seconds)
     _remaining(deadline)
     purpose = purpose or ('installer' if install else 'consumer')
     if (purpose not in {'installer', 'consumer', 'live_consumer', 'preflight', 'trial'}
             or (purpose == 'installer') != install or (purpose == 'preflight' and artifacts is not None)
-            or (purpose == 'trial') != (trial is not None) or (purpose == 'trial' and artifacts is not None)):
+            or (purpose == 'trial') != (trial is not None) or (purpose == 'trial' and artifacts is not None)
+            or (carry is not None and purpose != 'installer')):
         raise ValueError('private runtime purpose differs from artifact policy')
     receipt = _verify_receipt(spec, artifacts, manifest_digest, source_digest) if purpose in {'consumer', 'live_consumer'} else None
     disk = _verify_trial(spec, trial, manifest_digest, source_digest) if trial is not None else None
+    if carry is not None:
+        disk = _verify_carry(spec, carry, source_digest)
     bundle = await run_io(partial(_admit, spec, repo=repo, cache=cache, scratch=scratch, readonly=not install,
                                   isolated=purpose != 'live_consumer'),
                           deadline=deadline)
@@ -407,10 +454,12 @@ async def open_runtime(spec: RuntimeSpec, *, artifacts: RuntimeArtifactReceipt |
                 or await run_io(partial(_digest, path), deadline=deadline) != artifact.sha256):
             raise ValueError('private runtime artifact identity differs')
         initial[path] = artifact.sha256
+    carried = (cache / booted.path).stat().st_blocks * 512 if carry is not None and booted is not None else 0
     work = Path(tempfile.mkdtemp(prefix='coordinare-runtime-', dir=runtime_work_parent(scratch)))
     lease = RuntimeLease(spec, bundle, uuid.uuid4().hex, work, cache, scratch,
                          deadline, install,
-                         manifest_digest, source_digest, {}, initial_artifacts=initial, purpose=purpose)
+                         manifest_digest, source_digest, {}, initial_artifacts=initial, purpose=purpose,
+                         carried_bytes=carried)
     lease.activation_env = {'DOCKER_HOST': f'ssh://root@127.0.0.1:{spec.policy.control_port}',
                             'DOCKER_CONFIG': str(work/'docker'), 'DOCKER_CONTEXT': '',
                             'COORDINARE_ENV_RUNTIME_BIN': str(work/'bin'),
@@ -465,6 +514,17 @@ async def seal_trial(lease: RuntimeLease, *, manifest_digest: str, source_digest
         raise ValueError('private runtime trial identity differs')
     artifact = await _seal_disk(lease, TRIAL_DISK, deadline=deadline)
     return TrialReceipt.model_validate({'schema_version': 1, 'trial': True, 'manifest_digest': manifest_digest,
+        'source_digest': source_digest, 'runtime_digest': lease.spec.digest(), 'artifact': artifact})
+
+
+async def seal_carry(lease: RuntimeLease, *, manifest_digest: str, source_digest: str, deadline: float) -> CarryReceipt:
+    """Keep a failed installer's disk for the next repair generation's install reuse (issue 376): teardown was
+    confirmed clean and some install passed, but the run failed. Never a consumer receipt and never a trial disk."""
+    if not lease.install or lease.installation_passed or (
+            manifest_digest, source_digest) != (lease.manifest_digest, lease.source_digest):
+        raise ValueError('private runtime carry identity differs')
+    artifact = await _seal_disk(lease, CARRY_DISK, deadline=deadline)
+    return CarryReceipt.model_validate({'schema_version': 1, 'carry': True, 'manifest_digest': manifest_digest,
         'source_digest': source_digest, 'runtime_digest': lease.spec.digest(), 'artifact': artifact})
 
 

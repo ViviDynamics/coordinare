@@ -57,6 +57,7 @@ from coordinare.services.env_cache import (
 from coordinare.services.environment_acceptance import (
     accepted_environment,
     execution_report,
+    failed_installer_report,
     immutable_verifier_image,
     saved_execution_accepted,
 )
@@ -66,6 +67,12 @@ from coordinare.services.environment_attempt import (
     EnvironmentDiscoveryError,
 )
 from coordinare.services.environment_carrier import carrier_isolation_options
+from coordinare.services.environment_install_reuse import (
+    CarriedInstall,
+    carry_receipt,
+    reusable_installs,
+    reuse_contract,
+)
 from coordinare.services.environment_repair import (
     journal_for,
     provenance_refusal_evidence,
@@ -138,6 +145,9 @@ class Profile:
     resume_mode: str = "debug"
     # A debug resume only: an operator edit replacing existing command records (apply_operator_edit); never reviewed.
     resume_edit: Path | None = None
+    # Issue 376 (maintainer ruling 2026-12-05): a repair generation reuses the previous generation's unchanged passing
+    # installs; a generation that passes that way is ready only after a clean full run. Never in a resumed run.
+    install_reuse: bool = True
 
 
 def _profile_record(profile: Profile) -> dict[str, Any]:
@@ -432,9 +442,14 @@ async def _clone_pinned(snapshot: Snapshot, workspace: Path, time_left: Callable
 
 
 async def _install(
-    snapshot: Snapshot, cache: EnvCacheState, image: str, target: Path, timeout: float,
+    snapshot: Snapshot, cache: EnvCacheState, image: str, target: Path, timeout: float, *,
+    carried: CarriedInstall | None = None, reuse: dict[str, Any] | None = None, keep_carry: bool = False,
 ) -> tuple[int, bytes]:
-    """A private local clone carries no host credential configuration into the image."""
+    """A private local clone carries no host credential configuration into the image.
+
+    ``carried`` and ``reuse`` (issue 376): the installer runs in the previous generation's carried cache, mounted where
+    its content was built, and skips the installs ``reuse`` names. ``keep_carry``: a failed run keeps its guest disk.
+    """
     manifest = accepted_environment(cache)
     if manifest is None:
         raise ValueError("accepted environment disappeared before installation")
@@ -459,8 +474,16 @@ async def _install(
             raise TimeoutError('installer original deadline exhausted')
         return left
 
-    workspace = target / "installer-source"
+    workspace = target / ("installer-reuse-source" if carried is not None else "installer-source")
     await _clone_pinned(snapshot, workspace, time_left)
+    cache_dir, mount = ((carried.cache_dir, carried.mount) if carried is not None
+                        else (cache.cache_dir, "/devenv/" + cache.sanitised_name))
+    contract: dict[str, Any] = {"manifest": manifest.model_dump(mode="json"),
+                                "execution_source": cache.environment_execution_source}
+    if reuse is not None:
+        contract["reuse"] = reuse
+    if keep_carry:
+        contract["keep_carry"] = True
     name = "coordinare-env-validation-" + uuid.uuid4().hex[:12]
     remaining = time_left()
     process = await asyncio.create_subprocess_exec(
@@ -480,7 +503,7 @@ async def _install(
         "-e",
         "_DEVENV_SKIP_SERVICES=1",
         "-v",
-        str(cache.cache_dir) + ":/devenv/" + cache.sanitised_name,
+        str(cache_dir) + ":" + mount,
         "-v",
         str(workspace) + ":/repo",
         "--entrypoint",
@@ -490,7 +513,7 @@ async def _install(
         "-m",
         "coordinare_service_inference.environment.execution_source_install",
         "--cache",
-        "/devenv/" + cache.sanitised_name,
+        mount,
         "--repo",
         "/repo",
         "--scratch",
@@ -502,8 +525,7 @@ async def _install(
     )
     try:
         output, _ = await asyncio.wait_for(
-            process.communicate(json.dumps({"manifest":manifest.model_dump(mode="json"),
-                "execution_source":cache.environment_execution_source}, ensure_ascii=False).encode()), remaining,
+            process.communicate(json.dumps(contract, ensure_ascii=False).encode()), remaining,
         )
         assert process.returncode is not None
         return process.returncode, output
@@ -601,14 +623,17 @@ async def run_repair_trial(snapshot: Snapshot, kept: KeptGeneration, image: str,
 
 
 def _keep_for_trials(snapshot: Snapshot, service: EnvCacheService, cache: EnvCacheState, target: Path, image: str,
-                     result: dict[str, Any]) -> KeptGeneration | None:
-    """Keep a failed generation that sealed a trial disk, and offer its trials to the next repair."""
+                     result: dict[str, Any], last: CarriedInstall | None = None) -> KeptGeneration | None:
+    """Keep a failed generation that sealed a trial disk, and offer its trials to the next repair. ``last`` is where
+    its last installer run happened, when that was a carried cache (issue 376 install reuse)."""
     from coordinare_service_inference.environment.runtime import TrialReceipt
 
     manifest = accepted_environment(cache)
     if not result.get("trial_receipt") or manifest is None or manifest.runtime is None:
         return None
-    kept = KeptGeneration(cache_dir=cache.cache_dir, target=target, mount="/devenv/" + cache.sanitised_name,
+    cache_dir, mount = ((last.cache_dir, last.mount) if last is not None
+                        else (cache.cache_dir, "/devenv/" + cache.sanitised_name))
+    kept = KeptGeneration(cache_dir=cache_dir, target=target, mount=mount,
                           manifest=manifest, execution_source=dict(cache.environment_execution_source or {}),
                           receipt=TrialReceipt.model_validate(result["trial_receipt"]))
     service.repair_trials[snapshot.name] = functools.partial(run_repair_trial, snapshot, kept, image, cache)
@@ -616,10 +641,12 @@ def _keep_for_trials(snapshot: Snapshot, service: EnvCacheService, cache: EnvCac
 
 
 async def _release_kept(service: EnvCacheService, name: str, kept: KeptGeneration | None, image: str,
-                        result: dict[str, Any]) -> None:
-    """End a kept generation's trials and remove its cache; an unconfirmed removal holds the run."""
+                        result: dict[str, Any], carried: CarriedInstall | None = None) -> None:
+    """End a kept generation's trials and remove its cache, unless the next installer reuses it (``carried``); an
+    unconfirmed removal holds the run."""
     service.repair_trials.pop(name, None)
-    if kept is not None and not await _cleanup_roots([kept.cache_dir], image):
+    if kept is not None and (carried is None or carried.cache_dir != kept.cache_dir) \
+            and not await _cleanup_roots([kept.cache_dir], image):
         result.update(status="held", reason_code="cleanup_unconfirmed")
         message = "kept repair-trial generation cleanup could not be confirmed"
         raise RuntimeError(message)
@@ -666,6 +693,99 @@ def _redacted_detail(value: object) -> str | None:
     return redact_command_text(value)[:600]
 
 
+def _last_run(cache: EnvCacheState, manifest: EnvironmentManifest, report: VerificationReport, image: str,
+              carried: CarriedInstall | None = None) -> CarriedInstall:
+    """Where this generation's last installer run left its cache, for the next generation's reuse and trials."""
+    cache_dir, mount = ((carried.cache_dir, carried.mount) if carried is not None
+                        else (cache.cache_dir, "/devenv/" + cache.sanitised_name))
+    return CarriedInstall(cache_dir=cache_dir, mount=mount, manifest=manifest, report=report, image_ref=image,
+                          carry=carry_receipt(report))
+
+
+def _worth_carrying(last: CarriedInstall | None) -> bool:
+    """Whether a failed generation's last installer run left anything the next generation could reuse: some passing
+    install, and for a private runtime the guest disk its output lives on. Otherwise its cache is removed as before."""
+    if last is None or (last.manifest.runtime is not None and last.carry is None):
+        return False
+    installs = {command.id for command in last.manifest.install}
+    return any(result.id in installs and result.status == "pass" for result in last.report.results)
+
+
+def _reuse_plan(cache: EnvCacheState, manifest: EnvironmentManifest, image: str,
+                carried: CarriedInstall | None) -> list[str]:
+    """The installs this generation may reuse from ``carried``, the previous generation's last installer run."""
+    if carried is None or cache.environment_attempt is None:
+        return []
+    rejected = journal_for(cache).rejected
+    # Only the immediately preceding generation's state is carried: it must be the run the latest rejection judged.
+    if not rejected or rejected[-1].get("manifest_digest") != carried.manifest.digest():
+        return []
+    from coordinare_service_inference.environment.execution_source import ExecutionSourceIdentity
+
+    try:
+        source = ExecutionSourceIdentity.model_validate(cache.environment_execution_source)
+    except ValueError:
+        return []
+    return reusable_installs(carried, manifest, source_digest=source.digest(),
+                             platform=(cache.environment_capabilities or {}).get("platform", ""), image_ref=image)
+
+
+async def _run_reusing(snapshot: Snapshot, service: EnvCacheService, state: dict[str, Any], carried: CarriedInstall,
+                       reused: list[str], *, image: str, target: Path, profile: Profile, result: dict[str, Any],
+                       keep_carry: bool) -> tuple[bool, CarriedInstall | None]:
+    """One installer run reusing the previous generation's unchanged passing installs (issue 376). Its failure is
+    this generation's ordinary execution failure for repair; its pass only earns the clean full run."""
+    from coordinare_service_inference.environment.models import VerificationReport
+
+    cache = state["env_cache"][snapshot.name]
+    manifest = accepted_environment(cache)
+    if manifest is None:
+        raise ValueError("independent acceptance is required before execution")
+    record = result["install_reuse"] = {"reused": reused, "base_manifest_digest": carried.manifest.digest(),
+                                        "cache_mount": carried.mount, "run_passed": False}
+    result.update(stage="installer_reuse", installer_ran=True, installer_passed=False)
+    started = time.monotonic()
+    try:
+        code, output = await _install(snapshot, cache, image, target, profile.installer_timeout, carried=carried,
+                                      reuse=reuse_contract(carried, manifest, reused), keep_carry=keep_carry)
+    except TimeoutError:
+        result.update(status="held", reason_code="installer_timeout",
+                      installer_seconds=round(time.monotonic() - started, 1))
+        service.on_bootstrap_complete(snapshot.name, False, state)
+        return False, None
+    record["seconds"] = round(time.monotonic() - started, 1)
+    _event(repository=snapshot.name, stage="installer_reuse", seconds=record["seconds"], reused=len(reused))
+    (target / "installer-reuse-output.json").write_bytes(_redact_report_detail(output))
+    try:
+        raw = json.loads(output)
+        report = VerificationReport.model_validate({key: value for key, value in raw.items() if key != "passed"})
+    except (ValueError, TypeError, AttributeError):
+        from coordinare.lib.redaction import redact_command_text
+
+        tail = redact_command_text(output.decode(errors="replace"))[-INSTALLER_TAIL_BYTES:]
+        result.update(status="held", reason_code="installer_crashed", installer_output_tail=tail)
+        service.on_bootstrap_complete(snapshot.name, False, state)
+        return False, None
+    record["command_seconds"] = command_timing("installer_reuse", snapshot.name, raw)
+    if report.runtime_incomplete or report.runtime_cleanup is False:
+        result.update(status="held", reason_code="runtime_incomplete", runtime_incomplete=report.runtime_incomplete,
+                      runtime_incomplete_detail=_redacted_detail(report.runtime_incomplete_detail))
+        service.on_bootstrap_complete(snapshot.name, False, state)
+        return False, None
+    if (code == 0 and report.passed and report.reused_installs == sorted(reused)
+            and report.manifest_digest == manifest.digest()):
+        record["run_passed"] = True
+        return True, None
+    report = failed_installer_report(output.decode(), cache)
+    evidence = {**report.model_dump(mode="json"), "image_ref": image}
+    result.update(status="held", reason_code="installer_failed", installer_evidence=_redacted_evidence(evidence),
+                  installer_seconds=record["seconds"], installer_command_seconds=record["command_seconds"],
+                  trial_receipt=raw.get("trial_artifacts"), execution_source=cache.environment_execution_source)
+    service.record_bootstrap_execution(snapshot.name, state, evidence, cleanup_confirmed=True)
+    service.on_bootstrap_complete(snapshot.name, False, state)
+    return False, _last_run(cache, manifest, report, image, carried)
+
+
 async def execute_accepted(
     snapshot: Snapshot,
     service: EnvCacheService,
@@ -675,12 +795,17 @@ async def execute_accepted(
     target: Path,
     profile: Profile,
     result: dict[str, Any],
-) -> None:
+    carried: CarriedInstall | None = None,
+    keep_carry: bool = False,
+) -> CarriedInstall | None:
+    """Execute the accepted generation. ``carried``: the previous generation's last installer run, whose unchanged
+    passing installs this one reuses (issue 376); ``keep_carry``: a failed run keeps its guest disk for the next one.
+    Returns where this generation's last installer run left its cache when the generation failed, else None."""
     cache = state["env_cache"][snapshot.name]
     manifest = accepted_environment(cache)
     if manifest is None:
         raise ValueError("independent acceptance is required before execution")
-    for key in ('installer_evidence', 'clean_evidence', 'clean_consumer_detail'):
+    for key in ('installer_evidence', 'clean_evidence', 'clean_consumer_detail', 'install_reuse'):
         result.pop(key, None)
     result.update(stage='execution_scope', installer_ran=False, installer_passed=False,
         clean_consumer_ran=False, clean_consumer_passed=None, ready_at_validation=False)
@@ -695,23 +820,33 @@ async def execute_accepted(
             result.update(
                 status="held", stage="execution_scope", reason_code="execution_scope_not_approved",
             )
-            return
+            return None
         await asyncio.sleep(1)
     await snapshot.verify()
     result.pop("installer_evidence", None)
     result.pop("clean_evidence", None)
     result.pop("clean_consumer_detail", None)
     result.pop("clean_consumer_passed", None)
+    reused = _reuse_plan(cache, manifest, image, carried)
+    if carried is not None and reused:
+        passed, last = await _run_reusing(snapshot, service, state, carried, reused, image=image, target=target,
+                                          profile=profile, result=result, keep_carry=keep_carry)
+        if not passed:
+            return last
+        # Maintainer ruling 2026-12-05: a generation that passed using reused installs is not yet accepted. It gets
+        # one clean full run from its own empty cache generation, then the clean consumer, as any first run does.
+        result["install_reuse"]["clean_confirmation_ran"] = True
     result.update(stage="installer", installer_ran=True, installer_passed=False, clean_consumer_ran=False)
     started = time.monotonic()
     try:
-        code, output = await _install(snapshot, cache, image, target, profile.installer_timeout)
+        code, output = await (_install(snapshot, cache, image, target, profile.installer_timeout, keep_carry=True)
+                              if keep_carry else _install(snapshot, cache, image, target, profile.installer_timeout))
     except TimeoutError:
         # v39's install outlived the private guest's lifetime; name it instead of an unexplained stage failure.
         result.update(status="held", reason_code="installer_timeout",
                       installer_seconds=round(time.monotonic() - started, 1))
         service.on_bootstrap_complete(snapshot.name, False, state)
-        return
+        return None
     result["installer_seconds"] = round(time.monotonic() - started, 1)
     _event(repository=snapshot.name, stage="installer", seconds=result["installer_seconds"])
     (target / "installer-output.json").write_bytes(_redact_report_detail(output))
@@ -725,7 +860,7 @@ async def execute_accepted(
         tail = redact_command_text(output.decode(errors="replace"))[-INSTALLER_TAIL_BYTES:]
         result.update(status="held", reason_code="installer_crashed", installer_output_tail=tail)
         service.on_bootstrap_complete(snapshot.name, False, state)
-        return
+        return None
     if isinstance(raw, dict) and (raw.get('runtime_incomplete') or raw.get('runtime_cleanup') is False):
         # An incomplete run (deadline, seal or teardown) holds without repair; the report keeps what each command
         # did and why the run could not be accepted.
@@ -739,7 +874,7 @@ async def execute_accepted(
                                             if item.get('status') in ('fail', 'indeterminate')],
                       installer_command_seconds=command_timing("installer", snapshot.name, raw))
         service.on_bootstrap_complete(snapshot.name, False, state)
-        return
+        return None
     # Failed installer evidence cannot carry a sealed success receipt. Validate it
     # for bounded repair before applying the successful installer admission gate.
     if code != 0 or any(item.get('required') and item.get('status') == 'fail' for item in raw.get('results', [])):
@@ -764,7 +899,7 @@ async def execute_accepted(
         result.update(status="held", reason_code="installer_failed", installer_evidence=_redacted_evidence(evidence))
         service.record_bootstrap_execution(snapshot.name, state, evidence, cleanup_confirmed=True)
         service.on_bootstrap_complete(snapshot.name, False, state)
-        return
+        return _last_run(cache, manifest, report, image)
     # _install returns only after the outer writer's removal is confirmed.
     admit_installer_runtime(cache, report.model_dump(mode='json'), cleanup_confirmed=True)
     result.update(stage="clean_consumer", clean_consumer_ran=True)
@@ -788,7 +923,7 @@ async def execute_accepted(
         service.record_bootstrap_execution(snapshot.name, state, cache.environment_verification,
             cleanup_confirmed=passed is False)
         service.on_bootstrap_complete(snapshot.name, False, state)
-        return
+        return _last_run(cache, manifest, report, image)
     frozen, reason = await service.freeze_provenance(snapshot.name, state)
     result.update(provenance_frozen=frozen, provenance_detail=reason)
     if not frozen and reason and (evidence := provenance_refusal_evidence(cache, reason)) is not None:
@@ -803,11 +938,17 @@ async def execute_accepted(
     )
     result["ready_at_validation"] = cache.cache_dir_ready and saved_execution_accepted(cache)
     result.update(status="ready" if result["ready_at_validation"] else "held", stage="readiness")
+    return None if result["ready_at_validation"] else _last_run(cache, manifest, report, image)
+
+
+def _source_roots(target: Path) -> list[Path]:
+    """A generation's private installer source clones (a reusing run clones its own) and runtime scratch."""
+    return [target / "installer-source", target / "installer-reuse-source", target / "runtime-scratch"]
 
 
 async def _cleanup_case(target: Path, cache: EnvCacheState, image: str) -> bool:
     """Remove only private case contents, including files created with container ownership."""
-    return await _cleanup_roots([cache.cache_dir, target / "installer-source", target / 'runtime-scratch'], image)
+    return await _cleanup_roots([cache.cache_dir, *_source_roots(target)], image)
 
 
 # Cache roots hold multi-gigabyte installs and guest disks, removed through Docker Desktop's file sharing.
@@ -1139,6 +1280,10 @@ async def validate_repository(
     provider_resumes: list[dict[str, Any]] = []
     attempt_target = output
     kept: KeptGeneration | None = None
+    # Issue 376 install reuse: the previous generation's last installer run, whose unchanged passing installs the next
+    # generation reuses. A resumed run keeps the semantics it had: every generation installs from an empty cache.
+    reuse_enabled = profile.install_reuse and profile.resume_from is None
+    carried: CarriedInstall | None = None
     try:
         if resume_refusal is not None:
             raise EnvironmentDiscoveryError("resume refused: " + resume_refusal, code="resume_refused")
@@ -1184,8 +1329,9 @@ async def validate_repository(
                         result["provider_resumes"] = provider_resumes
                         _event(repository=snapshot.name, stage=result["stage"], status="resuming",
                                generation=generation, reason_code=exc.code)
-            # The repaired generation is accepted: its trials are over, and the kept one is removed before it runs.
-            await _release_kept(service, snapshot.name, kept, image, result)
+            # The repaired generation is accepted: its trials are over, and the kept one is removed before it runs,
+            # unless it is the carried cache this generation's installer reuses.
+            await _release_kept(service, snapshot.name, kept, image, result, carried)
             kept = None
             for name, data in (("accepted-manifest.json", cache.environment_manifest),
                                ("accepted-assessment.json", cache.environment_assessment),
@@ -1200,10 +1346,12 @@ async def validate_repository(
             _write(output / "discovery-result.json", result)
             _event(repository=snapshot.name, stage="coverage", status="accepted",
                 generation=generation, manifest_digest=result["manifest_digest"])
+            last: CarriedInstall | None = None
             if profile.execute:
                 async with asyncio.timeout(remaining_seconds(cache)):
-                    await execute_accepted(snapshot, service, state, image=image,
-                        target=attempt_target, profile=profile, result=result)
+                    last = await execute_accepted(snapshot, service, state, image=image,
+                        target=attempt_target, profile=profile, result=result, carried=carried,
+                        keep_carry=reuse_enabled and generation < profile.max_execution_repairs)
             if resume is not None and not reviewed:
                 _never_ready(result)
             attempts.append(dict(result))
@@ -1212,10 +1360,15 @@ async def validate_repository(
             if journal_for(cache).status != "repair_pending":
                 break
             # All executor cleanup was confirmed before admitting the rejected report. Remove private source/cache
-            # contents before preparing another generation, except a cache kept for the repair's trials.
-            kept = _keep_for_trials(snapshot, service, cache, attempt_target, image, result)
-            cleaned = (await _cleanup_case(attempt_target, cache, image) if kept is None else await _cleanup_roots(
-                [attempt_target / "installer-source", attempt_target / "runtime-scratch"], image))
+            # contents before preparing another generation, except a cache kept for the repair's trials or carried
+            # into the next generation's install reuse.
+            kept = _keep_for_trials(snapshot, service, cache, attempt_target, image, result, last)
+            previous, carried = carried, (last if reuse_enabled and _worth_carrying(last) else None)
+            retained = {path for path in (kept and kept.cache_dir, carried and carried.cache_dir) if path is not None}
+            stale = [path for path in dict.fromkeys([cache.cache_dir, *([previous.cache_dir] if previous else [])])
+                     if path not in retained]
+            cleaned = (await _cleanup_case(attempt_target, cache, image) if stale == [cache.cache_dir]
+                       else await _cleanup_roots([*stale, *_source_roots(attempt_target)], image))
             if not cleaned:
                 result.update(status="held", reason_code="cleanup_unconfirmed")
                 break
@@ -1239,6 +1392,9 @@ async def validate_repository(
             _write(output / 'agent-activity.json', state['activity_log'].snapshot())
         with contextlib.suppress(RuntimeError):  # an unconfirmed removal already holds the result
             await _release_kept(service, snapshot.name, kept, image, result)
+        if carried is not None and not profile.keep_caches and carried.cache_dir != cache.cache_dir:
+            # A carried cache is private run state like any generation's; it never outlives the run.
+            result["carried_cache_removed"] = await _cleanup_roots([carried.cache_dir], image)
         if isinstance(cache.environment_attempt, dict):
             if seed is not None:
                 result["seeded_scope_adopted"] = cache.environment_attempt.get("scope_reused_from") == seed["from"]
@@ -1378,6 +1534,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="Run probes and execution without operator approval, as the daemon does; requires --execute")
     parser.add_argument("--save-transcripts", action="store_true")
     parser.add_argument("--keep-caches", action="store_true")
+    parser.add_argument("--no-install-reuse", dest="install_reuse", action="store_false",
+                        help="install every repair generation from an empty cache (issue 376 install reuse is on by "
+                             "default; a generation that passes with reused installs is ready only after a clean "
+                             "full run)")
     parser.add_argument("--reuse-scope-from", type=Path, default=None,
                         help="Earlier run output whose accepted scope is reviewed afresh instead of authored again")
     parser.add_argument("--reuse-authored-scope-from", type=Path, default=None,
@@ -1430,6 +1590,7 @@ def main(argv: list[str] | None = None) -> int:
         approval_timeout=args.approval_timeout,
         save_transcripts=args.save_transcripts,
         keep_caches=args.keep_caches,
+        install_reuse=args.install_reuse,
         max_schema_repairs=args.max_schema_repairs,
         max_coverage_revisions=args.max_coverage_revisions,
         max_scope_revisions=args.max_scope_revisions,
