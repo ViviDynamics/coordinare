@@ -22,8 +22,9 @@ Dettmore e2e-57's authors were given the steps as a recipe and left out the reli
    on activation's PATH to use the programs.
 7. A link a package makes by absolute path to its own file is pointed, relatively, at the copy unpacked under
    ``--into`` (nare-native-037: groff-base's usr/share/groff/site-tmac -> /etc/groff left the cache and was refused).
-   Any link still leaving ``--into`` other than into the base image's system directories is reported, since the cache
-   check refuses it.
+   A link to a regular carrier file outside those directories gets a copy of the file under ``--into`` at the same
+   path, linked relatively (libssl's cert.pem -> /etc/ssl/certs/ca-certificates.crt). Any link still leaving
+   ``--into`` other than into the base image's system directories is reported, since the cache check refuses it.
 
 The launchers fix libraries only. An unpacked program still looks for its own data files (fonts, templates,
 configuration) at the paths it was built with, under /usr or /etc, not under ``--into``: one that needs them fails
@@ -129,6 +130,37 @@ def relink_unpacked(into: Path) -> list[str]:
         local = Path(target) if Path(target).is_relative_to(into) else into / target.lstrip("/")
         if not (local.exists() or local.is_symlink()):
             continue
+        path.unlink()
+        path.symlink_to(os.path.relpath(local, path.parent))
+        changed.append(str(path.relative_to(into)))
+    return changed
+
+
+LOCALIZE_MAX_BYTES = 8 * 1024 * 1024
+
+
+def localize_carrier_files(into: Path, root: Path = Path("/")) -> list[str]:
+    """Copy each regular carrier file an unpacked link names outside the base image's system directories into
+    ``into`` at the same path, and point the link at the copy relatively; the links changed, relative to ``into``.
+
+    libssl's usr/lib/ssl/cert.pem -> /etc/ssl/certs/ca-certificates.crt left the cache, and Dettmore scope-009 and
+    scope-012 each spent a generation's repair on copying the certificate bundle in by hand, which is what the escaping
+    link warning says to do. A directory, a missing target or one over LOCALIZE_MAX_BYTES stays reported instead.
+    """
+    changed: list[str] = []
+    for path in list(_links(into)):
+        target = os.readlink(path)
+        if not target.startswith("/") or ".." in Path(target).parts or base_image_target(target):
+            continue
+        if Path(target).is_relative_to(into):
+            continue
+        source = root / target.lstrip("/")
+        if not source.is_file() or source.stat().st_size > LOCALIZE_MAX_BYTES:
+            continue
+        local = into / target.lstrip("/")
+        if not local.exists():
+            local.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source.resolve(), local)  # the real file, following the carrier's own link chain
         path.unlink()
         path.symlink_to(os.path.relpath(local, path.parent))
         changed.append(str(path.relative_to(into)))
@@ -278,13 +310,14 @@ def fetch(packages: Sequence[str], into: Path, *, run: Callable[[Sequence[str]],
     name = triplet_name or triplet()
     library_dirs = [library_root / part for part in (f"usr/lib/{name}", f"lib/{name}", "usr/lib", "lib")]
     unpacked = relink_unpacked(into)
+    localized = localize_carrier_files(into, library_root)
     relinked, dangling = relink_dangling(into, library_dirs)
     relocated = relocate_pkg_config(into)
     launchers = write_launchers(into, [into / part for part in (f"usr/lib/{name}", f"lib/{name}", "usr/lib", "lib")])
     env_path = into / ENV_FILE
     env_path.write_text(environment_file(into, name))
     return {"fetched": [deb.name for deb in debs], "relinked": relinked, "dangling": dangling,
-            "relinked_unpacked": unpacked, "escaping": escaping_links(into),
+            "relinked_unpacked": unpacked, "localized": localized, "escaping": escaping_links(into),
             "pkg_config_relocated": relocated, "launchers": launchers, "environment_file": str(env_path)}
 
 
