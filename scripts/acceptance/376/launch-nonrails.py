@@ -65,6 +65,9 @@ parser.add_argument('--resume-mode', choices=['debug', 'reviewed'], default='deb
                     help='debug (default, never gate evidence): no review. reviewed: gate evidence only after a fresh '
                          'independent review of the rebound contract accepts it in this run')
 parser.add_argument('--resume-attempt', type=int, default=None, help='the source attempt-00N (default: the last accepted)')
+parser.add_argument('--model', default='spark/glm-5.3-flash',
+                    help='gateway model route for every author and reviewer (default spark/glm-5.3-flash)')
+parser.add_argument('--context-tokens', type=int, default=262144, help='model context window the harness plans for')
 parser.add_argument('--resume-edit', type=Path, default=None,
                     help='debug resume only: JSON {reason, replace: [command records]} replacing existing commands by id')
 parser.add_argument('--resume-max-repairs', type=int, default=0, help='execution repairs for a resumed run (default 0)')
@@ -154,7 +157,7 @@ require(int(space.stdout.strip()) >= (8+16+16+10)*1024**3, 'need 50 GiB free: th
 route = json.loads((STATE/'376-route.json').read_text())
 # The gateway URL lives in the untracked route file, never in a tracked copy (no internal hostnames in the repo).
 require(isinstance(route.get('base_url'), str) and route['base_url'].startswith('https://'), 'route base_url missing')
-route['model'] = 'spark/glm-5.3-flash'
+route['model'] = args.model
 require(route['validated'] is True, 'route smoke test must have passed')
 key = dotenv_values(Path.home()/'Workspaces/ViviDynamics/infrastructure/.env').get('LITELLM_MASTER_KEY')
 require(key, 'LiteLLM credential missing')
@@ -257,7 +260,7 @@ with candidate_image(args.base, IMAGE_OUTPUT, allow_local_image_id=True) as imag
         '--api-key-env', route['api_key_env'], '--max-tokens', '32768', '--effort', args.effort,
         *(['--request-timeout', str(args.request_timeout)] if args.request_timeout is not None else []),
         '--max-review-context-bytes', '1048576', '--phase-timeout', '7200', '--structured-transport', 'json_object',
-        '--max-total-reads', '8192', '--context-tokens', '262144',
+        '--max-total-reads', '8192', '--context-tokens', str(args.context_tokens),
         '--agent-concurrency', '12', '--max-schema-repairs', '16', '--max-coverage-revisions', '8',
         '--max-scope-revisions', '8', '--approval-timeout', '1800',
         '--save-transcripts',

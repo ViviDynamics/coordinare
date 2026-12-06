@@ -129,3 +129,18 @@ async def test_read_selection_preserves_declared_context_budget_floor() -> None:
         await transport.turn([], [])
     assert caught.value.code == 'review_context_limit'
     assert not provider.sent and budget.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_a_tool_the_session_does_not_have_is_left_to_nare_as_an_unknown_tool() -> None:
+    # dettmore-sonnet-001: a reviewer invented "scope_assessment_placeholder" to hand in its answer during a read stage.
+    # It names no session tool, so it can run nothing; nare answers it as an unknown tool and the model corrects itself.
+    # A session tool outside the stage is still refused (test above).
+    budget = AttemptBudget()
+    provider = Provider('scope_assessment_placeholder')
+    transport = BudgetTransport(provider, BudgetBridge(budget, phase='review'), TransportContext(
+        session_id='fictional', before_send=saved, request_stage=ReadStage()))
+    reply = await transport.turn([], [{'name': 'side_effect'}, {'name': 'required_read'}],
+                                 response_schema={'type': 'object'}, response_mode='json_object')
+    assert [call.name for call in reply.tool_calls] == ['scope_assessment_placeholder']
+    assert budget.calls == budget.calls_completed == 1
