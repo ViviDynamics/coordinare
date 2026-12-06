@@ -32,6 +32,19 @@ def usage_of(reply: Reply) -> dict[str, int]:
             'cache_read': reply.usage.cache_read, 'cache_write': reply.usage.cache_write}
 
 
+def silent_end(reply: Reply) -> bool:
+    """A finished turn holding reasoning and nothing else: no tool call and no answer text.
+
+    nare ends such a session (stop reason no_answer), since a proxy may have dropped the answer. Claude models on an
+    OpenAI-compatible gateway produce it themselves: in Dettmore sonnet-002 a scope reviewer's last turn was a 100-token
+    progress note ("I'll ... accept it on that basis") with no call and no answer, and the phase held as
+    agent_incomplete. The same check as nare's, so the two never disagree about which reply this is.
+    """
+    return (reply.stop_reason == 'end_turn' and not reply.tool_calls
+            and any(block.get('type') == 'thinking' for block in reply.content)
+            and not ''.join(str(block.get('text', '')) for block in reply.content if block.get('type') == 'text'))
+
+
 def _domain_finish_reason(reply: Reply) -> str:
     """Translate native reasons for existing domain diagnostics, leaving the reply intact."""
     return {'end_turn': 'stop', 'stop_sequence': 'stop', 'tool_use': 'tool_calls',
@@ -140,6 +153,8 @@ class TransportContext:
     max_context_bytes: int | None = None
     answer_schema: dict[str, Any] | None = None
     request_stage: RequestStage | None = None
+    # The constrained answer encoding nare's run uses (its structured_output), or None when answers are free text.
+    structured_output: str | None = None
 
 
 class BudgetTransport:
@@ -157,6 +172,7 @@ class BudgetTransport:
         self.max_context_bytes = context.max_context_bytes
         self.answer_schema = context.answer_schema
         self.request_stage = context.request_stage
+        self.structured_output = context.structured_output
         self.streaming = bool(getattr(inner, 'streaming', False))
         self.supports_structured_output = bool(getattr(inner, 'supports_structured_output', False))
         self.structured_output_modes = getattr(inner, 'structured_output_modes',
@@ -249,12 +265,41 @@ class BudgetTransport:
         selection = self._selection(tools, response_schema, response_mode, tool_choice)
         if selection.runtime_call is not None:
             return await self._runtime_reply(selection)
+        reply = await self._request(messages, selection)
+        return await self._answer_after_silent_end(messages, selection, reply)
+
+    async def _request(self, messages: list[Message], selection: RequestSelection) -> Reply:
         kwargs = self._parameters(self.inner.turn, selection.response_schema, selection.tool_choice, selection.response_mode)
         async with self._record(messages, selection) as (receipt, record):
             reply = await cast('ExtendedTransport', self.inner).turn(messages, selection.tools, **kwargs)
             await self._reply(receipt, record, reply)
             self._validate_stage(selection, reply)
+            if silent_end(reply) and self._answers_silent_end(selection):
+                record.decide('reasoning without a call or an answer; the answer is requested as a constrained turn')
             return reply
+
+    def _answers_silent_end(self, selection: RequestSelection) -> bool:
+        return (self.structured_output is not None and self.answer_schema is not None
+                and selection.response_schema is None and bool(selection.tools))
+
+    async def _answer_after_silent_end(self, messages: list[Message], selection: RequestSelection,
+                                       reply: Reply) -> Reply:
+        """Ask a turn that ended in reasoning alone for its answer, as nare's own schema correction turn would.
+
+        The model has stopped calling tools, so the answer turn is the one it is ready for: the same conversation,
+        tools withheld and the answer constrained by the run's own encoding, which Claude models follow on this
+        gateway. Its reply takes the silent one's place, so nare checks it as the turn's answer. Only a reply nare
+        would otherwise end the session on, on an unconstrained turn offering tools: a constrained turn is never
+        asked again, and a glm reply that calls a tool or carries text never reaches here. Both physical requests
+        are reserved and recorded; nare's session counts the turn once, with the reply it kept.
+        """
+        if not silent_end(reply) or not self._answers_silent_end(selection):
+            return reply
+        mode = None if self.structured_output == 'json_schema' else self.structured_output
+        answer = self._selection([], self.answer_schema, mode, None)
+        if answer.runtime_call is not None or answer.response_schema is None:
+            return reply
+        return await self._request(messages, answer)
 
     async def stream_turn(self, messages: list[Message], tools: list[dict[str, Any]], *,
                           response_schema: dict[str, Any] | None = None,
@@ -266,13 +311,21 @@ class BudgetTransport:
             yield await self._runtime_reply(selection)
             return
         kwargs = self._parameters(inner.stream_turn, selection.response_schema, selection.tool_choice, selection.response_mode)
+        reply: Reply | None = None
         async with (self._record(messages, selection) as (receipt, record),
                     aclosing(inner.stream_turn(messages, selection.tools, **kwargs)) as stream):
             async for item in stream:
-                if isinstance(item, Reply):
-                    await self._reply(receipt, record, item)
-                    self._validate_stage(selection, item)
-                yield item
+                if not isinstance(item, Reply):
+                    yield item
+                    continue
+                await self._reply(receipt, record, item)
+                self._validate_stage(selection, item)
+                reply = item
+                if silent_end(item) and self._answers_silent_end(selection):
+                    record.decide('reasoning without a call or an answer; the answer is requested as a constrained '
+                                  'turn')
+        if reply is not None:
+            yield await self._answer_after_silent_end(messages, selection, reply)
 
     def _selection(self, tools: list[dict[str, Any]], schema: dict[str, Any] | None,
                    mode: str | None, choice: str | None) -> RequestSelection:
