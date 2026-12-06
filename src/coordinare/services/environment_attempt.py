@@ -188,6 +188,10 @@ class AttemptBudget:
     # Required checks that failed after running, or stopped at the check ceiling, and never passed (retirable_check_ids):
     # only these may be retired.
     retirable_checks: frozenset[str] = frozenset()
+    # Required checks and service commands that passed and never failed (passed_command_ids): a full repair puts any
+    # its author changes back as they ran (maintainer ruling 2026-12-06), recording each in restored_commands.
+    passed_commands: frozenset[str] = frozenset()
+    restored_commands: set[str] = field(default_factory=set, repr=False)
     execution_review_evidence: list[dict[str, Any]] = field(default_factory=list, repr=False)
     execution_attempt_history: list[dict[str, Any]] = field(default_factory=list, repr=False)
     # Records that failed the same way in the last two executions (environment_repeated_failure): the delta guard
@@ -409,4 +413,5 @@ class AttemptBudget:
                 "validation_codes": list(self.validation_codes),
                 "call_stats": {phase: dict(stats) for phase, stats in self.call_stats.items()},
                 "scope_reused_from": self.scope_reused_from, "repeated_refusals": [dict(entry) for entry in self.repeated_refusals],
+                "restored_commands": sorted(self.restored_commands),
                 **convergence_summary(self.review_memory)}

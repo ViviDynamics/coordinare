@@ -65,6 +65,7 @@ from coordinare.services.environment_obligations import (
     MAX_REJECTED_EXECUTIONS,
     executed_manifests,
     fixed_commands,
+    passed_command_ids,
     preserve_execution_obligations,
     preserve_obligations,
     retirable_check_ids,
@@ -684,7 +685,9 @@ def _budget(journal: RepairJournal, now: float) -> AttemptBudget:
     budget.finding_ledger = journal.finding_ledger.model_copy(deep=True) if journal.finding_ledger is not None else None
     budget.coverage_manifest = journal.coverage_manifest.model_copy(deep=True) if journal.coverage_manifest is not None else None
     budget.executed_manifests = executed_manifests(journal.rejected, source_commit=journal.source_commit)
-    budget.retirable_checks = retirable_check_ids(journal.rejected, source_commit=journal.source_commit)
+    budget.retirable_checks, budget.passed_commands = (
+        retirable_check_ids(journal.rejected, source_commit=journal.source_commit),
+        passed_command_ids(journal.rejected, source_commit=journal.source_commit))
     _restore_repair(budget, journal)
     budget.execution_review_evidence = execution_review_evidence(journal.rejected)
     budget.execution_attempt_history = repair_attempt_history(journal.rejected)

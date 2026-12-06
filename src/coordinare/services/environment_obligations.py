@@ -222,6 +222,26 @@ def retirable_check_ids(history: object, *, source_commit: str) -> frozenset[str
     return frozenset(failed - passed)
 
 
+def passed_command_ids(history: object, *, source_commit: str) -> frozenset[str]:
+    """Required checks and service commands that passed in some execution and never failed or stopped in any: the
+    passing executed records a full repair puts back as they ran (restore_execution_commands, maintainer ruling
+    2026-12-06). A check that also failed somewhere is judged by the retirement rules instead."""
+    passed: set[str] = set()
+    other: set[str] = set()
+    try:
+        for entry in _bounded_history(history):
+            if _executed_manifest(entry, source_commit) is None:
+                continue
+            data = dict(entry["report"])
+            data.pop("passed", None)
+            for result in VerificationReport.model_validate(data).results:
+                (passed if result.status == "pass" else other).add(result.id)
+    except (KeyError, TypeError, ValueError):
+        message = "execution history is malformed or unbound"
+        raise EnvironmentDiscoveryError(message, code="execution_history_invalid") from None
+    return frozenset(passed - other)
+
+
 def retired_checks(manifest: EnvironmentManifest, retirable: Collection[str]) -> frozenset[str]:
     """The retirable checks this manifest keeps but no longer requires."""
     return frozenset(check.id for check in manifest.checks if check.id in retirable and not check.required)
@@ -345,17 +365,20 @@ def _restored(item: dict[str, Any], old: Command, restored: list[str], retirable
 
 
 def restore_execution_commands(data: dict[str, Any], executed: Sequence[EnvironmentManifest],
-                               retirable: Collection[str] = ()) -> list[str]:
+                               retirable: Collection[str] = (), *, only: Collection[str] | None = None) -> list[str]:
     """Put back every executed required check or service command a merged candidate changed; return their ids.
 
     Dettmore e2e-25: after the first execution, a check group added a dependency to an executed check and the global
     author rewrote the failed mock service's start and health commands. Each merge named all three and asked for them
     back, the authors changed them again, and the merge rounds ran out. A changed executed command can only be
     rejected, so restoring it is exactly the correction; a removed one is still reported by preservation.
+
+    ``only`` limits it to those ids: the full repair restores the passing ones alone (passed_command_ids), and every
+    other executed command is still judged by preservation and the retirement rules.
     """
     restored: list[str] = []
     for previous in executed:
-        frozen = {check.id: check for check in previous.checks if check.required}
+        frozen = {check.id: check for check in previous.checks if check.required and (only is None or check.id in only)}
         if isinstance(checks := data.get("checks"), list):
             data["checks"] = [_restored(item, frozen[item["id"]], restored, retirable)
                               if isinstance(item, dict) and item.get("id") in frozen else item for item in checks]
@@ -365,7 +388,8 @@ def restore_execution_commands(data: dict[str, Any], executed: Sequence[Environm
                 continue
             for phase in ("init", "start", "health", "stop"):
                 command = getattr(old, phase)
-                if command is not None and isinstance(service.get(phase), dict) and service[phase].get("id") == command.id:
+                if (command is not None and (only is None or command.id in only) and isinstance(service.get(phase), dict)
+                        and service[phase].get("id") == command.id):
                     service[phase] = _restored(service[phase], command, restored)
     return sorted(set(restored))
 
