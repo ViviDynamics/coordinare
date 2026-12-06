@@ -1,0 +1,30 @@
+name: Scrutare
+
+# Scrutare reviews this repository's pull requests. Comment mode: a review never blocks a
+# merge. The Action reads .github/scrutare.yaml from the base branch, so a change to it
+# applies once merged. Model calls go through the public proxy with SCRUTARE_MODEL_KEY.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: scrutare-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: ViviDynamics/scrutare@2026.12.6
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OPENAI_API_KEY: ${{ secrets.SCRUTARE_MODEL_KEY }}
+        with:
+          config: .github/scrutare.yaml

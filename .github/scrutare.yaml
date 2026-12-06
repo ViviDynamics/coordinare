@@ -1,0 +1,25 @@
+# Configuration for the Scrutare Action's advisory reviews of this repository's pull requests
+# (.github/workflows/scrutare.yml). Read from the base branch, so a change applies once merged.
+# Settings follow ViviDynamics/scrutare#175: repository context, v2 evidence and line counts,
+# docs kept in review, high effort with prompt caching, and a 300k per-persona budget.
+models:
+  default:
+    provider: openai
+    base_url: https://llm.vividynamics.com/v1
+    model: gpt-6.1-sol
+    effort: high
+    structured_output: json_schema
+    cache_breakpoints: true
+context:
+  enabled: true
+  line_counts: true
+findings:
+  evidence: v2
+  citation_correction: true
+github:
+  post_mode: comment
+  paths:
+    exclude: [package-lock.json, yarn.lock, pnpm-lock.yaml, Gemfile.lock, poetry.lock, uv.lock, Cargo.lock, go.sum, "**/vendor/**", "**/node_modules/**", "*.min.js", "*.min.css", "*.snap"]
+budgets:
+  per_persona_tokens: 300000
+  review_max_tokens: 1200000
