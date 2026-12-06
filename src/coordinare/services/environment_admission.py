@@ -108,6 +108,12 @@ REPETITION_GUIDANCE = ("Your reply was stopped because it began repeating the sa
 MAPPING_GUIDANCE = ("criterion_checks must map exactly every required scope criterion id: add each in missing_criteria; "
     "for each in invalid_criteria, map only existing required checks with no scope; drop keys that are not required "
     "criteria (unexpected_keys counts them).")
+# Dettmore resume-012k: the delta's S9f138 kept listing a retired check, from the failed manifest's mapping the delta
+# left unchanged; corrections named only the criterion, and the author dropped and restored its own edit eleven times.
+INVALID_IDS_GUIDANCE = (" invalid_check_ids are declared checks those criteria list that are not required or have a "
+    "scope: a retired check (required false) is not one to list, so list the check that replaces it instead. A criterion a "
+    "manifest_delta leaves out keeps the failed manifest's list, so write the corrected list for each in "
+    "invalid_criteria.")
 SCOPE_ID_COLLISION_GUIDANCE = ("A requirement, install, check or service id reuses a scope criterion id (S followed by 16 hex "
     "characters). Give each its own descriptive id, such as req-runtime or check-deps; scope criterion ids appear only "
     "as criterion_checks keys. When unavailable lists them, rename exactly those records and leave every other record "
@@ -306,7 +312,10 @@ def _schema_bounds(code: str, error: Mapping[str, Any], *, guided: bool) -> dict
                       if isinstance(context.get(key), int | float)})
     if code == "scope_required_check_mapping":
         found.update({key: context[key] for key in ("missing_criteria", "invalid_criteria", "unexpected_keys") if key in context})
-        found["guidance"] = MAPPING_GUIDANCE
+        unusable = [_graph_id(identifier) for identifier in context.get("invalid_check_ids") or []
+                    if isinstance(identifier, str)]
+        found.update({"invalid_check_ids": unusable[:64]} if unusable else {})
+        found["guidance"] = MAPPING_GUIDANCE + (INVALID_IDS_GUIDANCE if unusable else "")
     if code in CHOICE_CONTEXT and isinstance(context.get(CHOICE_CONTEXT[code][0]), str):
         found[CHOICE_CONTEXT[code][1]] = context[CHOICE_CONTEXT[code][0]][:512]
     return found

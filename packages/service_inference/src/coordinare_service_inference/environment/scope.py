@@ -570,10 +570,16 @@ def validate_scope_mapping(scope: ScopeContract, manifest: EnvironmentManifest) 
     invalid = sorted(criterion for criterion, ids in manifest.criterion_checks.items() if criterion in required and (
         not ids or len(ids) != len(set(ids)) or any(identifier not in checks or not checks[identifier].required
             or checks[identifier].scope for identifier in ids)))
+    # Dettmore resume-012k: S9f138 still listed a retired check, and eleven corrections naming only the criterion never
+    # said which of its ids was wrong. A declared check listed there that is not required, or is scoped, is named; an id
+    # no record declares is the author's own text and stays unnamed.
+    unusable = sorted({identifier for criterion in invalid for identifier in manifest.criterion_checks[criterion]
+                       if identifier in checks and (not checks[identifier].required or checks[identifier].scope)})
     missing = sorted(required - set(manifest.criterion_checks))
     unexpected = len(set(manifest.criterion_checks) - required)
     if missing or invalid or unexpected:
         # Criterion ids are the reviewed scope's own; unexpected keys are the author's, so only their count is named.
         raise PydanticCustomError('scope_required_check_mapping',
             'every required scope criterion needs required unscoped consumer checks',
-            {'missing_criteria': missing[:64], 'invalid_criteria': invalid[:64], 'unexpected_keys': unexpected})
+            {'missing_criteria': missing[:64], 'invalid_criteria': invalid[:64], 'unexpected_keys': unexpected,
+             'invalid_check_ids': unusable[:64]})
