@@ -213,6 +213,9 @@ class AttemptBudget:
     fallback_estimate_seconds: float | None = None
     # Revision rounds a review-rejected delta has had before the full repair takes over (persisted).
     delta_revisions: int = 0
+    # Maintainer ruling 2026-12-06: per execution repair round, the parts re-authored and the parts carried pinned as
+    # reviewed, with each recorded expansion (environment_narrow_repair). Persisted and shown in the attempt summary.
+    repair_rounds: list[dict[str, Any]] = field(default_factory=list, repr=False)
     # Issue 376, maintainer ruling 2026-11-29: a reviewed resume whose saved manifest failed current admission and that
     # spent an execution repair on authoring a replacement. The refused codes and record ids and the correction its
     # authors receive; nothing executed. Persisted once and never removed, so a provider resume never charges twice.
@@ -381,7 +384,7 @@ class AttemptBudget:
                 "scope_criterion_count": len(self.scope_definition.criteria) if self.scope_definition is not None else 0,
                 "scope_review_count": len(self.scope_findings.reviews) if self.scope_findings is not None else 0,
                 "scope_contract_digest": self.scope_contract.digest() if self.scope_contract is not None else None, "stage": self.stage, "outcome": self.outcome, "error_code": self.error_code,
-                "delta_fallback_code": self.delta_fallback_code, "delta_fallback_detail": self.delta_fallback_detail, "delta_revisions": self.delta_revisions, "error_detail": self.error_detail, "guest": self.guest,
+                "delta_fallback_code": self.delta_fallback_code, "delta_fallback_detail": self.delta_fallback_detail, "delta_revisions": self.delta_revisions, "repair_rounds": [dict(entry) for entry in self.repair_rounds], "error_detail": self.error_detail, "guest": self.guest,
                 "elapsed_seconds": round(time.monotonic() - self.started, 3),
                 "probe_batches": self.probe_batches, "abandoned_probe_batches": len(self.probe_abandonments),
                 "max_probe_batches": MAX_PROBE_BATCHES, "calls": self.calls, "calls_completed": self.calls_completed, "reads": self.reads,

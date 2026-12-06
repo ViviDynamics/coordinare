@@ -70,8 +70,11 @@ def test_a_capability_root_and_a_check_group_part_are_never_judged() -> None:
 
 
 def check_plan(touched: list[str]) -> DeltaPlan:
+    """A failed c00 check; ``touched`` names the parts the repair re-authors (the root's group, and 'global' when the
+    global part is re-authored too, here as a recorded expansion)."""
     return DeltaPlan(base=None, triage=SimpleNamespace(roots={'c00-a': 'command'},  # type: ignore[arg-type]
-                                                       closure_ids=['c00-a', 'install-sync'], touched_parts=touched))
+                                                       closure_ids=['c00-a', 'install-sync'], touched_parts=touched),
+                     expanded=frozenset(touched))
 
 
 WHOLE = {**BASE, 'checks': [cmd('c00-a', ['a']), cmd('check-b', ['b'])], 'criterion_checks': {}}

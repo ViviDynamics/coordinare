@@ -43,7 +43,14 @@ The rows below are numbered as in the analysis.
   - Each root is classified as command, activation or path, service, capability, or network gate.
   - The triage is persisted on the repair journal before any author call, so a restart resumes it.
 - **Patch-only authoring (rows 5 and 7).**
-  - Only the check groups (and the global part) that own a closure record are re-authored.
+  - Only the check groups that own a root (a failed record) are re-authored, and the global part only when a root is
+    global or its class puts the cause there (capability, service, activation path, provenance, network gate). A group
+    whose checks only depend on a root is not re-authored: those checks never ran, and repairing the root answers them
+    (maintainer ruling 2026-12-06; the full repair a delta falls back to narrows the same way).
+  - A pinned part joins the repair only by a recorded expansion: the new global part no longer admits it (`stale`), a
+    merge error names it and no re-authored part (`merge_error`), or an open review finding names it
+    (`review_finding`). A merge correction by the global author keeps every group part the new global part admits.
+    The attempt summary and the repair journal list each round's re-authored and pinned parts (`repair_rounds`).
   - Each touched author returns a patch of changed and added records, never the unchanged ones.
   - Its prompt carries the closure records, the bounded failure evidence and the input evidence for those records. It
     does not carry the full manifest or every input.

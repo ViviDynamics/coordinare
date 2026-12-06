@@ -60,6 +60,7 @@ from coordinare.services.environment_attempt import (
     AttemptBudget,
     EnvironmentDiscoveryError,
 )
+from coordinare.services.environment_narrow_repair import MAX_REPAIR_ROUNDS
 from coordinare.services.environment_obligations import (
     MAX_REJECTED_EXECUTIONS,
     executed_manifests,
@@ -270,6 +271,9 @@ class RepairJournal(BaseModel):
     fallback_started_at: float | None = None
     # Revision rounds this generation's review-rejected delta has had.
     delta_revisions: int = Field(default=0, ge=0)
+    # Maintainer ruling 2026-12-06: each repair round's re-authored and pinned parts (environment_narrow_repair), the
+    # latest MAX_REPAIR_ROUNDS across generations. Absent in journals written earlier.
+    repair_rounds: list[dict[str, Any]] = Field(default_factory=list, max_length=MAX_REPAIR_ROUNDS)
     # Triage was impossible (no failed result): the full repair runs for this generation.
     repair_triage_unavailable: bool = False
     # Issue 376 (maintainer ruling 2026-11-29): a reviewed resume spent an execution repair authoring a replacement for
@@ -724,6 +728,7 @@ def _restore_delta(budget: AttemptBudget, journal: RepairJournal) -> None:
     budget.delta_fallback = journal.delta_fallback
     budget.delta_fallback_at = journal.fallback_started_at
     budget.delta_revisions = journal.delta_revisions
+    budget.repair_rounds = json.loads(json.dumps(journal.repair_rounds))
     budget.fallback_estimate_seconds = fallback_time_estimate(journal)
 
 
@@ -731,6 +736,7 @@ def _save_delta(journal: RepairJournal, budget: AttemptBudget) -> None:
     journal.delta_fallback = journal.delta_fallback or budget.delta_fallback
     journal.fallback_started_at = journal.fallback_started_at or budget.delta_fallback_at
     journal.delta_revisions = max(journal.delta_revisions, budget.delta_revisions)
+    journal.repair_rounds = json.loads(json.dumps(budget.repair_rounds[-MAX_REPAIR_ROUNDS:]))
 
 
 def begin_attempt(cache: EnvCacheState, limits: DiscoveryLimits, *, outer_seconds: float,

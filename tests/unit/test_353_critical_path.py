@@ -47,6 +47,7 @@ class TimedBuild:
         self.group_inputs: dict[str, str] = {}
         self.global_part: dict[str, Any] | None = None
         self.revising = False
+        self.narrow = None
         self.concurrency = 12
         self.events: list[tuple[str, str]] = []
         self.in_flight = 0

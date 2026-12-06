@@ -205,6 +205,26 @@ def triage_failure(manifest: EnvironmentManifest, report: VerificationReport) ->
                         touched_parts=tuple(touched), digest=digest)
 
 
+# Root classes whose cause the global part owns even when a check group's record failed: a command the shell could not
+# find, a service, an activation path or the cache the installs wrote (WIDENING), and an install's network gate.
+GLOBAL_CAUSES = WIDENING | {"network_gate"}
+
+
+def repair_parts(triage: RepairTriage) -> tuple[str, ...]:
+    """The parts a small execution repair re-authors (maintainer ruling 2026-12-06): the owner of each failed record,
+    and the global part when a failed record is global or its root class puts the cause there. Every other part stays
+    pinned exactly as reviewed.
+
+    ``touched_parts`` is wider: it names the owner of every closure record, so it includes the check groups whose
+    checks only depend on a root (consequences that never ran) and, for a clean root, the global part that owns the
+    candidate producer installs. Dettmore resume-012c and resume-012d re-authored a group with no failed check, and each
+    extra author was one more chance to drop or rewrite a reviewed record before the merge."""
+    parts = {part_of(identifier) for identifier in triage.roots}
+    if any(root in GLOBAL_CAUSES for root in triage.roots.values()):
+        parts.add(GLOBAL)
+    return tuple(sorted(parts))
+
+
 def is_admission(triage: RepairTriage) -> bool:
     """An admission closure (admission_closure): no execution, only refused records; every other record is frozen
     exactly, additions included. Read from the roots alone, which every triage carries."""
