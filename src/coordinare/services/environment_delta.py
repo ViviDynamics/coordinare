@@ -288,13 +288,10 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
     # Ids the candidate still maps a criterion or requirement to: a retirement left holding them is no retirement the
     # author finished, and its rewrite is converted as before (nare-native-024's author marked the check retired and
     # kept every mapping on it).
-    criterion_checks = candidate.get('criterion_checks')
-    mapped = {identifier for ids in (criterion_checks.values() if isinstance(criterion_checks, dict) else [])
-              if isinstance(ids, list) for identifier in ids if isinstance(identifier, str)}
-    mapped |= {identifier for requirement in _list(candidate.get('requirements')) if isinstance(requirement, dict)
-               and isinstance(requirement.get('checks'), list) for identifier in requirement['checks']
-               if isinstance(identifier, str)}
+    mapped = _mapped_ids(candidate)
     own = _own_replacements(originals, candidate['checks']) if keep_retirements else {}
+    # The replacements minted here, which a later rewrite of the same command reuses (_absorb).
+    minted: set[str] = set()
     renamed: dict[str, str] = {}
     restored: list[str] = []
     checks: list[Any] = []
@@ -321,14 +318,20 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
             if replacement is not None:
                 renamed[original['id']] = replacement
             continue
-        if (kept := existing.get(_content(item) or '')) is not None:
+        key = _content(item) or ''
+        if (kept := existing.get(key)) is not None:
             renamed[original['id']] = kept
             checks.append(retired)
+            _absorb(checks, minted, kept, item)
             continue
         new_id = next(f"{original['id']}-r{n}" for n in range(1, len(taken) + 2) if f"{original['id']}-r{n}" not in taken)
         taken.add(new_id)
         renamed[original['id']] = new_id
         checks += [retired, {**item, 'id': new_id, 'required': True}]
+        # Dettmore resume-012k: a later rewrite running the same command reuses this replacement.
+        if key:
+            existing[key] = new_id
+            minted.add(new_id)
     # Each replacement carries its retired check's obligations, so it is required.
     replacements = set(renamed.values())
     checks = [{**item, 'required': True} if _str_id(item) in replacements else item for item in checks]
@@ -336,6 +339,36 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
         changed = lengthened or bool(restored)
         return RetiredRewrites({**candidate, 'checks': checks} if changed else candidate, restored=tuple(restored))
     return RetiredRewrites(_with_renames(candidate, checks, renamed), renamed, tuple(restored))
+
+
+def _mapped_ids(candidate: Mapping[str, Any]) -> set[str]:
+    """Every id the candidate's criterion_checks and requirements list."""
+    criterion_checks = candidate.get('criterion_checks')
+    mapped = {identifier for ids in (criterion_checks.values() if isinstance(criterion_checks, dict) else [])
+              if isinstance(ids, list) for identifier in ids if isinstance(identifier, str)}
+    return mapped | {identifier for requirement in _list(candidate.get('requirements')) if isinstance(requirement, dict)
+                     and isinstance(requirement.get('checks'), list) for identifier in requirement['checks']
+                     if isinstance(identifier, str)}
+
+
+def _absorb(checks: list[Any], minted: Collection[str], kept: str, item: Mapping[str, Any]) -> None:
+    """A minted replacement a second rewrite of the same command reuses takes that rewrite's dependencies and longer
+    timeout too, as duplicate_command_content asks of a merged pair. A replacement the author wrote is left as written.
+
+    Dettmore resume-012k: the delta author rewrote env-check-bundle and c00-bundle-check in place to the same command;
+    each was minted its own replacement, and the first correction refused env-check-bundle-r1 and c00-bundle-check-r1 as
+    duplicate content, naming two ids the author never wrote. It kept one and left c00-bundle-check with no replacement,
+    still mapped and depended on, for twelve more corrections."""
+    if kept not in minted:
+        return
+    for index, record in enumerate(checks):
+        if isinstance(record, dict) and record.get('id') == kept:
+            depends = [*_list(record.get('depends_on')), *_list(item.get('depends_on'))]
+            timeouts = [float(value) for value in (record.get('timeout_seconds'), item.get('timeout_seconds'))
+                        if isinstance(value, int | float) and not isinstance(value, bool)]
+            checks[index] = {**record, 'depends_on': list(dict.fromkeys(depends)),
+                             **({'timeout_seconds': max(timeouts)} if timeouts else {})}
+            return
 
 
 def _own_replacements(originals: Mapping[str, Mapping[str, Any]], checks: list[Any]) -> dict[str, str]:
