@@ -2002,7 +2002,7 @@ def _delta_plan(discovery: _Inspection, budget: AttemptBudget, prior_manifests: 
     """The failed accepted manifest and its closure, when this attempt authors a delta; the inspection knows which."""
     delta = (DeltaPlan(prior_manifests[0], budget.repair_triage, fixed_command_ids(budget.executed_manifests),
                        frozenset(budget.retirable_checks), validation_codes=budget.validation_codes,
-                       repeated=tuple(budget.repeated_failures))
+                       retired=budget.retired_in_place, repeated=tuple(budget.repeated_failures))
              if budget.repair_delta and budget.repair_triage is not None and prior_manifests else None)
     discovery.delta = delta is not None
     return delta
@@ -2271,6 +2271,7 @@ def _delta_revision(attempt: _Attempt, build: DividedConstruction | None, assess
     if build is not None:
         build.route_findings(cast("FindingLedger", assessment.finding_ledger))
     plan = cast("DeltaPlan", attempt.delta)
+    replaced = _daemon_replacements(attempt, divided=build is not None)
     attempt.messages.extend([
         # A global part the delta pinned had no author: its turn is the empty delta it amounts to.
         {"role": "assistant", "content": _json(attempt.delta_reply or {"manifest_delta": {}, "finding_responses": []})},
@@ -2278,12 +2279,39 @@ def _delta_revision(attempt: _Attempt, build: DividedConstruction | None, assess
             "untrusted_review_feedback": redact_command_text(assessment.rationale)[:4096],
             "sources": assessment.sources, "finding_ledger": _ledger_for_prompt(assessment.finding_ledger),
             **({"widened_closure_records": {identifier: record for identifier, record in plan.closure_records().items()
-                                            if identifier in widened}} if widened else {})},
-            "instruction": DELTA_REVISION_INSTRUCTION + (WIDENED_CLOSURE if widened else "")})}])
+                                            if identifier in widened}} if widened else {}),
+            **replaced},
+            "instruction": DELTA_REVISION_INSTRUCTION + (WIDENED_CLOSURE if widened else "")
+                           + (DAEMON_REPLACEMENTS if replaced else "")})}])
 
 
 WIDENED_CLOSURE = (" widened_closure_records are records the open findings name that never ran; they are now in the "
                    "closure, so correct them here as the findings ask.")
+DAEMON_REPLACEMENTS = (
+    " daemon_retired_checks maps each failed check the rejected delta retired, as the daemon applied it, to the required "
+    "check that replaced it and took over its criteria, requirements and dependents. Each replacement is an obligation "
+    "of the reviewed candidate: return it in manifest_delta under the same id (daemon_replacement_records gives each "
+    "one your delta did not write, as the candidate held it), still required; correct its command where a finding "
+    "names it, since it never ran, and keep each retired check exactly as it ran with required false.")
+
+
+def _daemon_replacements(attempt: _Attempt, *, divided: bool) -> dict[str, Any]:
+    """The rejected delta's retirements as the daemon applied them, for its revision author (Dettmore resume-012j).
+
+    retire_edited may convert a rewrite into a replacement under a derived id the author never wrote; the admitted
+    candidate's obligations then hold that id, and the revision, shown only its own delta, was told an -r2 it had never
+    seen was removed. A divided build's global author is shown only the replacements it owns."""
+    if not (prior := getattr(attempt, 'prior_manifests', None)):
+        return {}
+    pairs = retired_in_place(attempt.budget, prior[-1]).get('daemon_retired_checks') or {}
+    pairs = {old: new for old, new in pairs.items() if not divided or part_of(new) == GLOBAL}
+    if not pairs:
+        return {}
+    reply = attempt.delta_reply.get('manifest_delta') if isinstance(attempt.delta_reply, dict) else None
+    written = {item.get('id') for item in (reply or {}).get('checks') or [] if isinstance(item, dict)}
+    records = {check.id: check.model_dump(mode='json') for check in prior[-1].checks
+               if check.id in set(pairs.values()) - written}
+    return {'daemon_retired_checks': pairs, **({'daemon_replacement_records': records} if records else {})}
 
 
 def finding_records(manifest: EnvironmentManifest | None, named: Collection[str]) -> set[str]:
