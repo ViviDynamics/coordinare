@@ -388,6 +388,9 @@ class DeltaPlan:
     restored: set[str] = field(default_factory=set, compare=False, hash=False)
     # The attempt's validation codes (the budget's own list), where a retirement put back as it ran is recorded.
     validation_codes: list[str] = field(default_factory=list, compare=False, hash=False)
+    # Each failed check retire_edited retired, mapped to the check that replaced it (the budget's retired_in_place), so
+    # review and a revision see the daemon's retirements as the full repair's are seen (Dettmore resume-012j).
+    retired: dict[str, str] = field(default_factory=dict, compare=False, hash=False)
     # Records that failed the same way in the last two executions (budget.repeated_failures): guard_part refuses a
     # part that leaves one as it ran or still runs its failing statement.
     repeated: tuple[RepeatedFailure, ...] = ()
@@ -543,6 +546,9 @@ class DeltaPlan:
         result = retire_rewrites(originals, candidate, keep_retirements=True)
         if result.restored:
             self.validation_codes.append('retirement_restored')
+        if result.renamed:
+            self.validation_codes.append('retired_in_place')
+            self.retired.update(result.renamed)
         return result.candidate
 
     def guard_part(self, base: Mapping[str, Any], candidate: Mapping[str, Any]) -> None:
