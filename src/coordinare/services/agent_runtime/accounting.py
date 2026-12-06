@@ -32,17 +32,31 @@ def usage_of(reply: Reply) -> dict[str, int]:
             'cache_read': reply.usage.cache_read, 'cache_write': reply.usage.cache_write}
 
 
+# The stop reasons nare reports as an unfinished turn (its loop's _UNFINISHED) rather than as a missing answer.
+UNFINISHED_STOP_REASONS = frozenset({'max_tokens', 'repetition', 'refusal'})
+
+
 def silent_end(reply: Reply) -> bool:
-    """A finished turn holding reasoning and nothing else: no tool call and no answer text.
+    """A turn holding reasoning and nothing else: no tool call and no answer text.
 
     nare ends such a session (stop reason no_answer), since a proxy may have dropped the answer. Claude models on an
     OpenAI-compatible gateway produce it themselves: in Dettmore sonnet-002 a scope reviewer's last turn was a 100-token
     progress note ("I'll ... accept it on that basis") with no call and no answer, and the phase held as
-    agent_incomplete. The same check as nare's, so the two never disagree about which reply this is.
+    agent_incomplete. This is nare's own check, so the two never disagree about which reply this is: nare reads the
+    stop reason only to set aside a cut-off or refused turn, and joins text blocks with a newline.
+
+    The stop reason is not required to be end_turn. On that gateway both saved replies of this shape (Dettmore
+    sonnet-002 and sonnet-003) arrived with finish_reason tool_calls and no tool call, so nare saw tool_use; a check
+    that required end_turn never fired on a real run.
     """
-    return (reply.stop_reason == 'end_turn' and not reply.tool_calls
+    return (reply.stop_reason not in UNFINISHED_STOP_REASONS and not reply.tool_calls
             and any(block.get('type') == 'thinking' for block in reply.content)
-            and not ''.join(str(block.get('text', '')) for block in reply.content if block.get('type') == 'text'))
+            and not '\n'.join(str(block.get('text', '')) for block in reply.content if block.get('type') == 'text'))
+
+
+def _silent_end_decision(reply: Reply) -> str:
+    return (f'reasoning without a call or an answer (stop reason {reply.stop_reason}); the answer is requested as a '
+            'constrained turn')
 
 
 def _domain_finish_reason(reply: Reply) -> str:
@@ -275,7 +289,7 @@ class BudgetTransport:
             await self._reply(receipt, record, reply)
             self._validate_stage(selection, reply)
             if silent_end(reply) and self._answers_silent_end(selection):
-                record.decide('reasoning without a call or an answer; the answer is requested as a constrained turn')
+                record.decide(_silent_end_decision(reply))
             return reply
 
     def _answers_silent_end(self, selection: RequestSelection) -> bool:
@@ -322,8 +336,7 @@ class BudgetTransport:
                 self._validate_stage(selection, item)
                 reply = item
                 if silent_end(item) and self._answers_silent_end(selection):
-                    record.decide('reasoning without a call or an answer; the answer is requested as a constrained '
-                                  'turn')
+                    record.decide(_silent_end_decision(item))
         if reply is not None:
             yield await self._answer_after_silent_end(messages, selection, reply)
 

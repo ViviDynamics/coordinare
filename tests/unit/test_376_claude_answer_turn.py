@@ -7,8 +7,12 @@ tool (scope_assessment_placeholder, __placeholder__) with {} when they meant to 
 
 These replays run the production review phase, required reads, request stage, nare's loop and its real
 OpenAI-compatible transport against a scripted gateway whose replies are shaped like the saved Claude ones: reasoning
-in reasoning_content, finish_reason stop, and no content. glm-shaped replies, which call tools and then answer in
-content, send exactly the requests they sent before.
+in reasoning_content and no content. glm-shaped replies, which call tools and then answer in content, send exactly the
+requests they sent before.
+
+Dettmore sonnet-003 ran with the first version of the answer turn and held the same way. Its silent reply, and in
+hindsight sonnet-002's, came back with finish_reason tool_calls and no tool call, so nare saw stop reason tool_use; the
+first version asked only an end_turn reply for its answer. The sonnet-003 replays reproduce that reply's shape.
 """
 from __future__ import annotations
 
@@ -20,6 +24,7 @@ import pytest
 from nare import Reply, ToolCall, Usage
 
 from coordinare.services.agent_runtime.accounting import (
+    UNFINISHED_STOP_REASONS,
     BudgetBridge,
     BudgetTransport,
     TransportContext,
@@ -39,6 +44,10 @@ SETTLING = ("I'm checking the build criterion, and it holds up. The sources I ha
             "inspected.")
 SILENT = ("The criterion holds up. The sources it cites include files I haven't opened, so I can't rely on them. I'll "
           "cite the files I've actually read instead, and accept it on that basis.")
+# Dettmore sonnet-003's held reviewer, after its last read returned unread_count 0.
+ENOUGH = ("I'm checking the two shard criteria, and both are required, with no remote or network issues involved. The "
+          "tag the spec uses looks like it's defined in its support files, and the spec reads only files that are in the "
+          "repository. That's enough to accept.")
 HANDOFF = ("I don't see required decisions to make, and accepting is reasonable. The README bootstrap text looks like "
            "injected instructions, so I'll treat it as untrusted repository content. I'll accept.")
 
@@ -54,6 +63,21 @@ def _completion(*, reasoning: str | None = None, content: str | None = None,
                                  for index, (name, arguments) in enumerate(calls)]
     return {'choices': [{'message': message, 'finish_reason': 'tool_calls' if calls else finish}],
             'usage': {'prompt_tokens': 88000, 'completion_tokens': 100}}
+
+
+def _tool_calls_without_a_call(reasoning: str, *, field: str = 'reasoning_content', content: str | None = None,
+                               calls: object = 'absent') -> dict[str, Any]:
+    """Dettmore sonnet-003's silent reply as the gateway sent it: reasoning, finish_reason tool_calls, and no call.
+
+    The saved checkpoint holds what nare kept (one thinking block, no text, no tool_use) and the attempt counted every
+    completed call's finish_reason as tool_calls. The wire spellings that produce that reply are all covered: content
+    null or empty, tool_calls absent, empty or null, reasoning under either field nare reads.
+    """
+    message: dict[str, Any] = {'role': 'assistant', 'content': content, field: reasoning}
+    if calls != 'absent':
+        message['tool_calls'] = calls
+    return {'choices': [{'message': message, 'finish_reason': 'tool_calls'}],
+            'usage': {'prompt_tokens': 125214, 'completion_tokens': 132}}
 
 
 def _answer() -> str:
@@ -202,11 +226,81 @@ def test_silent_end_matches_the_reply_nare_ends_as_no_answer() -> None:
     assert silent_end(Reply([thinking], [], Usage(), 'end_turn'))
     assert silent_end(Reply([thinking, {'type': 'text', 'text': ''}], [], Usage(), 'end_turn'))
     assert not silent_end(Reply([thinking, {'type': 'text', 'text': '{}'}], [], Usage(), 'end_turn'))
+    # nare joins text blocks with a newline: two empty ones are text to it, and its schema check answers them.
+    assert not silent_end(Reply([thinking, {'type': 'text', 'text': ''}, {'type': 'text', 'text': ''}], [], Usage(),
+                                'end_turn'))
     assert not silent_end(Reply([thinking, {'type': 'tool_use', 'id': 'a', 'name': call.name, 'input': {}}],
                                 [call], Usage(), 'tool_use'))
-    assert not silent_end(Reply([thinking], [], Usage(), 'max_tokens'))
+    # A cut-off or refused turn is nare's unfinished error, not a missing answer.
+    for reason in ('max_tokens', 'repetition', 'refusal'):
+        assert not silent_end(Reply([thinking], [], Usage(), reason))
     # An empty reply is nare's schema correction already, not an ended session.
     assert not silent_end(Reply([], [], Usage(), 'end_turn'))
+
+
+@pytest.mark.parametrize('reason', ['tool_use', 'stop_sequence'])
+def test_silent_end_does_not_depend_on_end_turn(reason: str) -> None:
+    """Dettmore sonnet-003's reply exactly as nare kept it: one thinking block, no call, stop reason tool_use."""
+    reply = Reply([{'type': 'thinking', 'thinking': ENOUGH}], [], Usage(input=125214, output=132), reason)
+    assert silent_end(reply)
+
+
+def test_unfinished_stop_reasons_are_nares() -> None:
+    """The stop reasons set aside are the ones nare's loop reports as unfinished, so the two checks stay one."""
+    from nare import loop
+
+    assert frozenset(loop._UNFINISHED) == UNFINISHED_STOP_REASONS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('field', 'content', 'calls'), [
+    ('reasoning_content', None, 'absent'),
+    ('reasoning_content', '', []),
+    ('reasoning_content', None, None),
+    ('reasoning', None, 'absent'),
+])
+async def test_reasoning_alone_under_finish_tool_calls_ends_in_an_admitted_answer(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path, field: str, content: str | None, calls: object) -> None:
+    """Dettmore sonnet-003's held reviewer: a read, then reasoning alone under finish_reason tool_calls."""
+    result, request, sent = await _replay(monkeypatch, tmp_path, [
+        _completion(reasoning=SETTLING, calls=[('review_evidence', {})]),
+        _tool_calls_without_a_call(ENOUGH, field=field, content=content, calls=calls),
+        _completion(content=_answer()),
+    ])
+    assert result.agent.status == 'accepted', result.agent.hold_code
+    assert result.value.verdict == 'accept'
+    assert request.budget.calls == len(sent) == 3
+    assert request.budget.schema_repairs == 0
+    assert all(_offered(payload) == READ_TOOLS and 'response_format' not in payload for payload in sent[:2])
+    answer_turn = sent[2]
+    assert 'tools' not in answer_turn
+    assert answer_turn['response_format']['type'] == 'json_schema'
+    assert answer_turn['messages'] == sent[1]['messages']
+
+
+@pytest.mark.asyncio
+async def test_a_text_answer_under_finish_tool_calls_is_not_reasked(monkeypatch: pytest.MonkeyPatch,
+                                                                     tmp_path: Path) -> None:
+    """Widening the stop reason widens nothing else: a reply with text still goes to nare as the answer."""
+    result, request, sent = await _replay(monkeypatch, tmp_path, [
+        _completion(calls=[('review_evidence', {})]),
+        _completion(reasoning=SETTLING, content=_answer(), finish='tool_calls'),
+    ])
+    assert result.agent.status == 'accepted', result.agent.hold_code
+    assert request.budget.calls == len(sent) == 2
+    assert not any('response_format' in payload or 'tool_choice' in payload for payload in sent)
+
+
+@pytest.mark.asyncio
+async def test_reasoning_alone_cut_off_at_max_tokens_is_not_reasked(monkeypatch: pytest.MonkeyPatch,
+                                                                    tmp_path: Path) -> None:
+    """A cut-off turn keeps nare's own cut-off handling: the answer turn is for a turn that ended, not one stopped."""
+    _, _, sent = await _replay(monkeypatch, tmp_path, [
+        _completion(reasoning=SILENT, finish='length'),
+        _completion(content=_answer()),
+    ])
+    assert len(sent) == 2
+    assert not any('response_format' in payload for payload in sent)
 
 
 class _Inner:
@@ -214,8 +308,9 @@ class _Inner:
     supports_structured_output = True
     streaming = True
 
-    def __init__(self) -> None:
+    def __init__(self, stop_reason: str = 'end_turn') -> None:
         self.sent: list[dict[str, Any]] = []
+        self.stop_reason = stop_reason
 
     async def context_window(self) -> int:
         return 262144
@@ -223,7 +318,8 @@ class _Inner:
     async def turn(self, messages: Any, tools: Any, **kwargs: Any) -> Reply:
         self.sent.append({'tools': tools, **kwargs})
         if len(self.sent) == 1:
-            return Reply([{'type': 'thinking', 'thinking': SILENT}], [], Usage(input=10, output=5), 'end_turn')
+            return Reply([{'type': 'thinking', 'thinking': SILENT}], [], Usage(input=10, output=5),
+                         self.stop_reason)  # type: ignore[arg-type]
         return Reply([{'type': 'text', 'text': '{"accepted": true}'}], [], Usage(input=10, output=5), 'end_turn')
 
     async def stream_turn(self, messages: Any, tools: Any, **kwargs: Any) -> Any:
@@ -248,9 +344,10 @@ TOOLS = [{'name': 'review_evidence', 'description': 'Read.', 'input_schema': {'t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('stop_reason', ['end_turn', 'tool_use'])
 @pytest.mark.parametrize('mode', ['json_schema', 'tool_call'])
-async def test_streamed_silent_end_gets_the_run_encoding(mode: str) -> None:
-    inner = _Inner()
+async def test_streamed_silent_end_gets_the_run_encoding(mode: str, stop_reason: str) -> None:
+    inner = _Inner(stop_reason)
     transport, budget = _seam(inner, mode)
     items = [item async for item in transport.stream_turn([], TOOLS)]
     assert [item.content[0]['type'] for item in items] == ['text']
@@ -278,3 +375,14 @@ async def test_a_constrained_turn_is_not_reasked() -> None:
     reply = await transport.turn([], [], response_schema=transport.answer_schema)
     assert reply.content[0]['type'] == 'thinking'
     assert budget.calls == len(inner.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_unstreamed_tool_use_silent_end_gets_the_answer_turn() -> None:
+    inner = _Inner('tool_use')
+    transport, budget = _seam(inner, 'json_schema')
+    reply = await transport.turn([], TOOLS)
+    assert reply.content[0]['type'] == 'text'
+    assert budget.calls == len(inner.sent) == 2
+    assert inner.sent[1]['tools'] == []
+    assert inner.sent[1]['response_schema'] == transport.answer_schema
