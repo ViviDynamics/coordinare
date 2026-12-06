@@ -731,10 +731,28 @@ OBLIGATION_RESTORE = (' Restore each named record, check or mapping exactly as i
                       'feedback asks for; every required obligation of the earlier manifest stays.')
 
 
+FIXED_RECORDS_GUIDANCE = (' fixed_records gives each named command exactly as it ran: return each one exactly so, under '
+                          'its id (only a longer timeout_seconds may differ), whatever an earlier answer of yours shows.')
+
+
+def _fixed_records(exc: EnvironmentDiscoveryError, budget: AttemptBudget) -> dict[str, dict[str, Any]]:
+    """The executed records an execution_command_changed refusal names, as preservation accepts them.
+
+    Dettmore resume-012k: the full repair's author was told twelve times to keep sixteen passing commands "as it was".
+    Compaction had elided the packet that held them; its reasoning read "I don't know their executed argv", and it
+    guessed from its own earlier answers until the corrections ran out. The correction now carries them."""
+    if exc.code != EXECUTION_COMMAND_CHANGED or not exc.ids:
+        return {}
+    fixed = fixed_commands(budget.executed_manifests)
+    return {identifier: fixed[identifier] for identifier in exc.ids[:16] if identifier in fixed}
+
+
 def _declaration_feedback(exc: EnvironmentDiscoveryError, inspection: _Inspection, budget: AttemptBudget) -> list[dict[str, Any]]:
     if exc.code in REPAIR_CORRECTABLE:
         retire = f' {RETIRE_FAILED_CHECK}' if exc.code == EXECUTION_COMMAND_CHANGED and budget.retirable_checks else ''
-        return [{"location": [], "code": exc.code, "guidance": str(exc) + retire}]
+        records = _fixed_records(exc, budget)
+        return [{"location": [], "code": exc.code, "guidance": str(exc) + retire + (FIXED_RECORDS_GUIDANCE if records else ''),
+                 **({'fixed_records': records} if records else {})}]
     if exc.code == "obligation_removed":
         # Dettmore e2e-84 (a repair) and e2e-89 (first discovery): a correction dropped an obligation, and this refusal
         # held the attempt. Its message names exactly what to restore; the candidate is never accepted without it.

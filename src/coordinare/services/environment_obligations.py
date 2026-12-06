@@ -386,11 +386,11 @@ def preserve_execution_commands(
                or new.timeout_seconds < old.timeout_seconds]
     if len(changed) == 1:
         message = f"required executable command {_id(changed[0])} changed after project execution"
-        raise EnvironmentDiscoveryError(message, code=EXECUTION_COMMAND_CHANGED)
+        raise EnvironmentDiscoveryError(message, code=EXECUTION_COMMAND_CHANGED, ids=changed)
     if changed:
         message = (f"required executable commands changed after project execution; keep each as it was: "
                    f"{', '.join(_id(identifier) for identifier in changed[:16])}")
-        raise EnvironmentDiscoveryError(message, code=EXECUTION_COMMAND_CHANGED)
+        raise EnvironmentDiscoveryError(message, code=EXECUTION_COMMAND_CHANGED, ids=changed[:16])
 
 
 def preserve_execution_obligations(manifest: EnvironmentManifest, history: object) -> None:
