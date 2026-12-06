@@ -761,6 +761,8 @@ class DividedConstruction:
     # The last reviewed manifest's parts: unlike ``previous``, never replaced by a part the merge rejected.
     obligations: dict[str, dict[str, Any]] = field(default_factory=dict)
     group_inputs: dict[str, str] = field(default_factory=dict)
+    # The contents the check authors read, by path: the merge's unused image build rule reads compose files from them.
+    group_sources: dict[str, str] = field(default_factory=dict)
     # The global author's last admitted part: the base of its coverage revisions, never the merged manifest.
     global_part: dict[str, Any] | None = None
     # Delta repair: the failed accepted manifest's closure. A touched group is authored as changed and added checks.
@@ -874,18 +876,23 @@ class DividedConstruction:
             # changed, failed admission with no model call, and held the attempt. A stale part is authored again.
             with contextlib.suppress(_ResponseReferenceError):
                 reused = validate(saved['data'])
-                self.group_inputs.update(inspection.inputs)
+                self._absorb(inspection)
                 return reused
         messages = [{'role': 'system', 'content': source_navigation(self.context.budget)
                      + source_tool_guidance(self.context.budget, CHECK_AUTHOR_INSTRUCTIONS)},
                     {'role': 'user', 'content': brief}]
         part: ShardChecks = await run_agent(self.context, inspection, messages, AgentTask('shard_checks', validate,
                                                                                     read_key=f'executable_checks:{group.prefix}'))
-        self.group_inputs.update(inspection.inputs)
+        self._absorb(inspection)
         save_part(self.context.budget, 'delta', group.prefix, key, data={'shard_checks': captured['patch']},
                   inputs=dict(inspection.inputs))
         await self.context.budget.flush()
         return part
+
+    def _absorb(self, inspection: SourceInspection) -> None:
+        """A check author's reads: their digests join the attempt's inputs, their contents the merge's sources."""
+        self.group_inputs.update(inspection.inputs)
+        self.group_sources.update(getattr(inspection, 'source_files', {}))
 
     async def author(self, group: CheckGroup, *, summary: Mapping[str, Any], probes: Sequence[Any]) -> ShardChecks:
         if self.delta is not None and self.delta.group_touched(group):
@@ -921,14 +928,14 @@ class DividedConstruction:
             # A restart reuses the part its author already returned for this exact brief; inputs are verified again.
             await inspection.bind_verified(saved['inputs'], phase='construction')
             reused = validate(saved['data'])
-            self.group_inputs.update(inspection.inputs)
+            self._absorb(inspection)
             return reused
         messages = [{'role': 'system', 'content': source_navigation(self.context.budget)
                      + source_tool_guidance(self.context.budget, CHECK_AUTHOR_INSTRUCTIONS)},
                     {'role': 'user', 'content': brief}]
         part: ShardChecks = await run_agent(self.context, inspection, messages, AgentTask('shard_checks', validate,
                                                                                     read_key=f'executable_checks:{group.prefix}'))
-        self.group_inputs.update(inspection.inputs)
+        self._absorb(inspection)
         save_part(self.context.budget, 'groups', group.prefix, key,
                   data={'shard_checks': part.model_dump(mode='json')}, inputs=dict(inspection.inputs))
         await self.context.budget.flush()

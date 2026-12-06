@@ -114,6 +114,7 @@ from coordinare.services.environment_findings import (
     validate_finding_response_ids,
     validate_finding_responses,
 )
+from coordinare.services.environment_image_builds import refuse_unused_image_builds
 from coordinare.services.environment_inspection import SourceInspection
 from coordinare.services.environment_narrow_repair import (
     Expansion,
@@ -1213,6 +1214,8 @@ class _CandidateValidator:
     budget: AttemptBudget
     # The forwards the last admitted candidate declared, by guest port; see _removed_endpoints.
     endpoints: dict[int, dict[str, Any]] = field(default_factory=dict)
+    # Sources the check authors read, beside the discovery's own: the unused image build rule reads compose files.
+    group_sources: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for previous in self.prior_manifests:
@@ -1347,11 +1350,26 @@ class _CandidateValidator:
             return []
         return []
 
+    def _static_rules(self, manifest: EnvironmentManifest) -> None:
+        """The static rules, then the merged candidate's unused image builds: the checks that would use an image live
+        in check groups and the build in the global part, so only the whole candidate can judge it."""
+        validate_static_rules(manifest.install, manifest.activation, self.construction.capabilities.platform,
+                              **_carrier_rules(manifest, self.construction.capabilities, self.budget))
+        sources = {**getattr(self, 'group_sources', {}), **getattr(self.discovery, 'source_files', {})}
+        refuse_unused_image_builds(manifest, files=sources, inventory=getattr(self.discovery, 'inventory', ()),
+                                   inherited=self._held_records)
+
+    def _held_records(self) -> set[str]:
+        """The install ids and required check ids an earlier generation holds, which a repair may not remove."""
+        manifests = [*self.prior_manifests, *self.budget.executed_manifests]
+        return ({command.id for manifest in manifests for command in manifest.install}
+                | {check.id for manifest in manifests for check in manifest.checks if check.required}) - set(
+                    self.budget.retirable_checks)
+
     def _validated(self, data: dict[str, Any]) -> EnvironmentManifest:
         manifest = self.construction.admit(data, self.discovery.inputs)
         try:
-            validate_static_rules(manifest.install, manifest.activation, self.construction.capabilities.platform,
-                                  **_carrier_rules(manifest, self.construction.capabilities, self.budget))
+            self._static_rules(manifest)
         except PydanticCustomError as exc:
             raise ValidationError.from_exception_data('EnvironmentManifestProposal',
                                                       [{'type': exc, 'loc': (), 'input': None}]) from exc
@@ -2596,7 +2614,7 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
             parts.update(await build.author_all(summary=global_summary(global_data), probes=budget.probe_reports,
                                                 groups=redo))
             _note_redo(build, attempt, redo, expanded, merge_round)
-        discovery.inputs.update(build.group_inputs)
+        _absorb_group_reads(build, discovery, validate)
         await attempt.construction.observe_sources(discovery.inputs)
         try:
             folded: dict[str, str] = {}
@@ -2656,6 +2674,13 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
         return merged
     message = 'divided executable proposal could not be merged'
     raise EnvironmentDiscoveryError(message, code='executable_merge_invalid', detail=merge_detail(errors, failure))
+
+
+def _absorb_group_reads(build: DividedConstruction, discovery: _Inspection, validate: Callable[[dict[str, Any]], Any]) -> None:
+    """The check authors' reads join the discovery's inputs, and their contents the merge validator's sources."""
+    discovery.inputs.update(build.group_inputs)
+    if isinstance(sources := getattr(validate, 'group_sources', None), dict):
+        sources.update(getattr(build, 'group_sources', {}))
 
 
 def _merge_attribution(build: DividedConstruction, errors: list[dict[str, Any]], exc: Exception,

@@ -16,6 +16,7 @@ from pydantic import BaseModel
 
 from coordinare.services.environment_attempt import AttemptBudget, EnvironmentDiscoveryError
 from coordinare.services.environment_discovery_prompts import correction_instruction
+from coordinare.services.environment_image_builds import IMAGE_REF
 from coordinare.services.environment_proposal_patch import MAX_PATH_DEPTH, PATCH_INSTRUCTION
 from coordinare.services.model_output_cap import REPETITION_FINISH
 
@@ -229,6 +230,16 @@ GRAPH_GUIDANCE = {
                               f'and set its timeout_seconds to at most {int(CHECK_TIMEOUT_CEILING)}. A whole suite, every '
                               'shard of one, a full build or a benchmark tier is never a check. Keep each check\'s id, '
                               'required status, scope and every criterion and requirement that lists it.'),
+    # Maintainer ruling 2026-12-06 (issue 376, dettmore-scope-012): an image build nothing starts is refused.
+    # _name_choices adds the install, the images and the checks by name, since the native runtime shows only this text.
+    'unused_image_build': ('The named install builds a container image that no required check and no service starts, '
+                           'so the build spends install time, often most of the install limit, on nothing. A check that '
+                           'only confirms the image exists (docker image inspect, docker images, docker image ls, '
+                           'docker inspect) does not use it. Remove the image build from the named install (the whole '
+                           'install if it does nothing else) and remove each check listed in unavailable; where your '
+                           'part must keep a listed check\'s id, rewrite that check in place so it no longer needs the '
+                           'image. Only if a scope criterion really needs this image to run, keep the build and add a '
+                           'required check that starts it, for example docker run --rm <image> <one short command>.'),
 }
 GLOBAL_PART_GUIDANCE_DETAIL = {'guidance': GLOBAL_PART_GUIDANCE}
 
@@ -390,6 +401,20 @@ def _name_choices(code: str, error: Mapping[str, Any], detail: dict[str, Any]) -
         detail['guidance'] = f"{detail['guidance']} {retirement_guidance(retire, 'retire each instead of removing it')}."
     if code == 'duplicate_command_content' and (keep := kept_of_pairs(detail['pairs'], _context_ids(error, 'keep'))):
         detail.update(keep=keep, guidance=f"{detail['guidance']} {DUPLICATE_KEEP_GUIDANCE}")
+    if code == 'unused_image_build':
+        detail.update(_unused_image_detail(error, detail))
+
+
+def _unused_image_detail(error: Mapping[str, Any], detail: Mapping[str, Any]) -> dict[str, Any]:
+    """The refused install, its image names and its checks in the guidance itself: the native runtime shows the
+    author only the guidance text. Every value passed the command id or image reference pattern."""
+    images = [image for image in (error.get('ctx') or {}).get('images') or []
+              if isinstance(image, str) and IMAGE_REF.fullmatch(image)][:8]
+    checks = detail.get('unavailable') or []
+    named = (f" Install: {detail.get('command_id', '(unnamed)')}. Images it builds: {', '.join(images) or '(unnamed)'}. "
+             + (f"Checks that only confirm the image exists or are not required: {', '.join(checks)}."
+                if checks else 'No check names the image.'))
+    return {'images': images, 'guidance': f"{detail['guidance']}{named}"}
 
 
 def _id_pairs(error: Mapping[str, Any]) -> list[list[str]]:
