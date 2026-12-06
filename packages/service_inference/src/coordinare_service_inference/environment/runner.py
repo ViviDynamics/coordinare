@@ -624,6 +624,9 @@ async def _execute(
     ack_read = ack_write = None
     control_read = control_write = None
     drain = None
+    # The runner's stop line, appended only once the drain has ended: dettmore-resume-012g's rspec sample timed out
+    # mid-run, output already in the pipe landed after the line, and stopped_at_limit no longer saw it last.
+    stop_line = b''
     tail = bytearray()
     head = bytearray()
     total = 0
@@ -731,7 +734,7 @@ async def _execute(
             result.status = "pass" if process.returncode == 0 else "fail"
         except TimeoutError:
             result.status = "indeterminate"
-            tail.extend(("\n" + (COMMAND_CUT_SHORT if cut_short else COMMAND_TIMED_OUT)).encode())
+            stop_line = ("\n" + (COMMAND_CUT_SHORT if cut_short else COMMAND_TIMED_OUT)).encode()
     except (OSError, ValueError) as exc:
         result.status = "fail"
         tail.extend(str(exc).encode())
@@ -746,12 +749,14 @@ async def _execute(
                     await asyncio.wait_for(drain, timeout=0.25)
                 except TimeoutError:
                     result.status = 'indeterminate'
-                    tail.extend(b'\noutput pipe remained open after process-group cleanup')
+                    tail.extend(stop_line + b'\noutput pipe remained open after process-group cleanup')
+                    stop_line = b''
                     # asyncio exposes no public Process.close(); close its transport to
                     # release pipes held by detached descendants before container teardown.
                     transport = getattr(process, '_transport', None)
                     if transport is not None:
                         transport.close()
+        tail.extend(stop_line)
         if sys.platform == 'linux' and process is not None and (
             process.returncode is not None and (process.returncode < 0 or process.returncode == 125)
         ):
