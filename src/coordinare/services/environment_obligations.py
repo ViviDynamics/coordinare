@@ -212,8 +212,9 @@ def _served_when_ran(identifier: str, old: Sequence[str], ran: Sequence[Sequence
 
 def _retirement_errors(manifest: EnvironmentManifest, previous: Sequence[EnvironmentManifest],
                        retired: frozenset[str], fixed: Mapping[str, Mapping[str, Any]],
-                       executed: Sequence[EnvironmentManifest] = ()) -> list[str]:
-    errors: list[str] = []
+                       executed: Sequence[EnvironmentManifest] = ()) -> list[tuple[str, tuple[str, ...]]]:
+    """Each refused retirement's message with the record and criterion ids it names."""
+    errors: list[tuple[str, tuple[str, ...]]] = []
     checks = {check.id: check for check in manifest.checks}
     commands = [*manifest.install, *manifest.checks,
                 *(command for service in manifest.services if service.required
@@ -223,20 +224,24 @@ def _retirement_errors(manifest: EnvironmentManifest, previous: Sequence[Environ
         if record is not None and ({**checks[identifier].model_dump(mode="json"), "required": True, "timeout_seconds": 0}
                                    != {**record, "timeout_seconds": 0}
                                    or checks[identifier].timeout_seconds < record["timeout_seconds"]):
-            errors.append(f"{_id(identifier)} must keep exactly what it ran (only required may become false)")
+            errors.append((f"{_id(identifier)} must keep exactly what it ran (only required may become false)",
+                           (identifier,)))
         if dependents := {command.id for command in commands if command.required and identifier in command.depends_on}:
-            errors.append(f"required {_ids(dependents)} still depend on {_id(identifier)}")
+            errors.append((f"required {_ids(dependents)} still depend on {_id(identifier)}",
+                           (*sorted(dependents), identifier)))
         if any(identifier in ids for ids in manifest.criterion_checks.values()) or any(
                 identifier in requirement.checks for requirement in manifest.requirements):
-            errors.append(f"{_id(identifier)} must leave criterion_checks and every requirement")
+            errors.append((f"{_id(identifier)} must leave criterion_checks and every requirement", (identifier,)))
         current = {requirement.id: requirement for requirement in manifest.requirements}
         for old in previous:
-            errors.extend(f"criterion {_id(criterion)} needs a new required check in place of {_id(identifier)}"
+            errors.extend((f"criterion {_id(criterion)} needs a new required check in place of {_id(identifier)}",
+                           (criterion, identifier))
                           for criterion, ids in old.criterion_checks.items()
                           if identifier in ids and not set(manifest.criterion_checks.get(criterion, [])) - _served_when_ran(
                               identifier, ids, [ran.criterion_checks.get(criterion, []) for ran in executed]
                               if executed else None))
-            errors.extend(f"requirement {_id(requirement.id)} needs a new check in place of {_id(identifier)}"
+            errors.extend((f"requirement {_id(requirement.id)} needs a new check in place of {_id(identifier)}",
+                           (requirement.id, identifier))
                           for requirement in old.requirements
                           if identifier in requirement.checks and (
                               requirement.id not in current
@@ -261,8 +266,10 @@ def validate_retirements(manifest: EnvironmentManifest, previous: Sequence[Envir
     retirement (RETIREMENT_REVIEW)."""
     retired = retired_checks(manifest, retirable)
     if errors := _retirement_errors(manifest, previous, retired, fixed, executed):
-        message = f"a retired check must leave its obligations to new checks: {'; '.join(errors[:16])}"
-        raise EnvironmentDiscoveryError(message, code="obligation_removed")
+        shown = sorted({text for text, _named in errors})[:16]
+        message = f"a retired check must leave its obligations to new checks: {'; '.join(shown)}"
+        raise EnvironmentDiscoveryError(message, code="obligation_removed",
+                                        ids=[identifier for text, named in errors if text in shown for identifier in named])
     return retired
 
 
@@ -421,7 +428,8 @@ def _preserve_criterion_checks(manifest: EnvironmentManifest, previous: Environm
         # with its criteria mapped to a replacement, as every other correction about such a check says.
         if retire := sorted({item for _identifier, missing in shown for item in missing if item in retirable}):
             message += '. ' + retirement_guidance(retire, 'instead of mapping it back, each may be retired')
-        raise EnvironmentDiscoveryError(message, code='obligation_removed')
+        raise EnvironmentDiscoveryError(message, code='obligation_removed', ids=[
+            identifier for criterion, missing in shown for identifier in (criterion, *sorted(missing))])
 
 
 def _released_checks(previous: EnvironmentManifest, released: set[str]) -> set[str]:
@@ -464,16 +472,19 @@ def preserve_obligations(manifest: EnvironmentManifest, previous: EnvironmentMan
             # A check retired with the released criterion it alone served may leave.
             if new is None and aliases.get(old.id) not in current and not (group == "checks" and old.id in retired):
                 message = f"required obligation removed during repair: restore required {group} entry {_id(old.id)}"
-                raise EnvironmentDiscoveryError(message, code="obligation_removed", global_owned=group != "checks")
+                raise EnvironmentDiscoveryError(message, code="obligation_removed", global_owned=group != "checks",
+                                                ids=(old.id,))
             if new is None:
                 continue  # Merged into an identical kept command, which the alias rule already checked.
             if group == "requirements" and (lost := {item for item in old.checks if item not in new.checks
                                                      and aliases.get(item) not in new.checks and item not in retired}):
                 message = f"required obligation coverage removed: requirement {_id(old.id)} must still list checks {_ids(lost)}"
-                raise EnvironmentDiscoveryError(message, code="obligation_removed", global_owned=True)
+                raise EnvironmentDiscoveryError(message, code="obligation_removed", global_owned=True,
+                                                ids=(old.id, *sorted(lost)))
             if group in {"checks", "install"} and old.scope != new.scope:
                 message = f"required obligation scope changed: {group} entry {_id(old.id)} must keep its previous scope"
-                raise EnvironmentDiscoveryError(message, code="obligation_removed", global_owned=group != "checks")
+                raise EnvironmentDiscoveryError(message, code="obligation_removed", global_owned=group != "checks",
+                                                ids=(old.id,))
             if group == "services":
                 for phase in ("init", "start", "health", "stop"):
                     before, after = getattr(old, phase), getattr(new, phase)
@@ -485,7 +496,8 @@ def preserve_obligations(manifest: EnvironmentManifest, previous: EnvironmentMan
                     ):
                         message = (f"required service obligation changed: service {_id(old.id)} must keep its required "
                                    f"{phase} command {_id(before.id)} with its previous scope")
-                        raise EnvironmentDiscoveryError(message, code="obligation_removed", global_owned=True)
+                        raise EnvironmentDiscoveryError(message, code="obligation_removed", global_owned=True,
+                                                        ids=(old.id, before.id))
 
 
 REPAIR_OUTSIDE_CLOSURE = "repair_outside_closure"

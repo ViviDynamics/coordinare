@@ -1041,12 +1041,17 @@ def _safe_id(identifier: str) -> str:
     return identifier if SAFE_ID.fullmatch(identifier) else '(unnamed)'
 
 
-def raise_obligations(problems: Sequence[tuple[str, bool]]) -> None:
+# One lost obligation: its message, whether only the global author can restore it, and the record ids it names.
+_Problem = tuple[str, bool, tuple[str, ...]]
+
+
+def raise_obligations(problems: Sequence[_Problem]) -> None:
     """One obligation_removed refusal naming every problem; global_owned when any is the global author's."""
     if problems:
-        message = "; ".join(dict.fromkeys(text for text, _owned in problems))
+        message = "; ".join(dict.fromkeys(text for text, _owned, _ids in problems))
         raise EnvironmentDiscoveryError(message, code="obligation_removed",
-                                        global_owned=any(owned for _text, owned in problems))
+                                        global_owned=any(owned for _text, owned, _ids in problems),
+                                        ids=[identifier for _text, _owned, ids in problems for identifier in ids])
 
 
 @dataclass
@@ -1073,22 +1078,22 @@ class _ObligationLedger:
             result[command.id] = command
         return result
 
-    def _check(self, old: Command, new: Command | None, problems: list[tuple[str, bool]]) -> None:
+    def _check(self, old: Command, new: Command | None, problems: list[_Problem]) -> None:
         demoted = old.required and new is not None and not new.required and new.id not in self.retirable
         if new is not None and (new.id != old.id or new.scope != old.scope or demoted):
             problems.append((f"required obligation scope or status changed during schema correction: {_safe_id(old.id)}",
-                             False))
+                             False, (old.id,)))
 
     def record(self, data: dict[str, Any]) -> None:
         """Every lost obligation in one refusal. nare-native-045's full-repair author was told one per correction (a
         requirement's lost links, then the next requirement's) and spent seven of its corrections that way."""
-        problems: list[tuple[str, bool]] = []
+        problems: list[_Problem] = []
         installation = self._commands(data.get("install"))
         # Every missing install at once: nare-native-015's repair author was told one at a time, restored that one and
         # dropped another, and spent all eight schema corrections on four installs.
         if removed := [key for key in self.install if key not in installation]:
             problems.append((f"required installation obligation removed: {', '.join(_safe_id(key) for key in removed)}",
-                             False))
+                             False, tuple(removed)))
         for key, previous in self.install.items():
             self._check(previous, installation.get(key), problems)
         self.install.update({key: item for key, item in installation.items() if item.required})
@@ -1108,7 +1113,7 @@ class _ObligationLedger:
                     # Requirements are the global author's: a named group check must not send it to that group.
                     problems.append((f"required obligation coverage changed during schema correction: requirement "
                                      f"{_safe_id(requirement.id)} must keep checks {', '.join(sorted(map(_safe_id, missing)))}",
-                                     True))
+                                     True, (requirement.id, *sorted(missing))))
                     continue
                 self.coverage[requirement.id] = set(requirement.checks)
         for service in data.get("services", []) if isinstance(data.get("services"), list) else []:
@@ -1121,7 +1126,7 @@ class _ObligationLedger:
                 self._check(previous, current.get(phase), problems)
                 if phase not in current and service.get(phase) is None:
                     problems.append((f"required lifecycle obligation removed during schema correction: "
-                                     f"{_safe_id(service_id)} {phase}", False))
+                                     f"{_safe_id(service_id)} {phase}", False, (service_id,)))
             if service.get("required", True) is True:
                 self.lifecycle.setdefault(service_id, {}).update(current)
         raise_obligations(problems)
@@ -1213,13 +1218,13 @@ class _CandidateValidator:
         # An id that reuses a scope criterion id can never be admitted, so it never becomes a retained obligation:
         # the author must be able to rename it.
         lockable = _without_criterion_ids(data, self.construction)
-        problems: list[tuple[str, bool]] = []
+        problems: list[_Problem] = []
         try:
             self.obligation_ledger.record(lockable)
         except EnvironmentDiscoveryError as exc:
             if exc.code != "obligation_removed":
                 raise
-            problems.append((str(exc), exc.global_owned))
+            problems.append((str(exc), exc.global_owned, exc.ids))
         for group, previous in self.required_ids.items():
             entries = lockable.get(group, [])
             current = {item["id"] for item in entries if isinstance(item, dict) and isinstance(item.get("id"), str)
@@ -1230,7 +1235,8 @@ class _CandidateValidator:
             if not previous <= current | kept:
                 removed = previous - current - kept
                 problems.append((f"required obligation removed during repair: {', '.join(sorted(removed))}"
-                                 + (self._retire_instead(removed) if group == "checks" else ""), False))
+                                 + (self._retire_instead(removed) if group == "checks" else ""), False,
+                                 tuple(sorted(removed))))
             previous.update(current)
         raise_obligations(problems)
         self.endpoints = {endpoint['guest_port']: endpoint for endpoint in lockable.get('runtime_endpoints') or []
@@ -1990,7 +1996,55 @@ def _delta_merge_rejected(budget: AttemptBudget, exc: Exception) -> EnvironmentD
 
 
 # What a merge error may contribute to a hold's detail: its code and these id lists. Never guidance or rendered input.
-_DETAIL_ID_KEYS = ('pairs', 'missing', 'unusable', 'unexpected', 'unknown')
+_DETAIL_ID_KEYS = ('ids', 'pairs', 'missing', 'unusable', 'unexpected', 'unknown', 'unavailable', 'keep', 'command_id',
+                   'command_ids', 'criterion')
+# At most this many ids per list or mapping in a hold's detail, before the whole detail's own bound.
+_DETAIL_ITEMS = 16
+
+
+def _detail_ids(value: Any) -> Any:
+    """Only id-shaped values, at most _DETAIL_ITEMS in each list or mapping; anything else is dropped, never echoed."""
+    if isinstance(value, str):
+        return value if SAFE_ID.fullmatch(value) else None
+    if isinstance(value, Mapping):
+        found = {key: ids for key, item in value.items()
+                 if isinstance(key, str) and SAFE_ID.fullmatch(key) and (ids := _detail_ids(item))}
+        return dict(list(found.items())[:_DETAIL_ITEMS]) or None
+    if isinstance(value, (list, tuple)):
+        return [ids for item in value if (ids := _detail_ids(item))][:_DETAIL_ITEMS] or None
+    return None
+
+
+def _error_ids(error: Mapping[str, Any]) -> dict[str, Any]:
+    """An error's id lists, and the criterion a check group's mapping error locates (criterion_mapping_invalid names
+    no check when the criterion maps none)."""
+    location = error.get('location')
+    if isinstance(location, list) and 'criterion_checks' in location[:-1] and 'criterion' not in error:
+        error = {**error, 'criterion': location[location.index('criterion_checks') + 1]}
+    return {key: ids for key in _DETAIL_ID_KEYS if (ids := _detail_ids(error.get(key)))}
+
+
+def _raised_errors(errors: Sequence[Mapping[str, Any]], exc: Exception | None) -> list[dict[str, Any]]:
+    """The errors with what the raised refusal names in structured fields: its ids on the first entry for its code
+    that names none, then the structured errors and further feedback it carries.
+
+    Dettmore resume-012c and 012d held on executable_merge_invalid with error_detail obligation_removed alone: the
+    merge's error holds the refusal's prose for the author, so the removed record ids were in no structured field."""
+    shown = [dict(error) for error in errors]
+    if not isinstance(exc, EnvironmentDiscoveryError):
+        return shown
+    structured = getattr(exc, 'errors', None)
+    raised = [*([{'code': exc.code, 'ids': list(exc.ids)}] if exc.ids else []),
+              *(structured if isinstance(structured, list) else []), *exc.extra_feedback]
+    for error in raised:
+        if not isinstance(error, Mapping) or not (ids := _error_ids(error)):
+            continue
+        target = next((item for item in shown if item.get('code') == error.get('code') and not _error_ids(item)), None)
+        if target is None:
+            shown.append({'code': error.get('code'), **ids})
+        else:
+            target.update(ids)
+    return shown
 
 
 def merge_detail(errors: Sequence[Mapping[str, Any]], exc: Exception | None = None, limit: int = 500) -> str:
@@ -2000,10 +2054,10 @@ def merge_detail(errors: Sequence[Mapping[str, Any]], exc: Exception | None = No
     was lost when the full repair took over, so neither said which checks blocked the merge.
     """
     parts: list[str] = []
-    for error in errors:
-        ids = {key: error[key] for key in _DETAIL_ID_KEYS if error.get(key)}
+    for error in _raised_errors(errors, exc):
+        ids = _error_ids(error)
         parts.append(f"{error.get('code')}" + (f" {_json(ids)}" if ids else ''))
-    if isinstance(exc, EnvironmentDiscoveryError) and exc.code == 'obligation_removed':
+    if isinstance(exc, EnvironmentDiscoveryError) and exc.code == 'obligation_removed' and not exc.ids:
         # Daemon-composed, naming only id-shaped values (see the attempt's own obligation_removed handling).
         parts.append(str(exc))
     text = '; '.join(parts)
@@ -2497,6 +2551,8 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
     # them (nare-native-038 spent every merge round on one pair c00 was forbidden to change).
     seen: set[str] = set()
     errors: list[dict[str, Any]] = []
+    # The last round's refusal, whose structured ids the hold's detail names beside its errors.
+    failure: Exception | None = None
     for _ in range(MERGE_ROUNDS):
         if global_data is None:
             global_data, parts = await _author_round(build, attempt, validate)
@@ -2520,6 +2576,7 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
             restore_execution_commands(merged, budget.executed_manifests, budget.retirable_checks)
             validate(merged)
         except (EnvironmentDiscoveryError, ValidationError) as exc:
+            failure = exc
             promoted = _promoted_sources(folded, global_data)
             # A group check its author may not change: one an execution ran, or one it was told to keep.
             pinned = executed | build.pinned_checks(group for group, _part in parts.values())
@@ -2560,7 +2617,7 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
                                         if not any(owns(group.prefix, check['id']) for group in build.groups)]}
         return merged
     message = 'divided executable proposal could not be merged'
-    raise EnvironmentDiscoveryError(message, code='executable_merge_invalid', detail=merge_detail(errors))
+    raise EnvironmentDiscoveryError(message, code='executable_merge_invalid', detail=merge_detail(errors, failure))
 
 
 def _drop_answered_merge_errors(feedback: Mapping[str, Any], errors: list[dict[str, Any]],
@@ -2594,7 +2651,8 @@ def _unrepeated(seen: set[str], errors: list[dict[str, Any]], redo: list[CheckGr
     if key in seen:
         if not redo:
             message = 'divided executable proposal repeated the same merge errors after the global author revised it'
-            raise EnvironmentDiscoveryError(message, code='executable_merge_invalid', detail=merge_detail(errors)) from exc
+            raise EnvironmentDiscoveryError(message, code='executable_merge_invalid',
+                                            detail=merge_detail(errors, exc)) from exc
         redo = []
     seen.add(key)
     return redo
