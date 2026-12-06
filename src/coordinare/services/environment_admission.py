@@ -257,6 +257,19 @@ NESTED_RESPONSES_GUIDANCE = nested_responses_guidance('scope')
 SOURCE_PATH_GUIDANCE = (
     'Each source must be one exact repository-relative file path that you inspected: no directories, ./ prefixes, '
     'trailing slashes, URLs or annotations.')
+def _value_guidance(location: Sequence[object]) -> str | None:
+    """The rule an otherwise unexplained invalid_contract_value at ``location`` broke, where one field has a known set."""
+    if "sources" in location:
+        return SOURCE_PATH_GUIDANCE
+    return ENV_GUIDANCE if list(location[-1:]) == ["env"] else None
+
+
+# Dettmore resume-012j: an activation env setting BASH_ENV was refused as activation.env invalid_contract_value,
+# naming no rule; the author had to guess which of some sixty keys it had broken.
+ENV_GUIDANCE = (
+    'Every env key must be a shell variable name. BASH_ENV, ENV and COORDINARE_ENV_* are reserved for trusted '
+    'orchestration: never set them. References between keys must not form a cycle, and an activation key may '
+    'reference itself only as exactly ${NAME}. Remove the offending key or value rather than renaming it.')
 
 
 def _revision_limit(error: Mapping[str, Any], location: list[Any]) -> dict[str, Any] | None:
@@ -521,8 +534,8 @@ def _validation_feedback(exc: ValidationError) -> list[dict[str, Any]]:
         if code in scope_locations:
             location = [scope_locations[code]]
         detail: dict[str, Any] = {"location": location, "code": code, **(_revision_limit(error, location) or {})}
-        if code == "invalid_contract_value" and "sources" in location and "guidance" not in detail:
-            detail["guidance"] = SOURCE_PATH_GUIDANCE
+        if code == "invalid_contract_value" and "guidance" not in detail and (guidance := _value_guidance(location)):
+            detail["guidance"] = guidance
         if code == "finding_citations_invalid" or (code == "too_short" and location[-1:] == ["sources"]):
             detail["guidance"] = ("Supply a nonempty list of unique exact inspected file paths as source citations. "
                 "Even an open finding response needs supporting source evidence. "
