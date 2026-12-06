@@ -16,6 +16,13 @@ the definition, the reads it rests on, the shard plan, both listing triages, the
 authored shard ids. Nothing after authoring travels (no verdict, reviewer reads, reviewed-criteria record, finding
 ledger or saved agent session), so the new attempt reviews it from round 1 exactly as a freshly authored scope, and
 an authored seed that no longer matches its source refuses instead of quietly authoring again.
+
+A debug resume's execution repairs adopt the source run's accepted scope as it stands, with no fresh review
+(maintainer ruling 2026-12-06, issue 376): Dettmore resume-012e spent its first repair generation re-reviewing a scope
+the source run had accepted, the review did not converge, and the early stop held the run before any repair executed.
+A debug resume is never gate evidence, so nothing depends on that review. The adopted contract is the source journal's
+accepted one, unchanged; its commit, inventory, protocol and the contract the resumed manifest was accepted against
+must all match, or the adoption refuses. Reviewed resumes, --reuse-scope-from and fresh runs keep their reviews.
 """
 from __future__ import annotations
 
@@ -51,9 +58,17 @@ AUTHORING_STATE = ('plan_digest', 'triage', 'operations', 'authored')
 # A definition exists only once authoring finished: the sharded path sets it after consolidation.
 AUTHORED_PHASES = frozenset({'review', 'investigation', 'revision', 'accepted'})
 
+# An archived entry a debug resume prepared from its source run's accepted scope, adopted without review.
+UNREVIEWED_SEED = 'unreviewed_scope_seed'
+UNREVIEWED_MODE = 'adopted_unreviewed'
+
 
 def _refuse_seed(message: str, code: str) -> NoReturn:
     raise EnvironmentDiscoveryError('authored scope refused: ' + message, code=code, detail=message)
+
+
+def _refuse_adoption(message: str, code: str) -> NoReturn:
+    raise EnvironmentDiscoveryError('scope adoption refused: ' + message, code=code, detail=message)
 
 
 def inventory_digest(paths: Sequence[str]) -> str:
@@ -106,6 +121,9 @@ def adopt_reused_scope(budget: AttemptBudget, *, commit: str, paths: Sequence[st
     seed, budget.scope_reuse = budget.scope_reuse, None
     if seed is None or budget.scope_definition is not None or budget.scope_phase != 'initial':
         return False
+    if isinstance(seed, dict) and seed.get(UNREVIEWED_MODE):
+        _adopt_unreviewed(budget, seed, commit=commit, paths=paths)
+        return True
     try:
         definition = ScopeDefinition.model_validate(seed['definition'])
     except (KeyError, TypeError, ValidationError):
@@ -123,6 +141,74 @@ def adopt_reused_scope(budget: AttemptBudget, *, commit: str, paths: Sequence[st
     budget.scope_reused_from = dict(seed.get('from') or {})
     return True
 
+
+
+def _adopt_unreviewed(budget: AttemptBudget, seed: Mapping[str, Any], *, commit: str, paths: Sequence[str]) -> None:
+    """Make a debug resume's source scope this attempt's accepted scope, unchanged and unreviewed.
+
+    The contract becomes the accepted scope exactly as a review would have left it (definition, finding ledger,
+    responses and accepting assessment), so the resumed-contract path re-reads every input it rests on before the
+    repair uses it. A contract that no longer matches the source refuses: the run never falls back to a review.
+    """
+    try:
+        contract = ScopeContract.model_validate(seed['contract'])
+    except (KeyError, TypeError, ValidationError):
+        _refuse_adoption('the source run\'s accepted scope contract is invalid', 'scope_adoption_unavailable')
+    definition, record = contract.definition, contract.source_assessment
+    if (not contract.current or record is None or record.assessment.verdict != 'accept'
+            or contract.digest() != (seed.get('from') or {}).get('contract_digest')):
+        _refuse_adoption('the source run\'s scope contract is not its accepted one', 'scope_adoption_unavailable')
+    if definition.source_commit != commit or definition.inventory_digest != inventory_digest(paths):
+        _refuse_adoption('the source commit or inventory differs from the one the scope was accepted on',
+                         'scope_adoption_mismatch')
+    inputs = contract.all_inputs
+    if any(budget.scope_inputs.get(path, digest) != digest for path, digest in inputs.items()):
+        _refuse_adoption('a source read differs from the one the scope was accepted on', 'scope_adoption_mismatch')
+    budget.scope_inputs = {**inputs, **budget.scope_inputs}
+    budget.scope_definition = definition
+    budget.scope_findings = contract.finding_ledger
+    budget.scope_responses = [item.model_dump(mode='json') for item in contract.finding_responses]
+    budget.scope_assessment = record
+    budget.scope_shards = None
+    budget.scope_contract = contract
+    budget.scope_phase = 'accepted'
+    budget.scope_revision_base_digest = None
+    budget.scope_reused_from = dict(seed.get('from') or {})
+
+
+def unreviewed_scope(journal: Any, commit: str, *, provenance: Mapping[str, Any],
+                     contract_digest: str | None) -> dict[str, Any]:
+    """A debug resume's source scope, adopted by its repair generations without review; refuses one that is not the
+    accepted scope the resumed manifest was accepted against, or that was accepted on another commit or protocol."""
+    if not isinstance(journal, dict):
+        _refuse_adoption('the source journal is not an attempt record', 'scope_adoption_unavailable')
+    if journal.get('source_commit') != commit:
+        _refuse_adoption('the source commit differs', 'scope_adoption_mismatch')
+    if (journal.get('scope_author_protocol') != SCOPE_AUTHOR_PROTOCOL
+            or journal.get('scope_policy_version', SCOPE_POLICY_VERSION) != SCOPE_POLICY_VERSION
+            or journal.get('scope_rules', 1) != SCOPE_RULES):
+        _refuse_adoption('the scope was accepted under another protocol, policy or rules', 'scope_adoption_mismatch')
+    try:
+        contract = ScopeContract.model_validate(journal.get('scope_contract'))
+    except ValidationError:
+        _refuse_adoption('the source run has no accepted scope contract', 'scope_adoption_unavailable')
+    record = contract.source_assessment
+    if (journal.get('scope_phase') != 'accepted' or not contract.current or record is None
+            or record.assessment.verdict != 'accept' or record.scope_digest != contract.definition.digest()):
+        _refuse_adoption('the source run\'s scope was not accepted', 'scope_adoption_unavailable')
+    if contract.definition.source_commit != commit:
+        _refuse_adoption('the accepted scope was defined on another commit', 'scope_adoption_mismatch')
+    inputs = journal.get('scope_inputs')
+    if not isinstance(inputs, dict) or any(inputs.get(path) != digest for path, digest in contract.all_inputs.items()):
+        _refuse_adoption('the accepted scope differs from the reads the source run recorded', 'scope_adoption_mismatch')
+    if contract_digest is not None and contract.digest() != contract_digest:
+        _refuse_adoption('the accepted scope differs from the one the resumed manifest was accepted against',
+                         'scope_adoption_mismatch')
+    source = {'mode': UNREVIEWED_MODE, 'scope_adopted_unreviewed': True, **provenance,
+              'started_at': journal.get('started_at'), 'contract_digest': contract.digest(),
+              'definition_digest': contract.definition.digest(), 'inventory_digest': contract.definition.inventory_digest,
+              'review_sequence': record.review_sequence, 'source_seeded_from': journal.get('scope_reused_from')}
+    return {'contract': json.loads(contract.model_dump_json()), UNREVIEWED_MODE: True, 'from': source}
 
 
 def authored_scope(journal: Any, commit: str, *, provenance: Mapping[str, Any]) -> dict[str, Any]:
@@ -182,10 +268,17 @@ def load_authored_scope(run_dir: Path, repository: str, commit: str) -> dict[str
 
 
 def scope_seed(archive: Sequence[Any], commit: str) -> dict[str, Any] | None:
-    """An operator's authored seed for this commit when one was archived; otherwise the newest accepted scope."""
+    """An operator's authored seed for this commit, or a debug resume's unreviewed adoption, when one was archived;
+    otherwise the newest accepted scope."""
     for data in reversed(archive):
-        seed = data.get(AUTHORED_SEED) if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            continue
+        seed = data.get(AUTHORED_SEED)
         if isinstance(seed, dict) and (seed.get('definition') or {}).get('source_commit') == commit:
+            return dict(json.loads(json.dumps(seed)))
+        seed = data.get(UNREVIEWED_SEED)
+        # Offered whatever its commit: adoption refuses a mismatch rather than quietly reviewing or authoring.
+        if isinstance(seed, dict):
             return dict(json.loads(json.dumps(seed)))
     return reusable_scope(archive, commit)
 

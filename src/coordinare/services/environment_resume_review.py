@@ -79,7 +79,11 @@ from coordinare.services.environment_discovery import (
 )
 from coordinare.services.environment_probes import select_current_probe_reports
 from coordinare.services.environment_repair_triage import admission_closure
-from coordinare.services.environment_scope_reuse import adopt_reused_scope, without_reused_reviews
+from coordinare.services.environment_scope_reuse import (
+    UNREVIEWED_MODE,
+    adopt_reused_scope,
+    without_reused_reviews,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Mapping, Sequence
@@ -257,6 +261,10 @@ def _require_reused_scope(budget: AttemptBudget, saved: EnvironmentManifest, *, 
                           paths: Sequence[str]) -> str:
     """The source run's accepted scope, offered for a fresh review; its definition digest. Never authored here."""
     if budget.scope_reuse is not None:
+        if budget.scope_reuse.get(UNREVIEWED_MODE):
+            # Only a debug resume adopts a scope unreviewed; a reviewed resume's scope always meets a fresh review.
+            message = 'a reviewed resume cannot adopt a scope without review'
+            raise _held(message, 'unreviewed scope', code='resume_scope_unavailable')
         # Unconsumed, so not yet reviewed in this attempt: no earlier part review may stand for this run's.
         budget.scope_reuse = without_reused_reviews(budget.scope_reuse)
     adopt_reused_scope(budget, commit=commit, paths=paths)
