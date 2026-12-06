@@ -4,8 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
-from nare import make_transport
-
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
 from coordinare.services.model_output_cap import CAPPED_EFFORTS, phase_output_cap
 
@@ -39,6 +37,9 @@ class AgentModelConfig:
         return replace(self, max_tokens=cap)
 
     def transport(self, instructions: str) -> Transport:
+        # Imported here: nare loads the whole agent runtime, which the daemon does not need to read its configuration
+        # at start (the daemon cold-start benchmark, issue 376).
+        from nare import make_transport  # noqa: PLC0415, RUF100
 
         return make_transport(self.provider, model=self.model, base_url=self.base_url,
                               api_key=self.api_key, max_tokens=self.max_tokens,
