@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import contextlib
 import functools
+import hashlib
 import inspect
 import json
 import os
@@ -86,7 +87,12 @@ from coordinare.services.environment_runtime import (
     runtime_verifier_options,
 )
 from coordinare.services.environment_runtime_evidence import require_runtime_target
-from coordinare.services.environment_scope_reuse import AUTHORED_SEED, load_authored_scope
+from coordinare.services.environment_scope_reuse import (
+    AUTHORED_SEED,
+    UNREVIEWED_SEED,
+    load_authored_scope,
+    unreviewed_scope,
+)
 from coordinare.services.run_transcript import TranscriptCollector
 
 if TYPE_CHECKING:
@@ -1010,6 +1016,21 @@ def _never_ready(result: dict[str, Any]) -> None:
         result.update(status="resume_ready", resume_passed=True, ready_at_validation=False)
 
 
+def _unreviewed_adoption(resume: ResumeSource, journal: dict[str, Any], commit: str,
+                         ) -> tuple[dict[str, Any] | None, EnvironmentDiscoveryError | None]:
+    """A debug resume's source scope for its repair generations to adopt unreviewed, or why it is refused."""
+    try:
+        raw = (resume.source_dir / resume.repo / "environment-attempt.json").read_bytes()
+        return unreviewed_scope(journal, commit, contract_digest=resume.manifest.scope_contract_digest, provenance={
+            "source_run": resume.source_dir.name, "source_attempt": resume.attempt,
+            "journal_digest": hashlib.sha256(raw).hexdigest()}), None
+    except OSError:
+        return None, EnvironmentDiscoveryError("scope adoption refused: the source journal is unreadable",
+                                               code="scope_adoption_unavailable")
+    except EnvironmentDiscoveryError as exc:
+        return None, exc
+
+
 async def _adopt_resumed(service: EnvCacheService, snapshot: Snapshot, cache: EnvCacheState, resume: ResumeSource, *,
                          output: Path, result: dict[str, Any]) -> None:
     """Generation 0 of a resumed run: adopt the saved accepted contract, rebound to this run's target."""
@@ -1120,11 +1141,18 @@ async def validate_repository(
         if seed is not None:
             # begin_attempt offers it to the new attempt in place of an archived accepted scope.
             cache.environment_attempt_archive = [{AUTHORED_SEED: seed}]
+    adoption: dict[str, Any] | None = None
+    adoption_refusal: EnvironmentDiscoveryError | None = None
     if (resume is not None and (reviewed or profile.max_execution_repairs)
             and (journal := archived_attempt(resume)) is not None):
-        # As with --reuse-scope-from, the source run's accepted scope is offered for a fresh review: a reviewed
-        # resume's, and that of a repair a raised repair budget runs through the normal path.
-        cache.environment_attempt_archive = [journal]
+        if reviewed:
+            # As with --reuse-scope-from, the source run's accepted scope is offered for a fresh review.
+            cache.environment_attempt_archive = [journal]
+        else:
+            # A debug resume's repairs adopt it as it stands, unreviewed (maintainer ruling 2026-12-06).
+            adoption, adoption_refusal = _unreviewed_adoption(resume, journal, snapshot.commit)
+            if adoption is not None:
+                cache.environment_attempt_archive = [{UNREVIEWED_SEED: adoption}]
     settings = EnvCacheConfig(
         manifest_phase_timeout_seconds=profile.phase_timeout,
         manifest_max_schema_repairs=profile.max_schema_repairs,
@@ -1184,6 +1212,9 @@ async def validate_repository(
     if seed is not None:
         # Gate eligibility is unchanged (the scope still meets a full fresh review here), but the reuse is stated.
         result.update(scope_authoring_reused=True, seeded_from=seed["from"])
+    if adoption is not None:
+        # Never gate evidence (a debug resume); whether a repair generation adopted it is settled at the end.
+        result.update(scope_adopted_unreviewed=False, scope_adopted_from=adoption["from"])
     if profile.resume_from is not None:
         # Not gate evidence unless a reviewed resume's fresh review accepts the rebound contract in this run.
         result.update(gate_eligible=False, mode=RESUME_MODES.get(profile.resume_mode, "resume_debug"),
@@ -1296,6 +1327,8 @@ async def validate_repository(
             raise EnvironmentDiscoveryError("resume refused: " + resume_refusal, code="resume_refused")
         if seed_refusal is not None:
             raise seed_refusal
+        if adoption_refusal is not None:
+            raise adoption_refusal
         await snapshot.verify()
         # One generation per execution repair the daemon's budget allows, plus the first; the journal's status ends it.
         # Dettmore e2e-47 stopped after a fixed three with one configured repair unused.
@@ -1405,6 +1438,9 @@ async def validate_repository(
         if isinstance(cache.environment_attempt, dict):
             if seed is not None:
                 result["seeded_scope_adopted"] = cache.environment_attempt.get("scope_reused_from") == seed["from"]
+            if adoption is not None:
+                result["scope_adopted_unreviewed"] = (
+                    cache.environment_attempt.get("scope_reused_from") == adoption["from"])
             diagnostics = cache.environment_attempt.get("diagnostics", {})
             result["diagnostics"] = diagnostics
             if (result["stage"] in {"discovery", "repair_discovery", "resume", "resume_review"}
