@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from coordinare_service_inference.environment.models import (
     Activation,
+    CheckResult,
     Command,
     EnvironmentManifest,
     Requirement,
@@ -16,8 +17,11 @@ from coordinare_service_inference.environment.models import (
     VerificationReport,
     content_key,
 )
-from coordinare_service_inference.environment.runner import stopped_at_limit
-from coordinare_service_inference.environment.static_rules import activation_path_sources
+from coordinare_service_inference.environment.runner import COMMAND_CUT_SHORT, stopped_at_limit
+from coordinare_service_inference.environment.static_rules import (
+    CHECK_TIMEOUT_CEILING,
+    activation_path_sources,
+)
 from pydantic import ValidationError
 
 from coordinare.services.environment_admission import retirement_guidance
@@ -162,27 +166,45 @@ def fixed_commands(manifests: Sequence[EnvironmentManifest]) -> dict[str, dict[s
 # repair could correct them, and the attempt spent its remaining coverage revisions until it held. A check that failed
 # and never passed may be retired: kept exactly as it ran but no longer required, its criteria and requirements served
 # by new checks the independent review judges. A check that ever passed stays fixed.
+# Maintainer ruling 2026-12-06 (Dettmore resume-012j): a required check the runner stopped at the check ceiling is
+# retirable exactly like a failed one. c00-rspec-sample ran its seeds spec to the 900 s ceiling; executed, it was fixed,
+# it could not be lengthened past the ceiling and, never having failed, it could not be retired, so F0018's smaller
+# sample had no legal form and the check would only time out again.
 RETIRE_FAILED_CHECK = (
-    'A check in retirable_check_ids failed in an execution and never passed. When its failure output shows the check '
-    'itself is wrong (not the environment), retire it: keep it exactly as it ran but set required to false, remove it '
-    'from criterion_checks and from every requirement, map each of its criteria and requirements to a new required '
-    'check with a new id that verifies the same obligation and is no weaker, and make no required command depend on '
-    'it. Never retire a check the environment failed: repair installation, activation or a service instead.')
+    f'A check in retirable_check_ids failed in an execution, or the runner stopped it at the '
+    f'{int(CHECK_TIMEOUT_CEILING)} second check ceiling, and it never passed. When its failure output shows the check '
+    'itself is wrong (not the environment), or that it is too large a sample to finish within the ceiling, retire it: '
+    'keep it exactly as it ran but set required to false, remove it from criterion_checks and from every requirement, '
+    'map each of its criteria and requirements to a new required check with a new id that verifies the same obligation '
+    'and is no weaker (for a check stopped at the ceiling, a smaller sample through the same runner with timeout_seconds '
+    f'at most {int(CHECK_TIMEOUT_CEILING)}), and make no required command depend on it. Never retire a check the '
+    'environment failed: repair installation, activation or a service instead.')
 RETIREMENT_REVIEW = (
     'A retired check (a check in retirable_check_ids the candidate keeps with required false) is a blocking finding '
-    'unless its failure_output shows the check itself was wrong rather than the environment, and the new checks now '
-    'mapped to its criteria verify the same obligation and are no weaker.')
+    'unless its failure_output shows the check itself was wrong rather than the environment, or that the runner stopped '
+    f'it at the {int(CHECK_TIMEOUT_CEILING)} second check ceiling and its replacement runs a smaller sample of the same '
+    'obligation, and the new checks now mapped to its criteria verify the same obligation and are no weaker.')
+
+
+def stopped_at_ceiling(result: CheckResult, check: Command) -> bool:
+    """A required check the runner stopped at its own timeout when that timeout is the check ceiling (maintainer ruling
+    2026-12-06): retirable like a failed check. A shorter timeout can be lengthened instead, and a check cut short by
+    the session deadline, or left indeterminate any other way, says nothing about the check itself."""
+    return (result.required and check.timeout_seconds >= CHECK_TIMEOUT_CEILING and stopped_at_limit(result)
+            and not (result.output or '').rstrip().endswith(COMMAND_CUT_SHORT))
 
 
 def retirable_check_ids(history: object, *, source_commit: str) -> frozenset[str]:
-    """Required checks that failed after running in some execution and passed in none: only these may be retired."""
+    """Required checks that failed after running, or that the runner stopped at the check ceiling (stopped_at_ceiling),
+    in some execution and passed in none: only these may be retired. Every rule that judges a retirement reads this
+    set (the budget's retirable_checks)."""
     failed: set[str] = set()
     passed: set[str] = set()
     try:
         for entry in _bounded_history(history):
             if _executed_manifest(entry, source_commit) is None:
                 continue
-            checks = {check.id for check in EnvironmentManifest.model_validate(entry["manifest"]).checks}
+            checks = {check.id: check for check in EnvironmentManifest.model_validate(entry["manifest"]).checks}
             data = dict(entry["report"])
             data.pop("passed", None)
             for result in VerificationReport.model_validate(data).results:
@@ -190,8 +212,9 @@ def retirable_check_ids(history: object, *, source_commit: str) -> frozenset[str
                     continue
                 if result.status == "pass":
                     passed.add(result.id)
-                elif result.required and result.status == "fail" and (
-                        result.exit_code is not None or result.duration_seconds > 0):
+                elif (result.required and result.status == "fail" and (
+                        result.exit_code is not None or result.duration_seconds > 0)) or stopped_at_ceiling(
+                        result, checks[result.id]):
                     failed.add(result.id)
     except (KeyError, TypeError, ValueError):
         message = "execution history is malformed or unbound"
@@ -736,8 +759,9 @@ def refuse_unrepaired_roots(before: RecordSet, after: RecordSet, triage: RepairT
     if unchanged:
         parts.append(f"repair leaves failed commands exactly as they ran, and nothing they rely on changed: "
                      f"{_ids(unchanged)}. Each would fail the same way again: change it, or what it relies on, to "
-                     "address its failure in the execution feedback (a timeout that expired may only be increased; a "
-                     "failed check is retired and replaced by rewriting it).")
+                     "address its failure in the execution feedback (a timeout that expired may only be increased, up to "
+                     f"the {int(CHECK_TIMEOUT_CEILING)} second check ceiling; a failed check, or one stopped at that "
+                     "ceiling, is retired and replaced by rewriting it).")
     if repeated:
         parts.append(_repeated_message(repeated))
     if parts:

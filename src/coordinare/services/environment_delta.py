@@ -381,7 +381,8 @@ class DeltaPlan:
     triage: RepairTriage
     # Commands an earlier execution fixed (fixed_command_ids): a closure record among them keeps all but its timeout.
     fixed: frozenset[str] = frozenset()
-    # Checks that failed in an execution and never passed (budget.retirable_checks): one may be retired and replaced.
+    # Checks that failed in an execution, or stopped at the check ceiling, and never passed (budget.retirable_checks):
+    # one may be retired and replaced.
     retirable: frozenset[str] = frozenset()
     # Frozen records an author changed or dropped that restore_frozen put back, for review to see (nare-native-045: a
     # revision's rewrite of c-guards, outside the closure, was undone silently and review read it as unanswered).
