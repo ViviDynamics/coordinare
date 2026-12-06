@@ -10,6 +10,9 @@ models:
     effort: high
     structured_output: json_schema
     cache_breakpoints: true
+    # Resend a request that fails transiently (timeout, 429, 502, 503, 504, 529).
+    request_retries: 2
+    request_retry_seconds: 60
 context:
   enabled: true
   line_counts: true
@@ -19,7 +22,7 @@ findings:
 github:
   post_mode: comment
   paths:
-    exclude: [package-lock.json, yarn.lock, pnpm-lock.yaml, Gemfile.lock, poetry.lock, uv.lock, Cargo.lock, go.sum, "**/vendor/**", "**/node_modules/**", "*.min.js", "*.min.css", "*.snap"]
+    exclude: [package-lock.json, yarn.lock, pnpm-lock.yaml, Gemfile.lock, poetry.lock, uv.lock, Cargo.lock, go.sum, "**/vendor/**", "**/node_modules/**", "*.min.js", "*.min.css", "*.snap", "*.generated.*"]
 budgets:
   per_persona_tokens: 300000
   review_max_tokens: 1200000
