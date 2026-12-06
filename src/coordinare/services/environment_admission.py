@@ -379,13 +379,16 @@ def _graph_id(identifier: str) -> str:
 
 def retirement_guidance(retire: Sequence[str], instead: str) -> str:
     """How to retire checks that failed in an execution and never passed, naming only their ids (maintainer ruling
-    2026-11-29: such a check may be retired and replaced). ``instead`` says what the retirement replaces, such as
+    2026-11-29: such a check may be retired and replaced; ruling 2026-12-06: so may one the runner stopped at the check
+    ceiling). ``instead`` says what the retirement replaces, such as
     removing the check. One wording for every correction that offers a retirement: the candidate's lock, the global
     author's own phase and the criterion coverage rule."""
     names = ', '.join(_graph_id(identifier) for identifier in retire)
     return (f"{names} failed in an execution and never passed, so {instead}: keep it in checks exactly as it ran with "
             f"required false, and add a new required check under a new id (such as {_graph_id(retire[0] + '-r1')}) that "
-            "takes its place in criterion_checks, in every requirement and in every depends_on")
+            "takes its place in criterion_checks, in every requirement and in every depends_on (a check the runner "
+            f"stopped at the {int(CHECK_TIMEOUT_CEILING)} second check ceiling counts as failed: its replacement runs a "
+            "smaller sample that finishes within it)")
 
 
 DUPLICATE_KEEP_GUIDANCE = ("An execution fixed each id in keep: of a pair that names one, keep that id exactly as "
