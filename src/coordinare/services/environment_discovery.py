@@ -356,9 +356,10 @@ def restored_records(plan: DeltaPlan | None) -> dict[str, Any]:
 
 
 RETIRED_IN_PLACE_REVIEW = (
-    'daemon_retired_checks maps each failed check the repair author rewrote in place to the new required check the '
-    'daemon made of that rewrite: the executed check is kept exactly as it ran with required false (retired), and the '
-    'replacement took over its criteria, requirements and dependents. Judge each as a retirement the author made.'
+    'daemon_retired_checks maps each failed check the repair author rewrote in place, or retired beside a replacement '
+    'of its own, to the required check that replaces it (the daemon\'s copy of a rewrite, or the author\'s '
+    'replacement): the executed check is kept exactly as it ran with required false (retired), and the replacement '
+    'took over its criteria, requirements and dependents. Judge each as a retirement the author made.'
 )
 
 

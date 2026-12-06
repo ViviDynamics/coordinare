@@ -154,6 +154,13 @@ def _renamed(renamed: Mapping[str, str], identifier: Any) -> Any:
     return renamed.get(identifier, identifier) if isinstance(identifier, str) else identifier
 
 
+def _renamed_ids(renamed: Mapping[str, str], identifiers: list[Any]) -> list[Any]:
+    """An id list with each retired check moved to its replacement, once: a replacement that already sat beside the
+    retired check is not listed twice."""
+    moved = [_renamed(renamed, identifier) for identifier in identifiers]
+    return [item for index, item in enumerate(moved) if not isinstance(item, str) or item not in moved[:index]]
+
+
 def _list(value: Any) -> list[Any]:
     return value if isinstance(value, list) else []
 
@@ -167,7 +174,7 @@ def _redepend(item: Any, renamed: Mapping[str, str]) -> Any:
     """A required command that depended on a retired check depends on its replacement instead."""
     if not isinstance(item, dict) or not isinstance(depends := item.get('depends_on'), list) or item.get('required') is False:
         return item
-    return {**item, 'depends_on': [_renamed(renamed, identifier) for identifier in depends]}
+    return {**item, 'depends_on': _renamed_ids(renamed, depends)}
 
 
 def retirement_renames(base: Mapping[str, Any], candidate: Mapping[str, Any]) -> dict[str, str]:
@@ -257,6 +264,15 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
     check-uv-build with its env dropped, beside a replacement the author had already mapped; a derived -r2 would have
     run the edited command, unmapped). The merge's restore_execution_commands treats such a retirement the same way.
     Both the delta and the full repair pass it (maintainer ruling 2026-11-29).
+
+    A retirement beside the author's own replacement, a required check it named ``<id>-rN`` as the retirement
+    guidance suggests, is a retirement the author made whatever it still holds: its content is put back as it ran and
+    that replacement takes over every criterion, requirement and dependent still naming it, so nothing is minted.
+    Dettmore resume-012j: the delta author retired five failed checks with their argv edited, beside replacements it
+    named -r1, but left them in two criteria, two carried requirements and the carried dependents. Each was converted
+    as a rewrite, so a required -r2 ran the edited retirement (``ruby -e 'modules ...'``, a NameError). The revision
+    was then held to the -r1 and the -r2 of each check, one a near copy of the other, and spent its sixteen
+    corrections between obligation_removed and duplicate_command_content.
     """
     if not originals or not isinstance(candidate.get('checks'), list):
         return RetiredRewrites(candidate)
@@ -278,6 +294,7 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
     mapped |= {identifier for requirement in _list(candidate.get('requirements')) if isinstance(requirement, dict)
                and isinstance(requirement.get('checks'), list) for identifier in requirement['checks']
                if isinstance(identifier, str)}
+    own = _own_replacements(originals, candidate['checks']) if keep_retirements else {}
     renamed: dict[str, str] = {}
     restored: list[str] = []
     checks: list[Any] = []
@@ -285,18 +302,24 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
     for item in candidate['checks']:
         identifier = _str_id(item)
         original = originals.get(identifier) if identifier is not None else None
+        # The author's own replacement for a check it retired (required false), when it wrote one.
+        replacement = own.get(identifier) if identifier is not None and item.get('required') is False else None
         if original is None or _same_command(item, original):
             kept = item if original is None else _as_ran(item, original)
             lengthened |= kept is not item
             checks.append(kept)
+            if replacement is not None:
+                renamed[str(identifier)] = replacement
             continue
         timeout = item.get('timeout_seconds')
         retired = {**original, 'required': False}
         if type(timeout) in {int, float} and timeout > original.get('timeout_seconds', 0):
             retired['timeout_seconds'] = timeout
-        if keep_retirements and item.get('required') is False and original['id'] not in mapped:
+        if replacement is not None or (keep_retirements and item.get('required') is False and original['id'] not in mapped):
             restored.append(str(original['id']))
             checks.append(retired)
+            if replacement is not None:
+                renamed[original['id']] = replacement
             continue
         if (kept := existing.get(_content(item) or '')) is not None:
             renamed[original['id']] = kept
@@ -312,13 +335,31 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
     if not renamed:
         changed = lengthened or bool(restored)
         return RetiredRewrites({**candidate, 'checks': checks} if changed else candidate, restored=tuple(restored))
+    return RetiredRewrites(_with_renames(candidate, checks, renamed), renamed, tuple(restored))
+
+
+def _own_replacements(originals: Mapping[str, Mapping[str, Any]], checks: list[Any]) -> dict[str, str]:
+    """Each convertible check mapped to the replacement its author wrote for it: the first required check, by id, that
+    the author named ``<id>-rN`` (as retirement_guidance suggests) and that is not itself a convertible check."""
+    authored = sorted(identifier for item in checks if (identifier := _str_id(item)) is not None
+                      and identifier not in originals and item.get('required', True) is True)
+    own: dict[str, str] = {}
+    for identifier in originals:
+        pattern = re.compile(re.escape(identifier) + r'-r\d+')
+        if (replacement := next((other for other in authored if pattern.fullmatch(other)), None)) is not None:
+            own[identifier] = replacement
+    return own
+
+
+def _with_renames(candidate: dict[str, Any], checks: list[Any], renamed: Mapping[str, str]) -> dict[str, Any]:
+    """The candidate with ``checks`` and every mapping, requirement and required dependency on a retired check moved
+    to its replacement."""
     result = {**candidate, 'checks': checks}
     if isinstance(mapping := candidate.get('criterion_checks'), dict):
-        result['criterion_checks'] = {criterion: [_renamed(renamed, identifier) for identifier in ids]
-                                      if isinstance(ids, list) else ids for criterion, ids in mapping.items()}
+        result['criterion_checks'] = {criterion: _renamed_ids(renamed, ids) if isinstance(ids, list) else ids
+                                      for criterion, ids in mapping.items()}
     if isinstance(requirements := candidate.get('requirements'), list):
-        result['requirements'] = [{**requirement, 'checks': [_renamed(renamed, identifier)
-                                                             for identifier in requirement['checks']]}
+        result['requirements'] = [{**requirement, 'checks': _renamed_ids(renamed, requirement['checks'])}
                                   if isinstance(requirement, dict) and isinstance(requirement.get('checks'), list)
                                   else requirement for requirement in requirements]
     for key in ('install', 'checks'):
@@ -329,7 +370,7 @@ def retire_rewrites(originals: Mapping[str, Mapping[str, Any]], candidate: dict[
                                              for phase in ('init', 'start', 'health', 'stop')
                                              if isinstance(service.get(phase), dict)}}
                               if isinstance(service, dict) else service for service in services]
-    return RetiredRewrites(result, renamed, tuple(restored))
+    return result
 
 
 @dataclass(frozen=True)
