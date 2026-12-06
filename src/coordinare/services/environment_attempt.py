@@ -11,7 +11,7 @@ from coordinare_service_inference.environment.findings import finding_summary
 from coordinare.services.model_output_cap import REPETITION_FINISH
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping
+    from collections.abc import Awaitable, Callable, Iterable, Mapping
 
     from coordinare_service_inference.environment.findings import FindingLedger
     from coordinare_service_inference.environment.models import EnvironmentManifest
@@ -67,9 +67,13 @@ class EnvironmentDiscoveryError(RuntimeError):
     """Discovery cannot establish an accepted, evidence-bound environment."""
 
     def __init__(self, message: str, *, code: str = "environment_discovery_held", global_owned: bool = False,
-                 detail: str | None = None) -> None:
+                 detail: str | None = None, ids: Iterable[str] = ()) -> None:
         super().__init__(message)
         self.code = code
+        # The record or criterion ids the message names, for a hold's error_detail: Dettmore resume-012c and 012d held
+        # on a bare obligation_removed, and which required records were removed took a transcript rebuild each time.
+        # Readers keep only id-shaped values (merge_detail), so this never carries model text into a hold.
+        self.ids = tuple(dict.fromkeys(ids))
         # Set when only the global author's records can fix it, even though the message names check ids.
         self.global_owned = global_owned
         # Daemon-composed text safe to journal as the hold's error_detail (never model or command output).
