@@ -5,7 +5,7 @@ import inspect
 import json
 import time
 from contextlib import aclosing, asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from nare import Reply
@@ -278,11 +278,12 @@ class BudgetTransport:
                    mode: str | None, choice: str | None) -> RequestSelection:
         if self.request_stage is not None:
             try:
-                return self.request_stage.select(tools, schema, mode, choice)
+                selection = self.request_stage.select(tools, schema, mode, choice)
             except EnvironmentDiscoveryError as exc:
                 # nare ends the run on a transport exception without its code; the domain hold keeps it.
                 self.bridge.failure_code = self.bridge.failure_code or exc.code
                 raise
+            return replace(selection, session_tools=frozenset(str(tool.get('name')) for tool in tools))
         return RequestSelection(tools, schema, mode, choice)
 
     async def _runtime_reply(self, selection: RequestSelection) -> Reply:

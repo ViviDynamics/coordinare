@@ -25,6 +25,9 @@ class RequestSelection:
     # the turn's reply is runtime_reply(), so nare runs the tool and the conversation holds the same tool_use and
     # tool_result a model forced to make this call would have produced.
     runtime_call: str | None = None
+    # Every tool the session has, whatever this stage offers: a reply naming one outside allowed_calls would make nare
+    # run it, so it is refused. A name the session does not have runs nothing; nare answers it as an unknown tool.
+    session_tools: frozenset[str] = frozenset()
 
     def metadata(self) -> dict[str, Any]:
         return {'tools': self.tools, 'response_schema': self.response_schema,
@@ -38,7 +41,13 @@ class RequestSelection:
                      'tool_use')
 
     def validate_reply(self, reply: Reply) -> None:
-        if self.allowed_calls is not None and any(call.name not in self.allowed_calls for call in reply.tool_calls):
+        """Refuse a call to a session tool this stage does not allow. A tool name the session does not have is left to
+        nare, which returns an unknown-tool error the model can correct: dettmore-sonnet-001's reviewer invented a
+        tool to hand in its assessment, and the refusal ended the phase on a call that could not have run anything."""
+        if self.allowed_calls is None:
+            return
+        if any(call.name not in self.allowed_calls and (not self.session_tools or call.name in self.session_tools)
+               for call in reply.tool_calls):
             refuse_agent('Provider requested a tool outside the active request stage.',
                          code='agent_request_stage_violation')
 
