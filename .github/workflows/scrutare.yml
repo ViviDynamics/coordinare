@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: ViviDynamics/scrutare@2026.12.6
+      - uses: ViviDynamics/scrutare@2026.12.19
         # Advisory: a failed review must not turn the pull request red or block a merge.
         # The run and its uploaded diagnostics still record why it failed.
         continue-on-error: true
