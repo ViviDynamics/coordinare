@@ -23,6 +23,9 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: ViviDynamics/scrutare@2026.12.6
+        # Advisory: a failed review must not turn the pull request red or block a merge.
+        # The run and its uploaded diagnostics still record why it failed.
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           OPENAI_API_KEY: ${{ secrets.SCRUTARE_MODEL_KEY }}
