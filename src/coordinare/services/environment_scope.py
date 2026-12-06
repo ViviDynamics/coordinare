@@ -38,7 +38,6 @@ from coordinare.services.environment_admission import (
     _repair,
     _validation_feedback,
 )
-from coordinare.services.environment_agent import SourcePhase, run_source_phase
 from coordinare.services.environment_attempt import (
     MAX_PHASE_SECONDS,
     AttemptBudget,
@@ -202,6 +201,12 @@ async def _native_source_phase(inspection: SourceInspection, messages: list[dict
     schema = final_response_schema(envelope, review_decision_ids=[record.id for record in ledger.records])
     if envelope == 'scope_assessment' and budget.scope_definition is not None:
         constrain_source_criteria(schema, [c.id for c in budget.scope_definition.criteria])
+    # Imported here: the native agent runtime (nare, httpx2, PIL) is not needed to import the scope rules, which the
+    # daemon loads at start through environment_obligations (the daemon cold-start benchmark, issue 376).
+    from coordinare.services.environment_agent import (  # noqa: PLC0415, RUF100
+        SourcePhase,
+        run_source_phase,
+    )
     return await run_source_phase(inspection, messages, SourcePhase(envelope=envelope, schema=schema,
         source_commit=ledger.source_commit, validate=validate,
         role='reviewer' if envelope == 'scope_assessment' else 'author',

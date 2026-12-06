@@ -10,8 +10,6 @@ import tempfile
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from nare import loads
-from nare.contract import NARE_VERSION
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from coordinare.services.agent_runtime.errors import invalid_checkpoint
@@ -27,6 +25,20 @@ COUNTERS = frozenset({'calls', 'reads', 'verification_reads', 'schema_repairs', 
                       'coverage_revisions', 'execution_repairs', 'probe_batches', 'trial_runs', 'shard_schema_repairs',
                       'agent_evidence_errors'})
 
+
+
+def _nare_version() -> str:
+    """The native runtime's version, imported only when a checkpoint is built or checked: importing nare loads the
+    whole agent runtime, which the daemon does not need at start (the daemon cold-start benchmark, issue 376)."""
+    from nare.contract import NARE_VERSION  # noqa: PLC0415, RUF100
+
+    return NARE_VERSION
+
+
+def _loads(session_text: str) -> Any:
+    from nare import loads  # noqa: PLC0415, RUF100
+
+    return loads(session_text)
 
 class CheckpointReference(BaseModel):
     """Only this bounded reference goes into the daemon's ordinary snapshot."""
@@ -72,7 +84,7 @@ class EffectReceipt(BaseModel):
 class AgentCheckpoint(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
     version: Literal[1] = 1
-    nare_version: str = NARE_VERSION
+    nare_version: str = Field(default_factory=_nare_version)
     identity: AgentIdentity
     session_text: str = Field(repr=False)
     evidence: EvidenceReceipt
@@ -88,7 +100,7 @@ class AgentCheckpoint(BaseModel):
 
     @model_validator(mode='after')
     def bounded_authority(self) -> AgentCheckpoint:
-        if self.nare_version != NARE_VERSION:
+        if self.nare_version != _nare_version():
             invalid_checkpoint('Checkpoint belongs to a different native runtime version.')
         if not set(self.counters) <= COUNTERS:
             invalid_checkpoint('Checkpoint contains an unknown domain counter.')
@@ -110,7 +122,7 @@ class CheckpointStore:
     async def save(self, checkpoint: AgentCheckpoint) -> str:
         try:
             validated = AgentCheckpoint.model_validate(checkpoint.model_dump(mode='json'))
-            loads(validated.session_text)
+            _loads(validated.session_text)
             content = validated.model_dump_json().encode('utf-8')
             if len(content) > MAX_CHECKPOINT_BYTES:
                 invalid_checkpoint()
@@ -148,7 +160,7 @@ class CheckpointStore:
             if hashlib.sha256(content).hexdigest() != key[3:-5]:
                 invalid_checkpoint()
             checkpoint = AgentCheckpoint.model_validate_json(content)
-            loads(checkpoint.session_text)
+            _loads(checkpoint.session_text)
         except (OSError, ValueError, TypeError):
             message = 'Agent checkpoint integrity could not be verified.'
             raise EnvironmentDiscoveryError(message, code='agent_checkpoint_integrity') from None
