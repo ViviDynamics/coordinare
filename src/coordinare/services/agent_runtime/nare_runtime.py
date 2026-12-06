@@ -120,14 +120,14 @@ class NareRuntime:
     async def _converse(self, execution: _Execution, transport: Transport, schema: JsonObject,
                         config: AgentModelConfig | None) -> None:
         request = execution.request
+        mode = config.structured_transport if config is not None else None
         validate_transport = getattr(request.request_stage, 'validate_transport', None)
         if callable(validate_transport):
             validate_transport(transport)
         wrapped = BudgetTransport(transport, execution.bridge, TransportContext(session_id=execution.session.id,
             before_send=execution.before_send, calls=self._calls, config=config, instructions=request.instructions,
             max_output_bytes=request.max_output_bytes, max_context_bytes=request.max_context_bytes,
-            answer_schema=schema, request_stage=request.request_stage))
-        mode = config.structured_transport if config is not None else None
+            answer_schema=schema, request_stage=request.request_stage, structured_output=mode))
         try:
             check_structured_output(wrapped, schema, mode)
         except ValueError:
