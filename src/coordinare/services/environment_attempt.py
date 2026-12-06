@@ -239,6 +239,9 @@ class AttemptBudget:
     agent_evidence_phase_errors: dict[str, int] = field(default_factory=dict, repr=False)
     # Per native agent session (its phase key), the schema corrections it was charged this generation.
     agent_phase_schema_repairs: dict[str, int] = field(default_factory=dict, repr=False)
+    # Native repair phases stopped early on the same refusal repeated (maintainer ruling 2026-12-06): phase, role,
+    # codes and ids only.
+    repeated_refusals: list[dict[str, Any]] = field(default_factory=list, repr=False)
     agent_checkpoints: dict[str, CheckpointReference] = field(default_factory=dict, repr=False)
     agent_phase_calls: dict[str, int] = field(default_factory=dict, repr=False)
     # Per author (discovery, its global part, each check group): the source files, by digest, it read in full in an
@@ -405,4 +408,5 @@ class AttemptBudget:
                 "max_phase_schema_repairs": max(self.agent_phase_schema_repairs.values(), default=0),
                 "validation_codes": list(self.validation_codes),
                 "call_stats": {phase: dict(stats) for phase, stats in self.call_stats.items()},
-                "scope_reused_from": self.scope_reused_from, **convergence_summary(self.review_memory)}
+                "scope_reused_from": self.scope_reused_from, "repeated_refusals": [dict(entry) for entry in self.repeated_refusals],
+                **convergence_summary(self.review_memory)}

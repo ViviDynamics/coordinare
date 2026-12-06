@@ -81,6 +81,8 @@ class AgentResult:
     answer: JsonObject | None = None
     hold_code: str | None = None
     usage: dict[str, int] = field(default_factory=dict)
+    # Daemon-composed text the hold's error carries (a repeated refusal names its codes and ids), never model text.
+    hold_detail: str | None = None
     checkpoint_key: str | None = None
     evidence_receipt: tuple[str, ...] = ()
 
