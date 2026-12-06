@@ -10,7 +10,7 @@ CPU's guest as alternate.
 
 usage: 353-launch.py REPO LABEL --base sha256:IMAGE --head SHA [--reuse-scope-from DIR | --reuse-authored-scope-from DIR] [--no-execute] [--unattended]
        [--resume-from DIR [--resume-mode debug|reviewed] [--resume-attempt N] [--resume-max-repairs N]
-        [--resume-seconds S]]
+        [--resume-seconds S]] [--native-provider openai|anthropic --model MODEL]
 
 --unattended (Jason, 2026-11-01): probes and execution run without operator approval, as in the daemon.
 
@@ -29,6 +29,12 @@ with no discovery. --resume-mode picks how it is accepted:
   refused checks and the mappings that list them may change, every other record stays exactly as saved, and the
   result meets the same admission, fresh review and execution gates. A rejected admission repair holds; it never
   falls back to a full repair. result.json's resumed_from.admission_repair records the refused codes and check ids.
+
+--native-provider anthropic (maintainer approval 2026-12-06) runs the native agent runtime on nare's Anthropic transport
+through the gateway's Anthropic Messages endpoint, instead of the OpenAI-compatible translation, for a Claude --model.
+Thinking blocks, tool_use and stop reasons then arrive as Anthropic sends them. Answers are encoded as a tool call
+(--structured-transport tool_call), max_tokens is the transport's non-streaming ceiling, and no --effort is sent, so
+the model's own default effort applies. The default, openai, launches exactly as before.
 
 Either mode adds one hour per raised repair (--resume-max-repairs, default 0) and takes --resume-seconds instead. A
 resume's model call allowance is 512, plus 256 per raised repair (an execution repair authors again).
@@ -72,8 +78,12 @@ parser.add_argument('--resume-edit', type=Path, default=None,
                     help='debug resume only: JSON {reason, replace: [command records]} replacing existing commands by id')
 parser.add_argument('--resume-max-repairs', type=int, default=0, help='execution repairs for a resumed run (default 0)')
 # Maintainer ruling 2026-11-28: one trial at normal (medium) effort, compared against nare-native-043 (effort low).
-parser.add_argument('--effort', choices=['low', 'medium', 'high'], default='low',
-                    help='model reasoning effort for every phase (default low, as every earlier run)')
+parser.add_argument('--effort', choices=['low', 'medium', 'high'], default=None,
+                    help='model reasoning effort for every phase (default low, as every earlier run; not sent with '
+                         '--native-provider anthropic)')
+parser.add_argument('--native-provider', choices=['openai', 'anthropic'], default='openai',
+                    help='native agent transport: openai (the OpenAI-compatible gateway route, the default) or '
+                         'anthropic (the gateway\'s Anthropic Messages endpoint, for a Claude --model)')
 # Maintainer ruling 2026-11-28 (nare-native-048): medium effort outlasted the transport's 600 s read timeout.
 parser.add_argument('--request-timeout', type=float, default=None,
                     help="per-request model read timeout in seconds (default: the transport's 600; at most 3600)")
@@ -81,6 +91,9 @@ parser.add_argument('--resume-seconds', type=int, default=None,
                     help='attempt seconds for a resumed run (default one hour debug or three reviewed, plus one per '
                          'raised repair; at most 8 h)')
 args = parser.parse_args()
+ANTHROPIC = args.native_provider == 'anthropic'
+if not ANTHROPIC and args.effort is None:
+    args.effort = 'low'
 # A reviewed resume's fresh scope merge review and divided executable review run before its installer.
 RESUME_ATTEMPT_SECONDS = {'debug': 3600, 'reviewed': 10800}[args.resume_mode]
 # An admission repair or execution repair authors again; a fresh run allows 2048 calls for eight repairs.
@@ -130,6 +143,13 @@ if args.reuse_authored_scope_from is not None:
 if args.reuse_scope_from is not None:
     require((args.reuse_scope_from/args.repo/'environment-attempt.json').is_file(), 'scope source journal missing')
 require(args.request_timeout is None or 60 <= args.request_timeout <= 3600, '--request-timeout must be 60 to 3600')
+if ANTHROPIC:
+    require(args.model.startswith('claude-'), '--native-provider anthropic needs a Claude --model, e.g. claude-sonnet-5-5')
+    require(args.effort is None, '--effort is not sent with --native-provider anthropic; omit it')
+    from nare.transport.anthropic import nonstreaming_ceiling
+    MAX_TOKENS = str(min(32768, nonstreaming_ceiling(args.model)))
+else:
+    MAX_TOKENS = '32768'
 if args.resume_from is not None:
     require(args.reuse_scope_from is None, '--resume-from cannot be combined with --reuse-scope-from')
     require(not args.no_execute, '--resume-from exists only to execute; it cannot be combined with --no-execute')
@@ -217,7 +237,9 @@ original_write = validation._write
 
 def annotated_write(path, value):
     if path.name == 'profile.json':
-        value = {**value, 'serving_route': {'endpoint': route['base_url'], 'model': route['model'], 'kind': 'litellm'},
+        serving = {'endpoint': route['base_url'], 'model': route['model'], 'kind': 'litellm',
+                   **({'native_provider': 'anthropic'} if ANTHROPIC else {})}
+        value = {**value, 'serving_route': serving,
                  'agent_runtime': 'nare', 'launcher': '376-launch-nonrails.py', 'label': args.label,
                  'validated_head': head}
         if args.resume_from is not None:
@@ -257,9 +279,11 @@ with candidate_image(args.base, IMAGE_OUTPUT, allow_local_image_id=True) as imag
     policy_path.write_text(policy.model_dump_json(indent=2))
     sys.argv = [__file__, args.repo, '--snapshots', str(SNAPSHOTS), '--output', str(RUN_OUTPUT), '--image', image,
         '--runtime-policy', str(policy_path), '--model', route['model'], '--base-url', route['base_url'],
-        '--api-key-env', route['api_key_env'], '--max-tokens', '32768', '--effort', args.effort,
+        '--api-key-env', route['api_key_env'], '--max-tokens', MAX_TOKENS,
+        *(['--native-provider', 'anthropic'] if ANTHROPIC else ['--effort', args.effort]),
         *(['--request-timeout', str(args.request_timeout)] if args.request_timeout is not None else []),
-        '--max-review-context-bytes', '1048576', '--phase-timeout', '7200', '--structured-transport', 'json_object',
+        '--max-review-context-bytes', '1048576', '--phase-timeout', '7200',
+        '--structured-transport', 'tool_call' if ANTHROPIC else 'json_object',
         '--max-total-reads', '8192', '--context-tokens', str(args.context_tokens),
         '--agent-concurrency', '12', '--max-schema-repairs', '16', '--max-coverage-revisions', '8',
         '--max-scope-revisions', '8', '--approval-timeout', '1800',

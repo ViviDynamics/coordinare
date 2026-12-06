@@ -119,6 +119,9 @@ class Profile:
     max_tokens: int = 32768
     effort: str | None = None
     request_timeout: float | None = None
+    # The native agent runtime's transport: openai (Chat Completions at base_url) or anthropic (the Messages API at
+    # the same gateway's root). The chat route is OpenAI-compatible either way.
+    native_provider: str = "openai"
     phase_timeout: float = 120
     attempt_timeout: float | None = None
     execute: bool = False
@@ -164,6 +167,24 @@ def reuse_allowed(profile: Profile) -> bool:
 def _profile_record(profile: Profile) -> dict[str, Any]:
     """The profile as JSON: paths are recorded as strings."""
     return {key: str(value) if isinstance(value, Path) else value for key, value in asdict(profile).items()}
+
+
+def native_conducting(profile: Profile) -> ConductingConfig:
+    """The conductor selection the native runtime binds. The openai route is built exactly as it always was.
+
+    The anthropic route reaches the same gateway through its Anthropic Messages endpoint, which the Anthropic client
+    addresses as <root>/v1/messages, so base_url (the OpenAI-compatible <root>/v1) loses its /v1. Its answers are
+    encoded as a tool call (structured output cannot carry the schemas holding maps), and it takes no effort: nare's
+    Anthropic rail sends effort with adaptive thinking, which required reads refuse, so the model's default applies.
+    """
+    if profile.native_provider == "anthropic":
+        return ConductingConfig(backend="anthropic_api", model=profile.model,
+            base_url=profile.base_url.rstrip("/").removesuffix("/v1"), api_key_env=profile.api_key_env,
+            max_tokens=profile.max_tokens, effort=None, request_timeout=profile.request_timeout,
+            structured_transport="tool_call")
+    return ConductingConfig(backend='openai_api',
+        model=profile.model, base_url=profile.base_url, api_key_env=profile.api_key_env,
+        max_tokens=profile.max_tokens, effort=profile.effort, request_timeout=profile.request_timeout)
 
 
 def load_runtime_policy(path: Path) -> dict[str, Any]:
@@ -1224,10 +1245,7 @@ async def validate_repository(
     native_calls = None
     # A debug resume without repairs makes no model call, so it needs no model credential.
     if chat is None and (profile.resume_from is None or reviewed or profile.max_execution_repairs):
-        native_model = resolve_conducting(ConductingConfig(backend='openai_api',
-            model=profile.model, base_url=profile.base_url, api_key_env=profile.api_key_env,
-            max_tokens=profile.max_tokens, effort=profile.effort, request_timeout=profile.request_timeout),
-            environ=os.environ)
+        native_model = resolve_conducting(native_conducting(profile), environ=os.environ)
         native_calls = ConductorCallLog(TranscriptCollector(output.parent / 'daemon-transcripts',
             enabled=profile.save_transcripts, max_bytes_per_run=TranscriptsConfig().max_bytes_per_run,
             ambient_secrets=os.environ))
@@ -1556,6 +1574,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--request-timeout", type=float, default=None,
                         help="per-request model read timeout in seconds (default: the transport's 600)")
     parser.add_argument("--structured-transport", choices=["json_schema", "tool_call", "json_object"], default="json_schema")
+    parser.add_argument("--native-provider", choices=["openai", "anthropic"], default="openai",
+                        help="native agent transport: openai (Chat Completions at --base-url, the default) or anthropic "
+                             "(the Anthropic Messages API at the same gateway's root; needs --structured-transport "
+                             "tool_call and no --effort)")
     parser.add_argument("--phase-timeout", type=float, default=120)
     parser.add_argument("--attempt-timeout", type=float, default=None)
     parser.add_argument("--max-schema-repairs", type=int, choices=range(REPAIR_LIMITS["schema"] + 1), default=2)
@@ -1602,6 +1624,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.unattended and not args.execute:
         parser.error("--unattended requires --execute")
+    if args.native_provider == "anthropic":
+        if args.effort is not None:
+            parser.error("--effort has no effect on --native-provider anthropic; omit it (the model's default applies)")
+        if args.structured_transport != "tool_call":
+            parser.error("--native-provider anthropic answers by tool call: pass --structured-transport tool_call")
     if args.reuse_authored_scope_from is not None and (args.reuse_scope_from is not None
                                                        or args.resume_from is not None):
         parser.error("--reuse-authored-scope-from cannot be combined with --reuse-scope-from or --resume-from")
@@ -1625,6 +1652,7 @@ def main(argv: list[str] | None = None) -> int:
         max_tokens=args.max_tokens,
         effort=args.effort,
         request_timeout=args.request_timeout,
+        native_provider=args.native_provider,
         structured_transport=args.structured_transport,
         phase_timeout=args.phase_timeout,
         attempt_timeout=args.attempt_timeout,

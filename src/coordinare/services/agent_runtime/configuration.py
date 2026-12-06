@@ -39,6 +39,17 @@ class AgentModelConfig:
     def transport(self, instructions: str) -> Transport:
         # Imported here: nare loads the whole agent runtime, which the daemon does not need to read its configuration
         # at start (the daemon cold-start benchmark, issue 376).
+        if self.provider == 'anthropic':
+            # nare's Anthropic rail, plus the tool_call answer encoding its structured output cannot replace for
+            # schemas holding maps (anthropic_answers). The OpenAI route below is built exactly as before.
+            from coordinare.services.agent_runtime.anthropic_answers import (  # noqa: PLC0415, RUF100
+                AnthropicAnswerTransport,
+            )
+
+            return AnthropicAnswerTransport(model=self.model, base_url=self.base_url, api_key=self.api_key,
+                                            max_tokens=self.max_tokens, temperature=self.temperature,
+                                            effort=self.effort, system=instructions,
+                                            request_timeout=self.request_timeout)
         from nare import make_transport  # noqa: PLC0415, RUF100
 
         return make_transport(self.provider, model=self.model, base_url=self.base_url,
@@ -56,13 +67,22 @@ def resolve_conducting(config: ConductingConfig, *, environ: Mapping[str, str]) 
     if anthropic and config.temperature is not None:
         message = 'The native Anthropic transport does not support temperature.'
         raise EnvironmentDiscoveryError(message, code='agent_parameters_unsupported')
+    model = config.model or ('claude-sonnet-4-20250514' if anthropic else 'gpt-4o-mini')
+    if anthropic:
+        # nare's Anthropic rail refuses a larger max_tokens without streaming, and the request stages that check for
+        # it refuse streaming; refused here, before any phase starts, instead of when the first phase builds it.
+        from nare.transport.anthropic import nonstreaming_ceiling  # noqa: PLC0415, RUF100
+
+        if config.max_tokens > (ceiling := nonstreaming_ceiling(model)):
+            message = f'The native Anthropic transport takes at most {ceiling} max_tokens without streaming.'
+            raise EnvironmentDiscoveryError(message, code='agent_parameters_unsupported')
     key = environ.get(config.api_key_env or ('ANTHROPIC_API_KEY' if anthropic else 'OPENAI_API_KEY'))
     if not key:
         message = 'The configured bootstrap API credential is missing.'
         raise EnvironmentDiscoveryError(message, code='agent_credentials_missing')
     return AgentModelConfig(
         provider='anthropic' if anthropic else 'openai',
-        model=config.model or ('claude-sonnet-4-20250514' if anthropic else 'gpt-4o-mini'),
+        model=model,
         max_tokens=config.max_tokens, temperature=config.temperature,
         # ConductingConfig explicitly documents effort as a no-op on anthropic_api.
         effort=None if anthropic else config.effort,
