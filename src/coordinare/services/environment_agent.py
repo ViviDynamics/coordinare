@@ -493,8 +493,8 @@ async def run_environment_phase(request: EnvironmentPhaseRequest) -> PhaseResult
     if request.source_tools is not None and request.source_tools.failure is not None:
         raise request.source_tools.failure
     if result.status != 'accepted' or result.answer is None:
-        refuse_agent(f'Native phase did not produce an admitted result ({result.hold_code or "agent_incomplete"}).',
-                                        code=result.hold_code or 'agent_incomplete')
+        message = f'Native phase did not produce an admitted result ({result.hold_code or "agent_incomplete"}).'
+        raise EnvironmentDiscoveryError(message, code=result.hold_code or 'agent_incomplete', detail=result.hold_detail)
     if admitted is None:
         refuse_agent('Native result has no admission receipt.', code='agent_check_failed')
     return PhaseResult(admitted[request.envelope], value, result, evidence)

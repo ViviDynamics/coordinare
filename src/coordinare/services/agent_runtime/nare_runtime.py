@@ -5,6 +5,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import re
 import time
 from contextlib import aclosing
 from copy import deepcopy
@@ -28,7 +29,7 @@ from coordinare.services.agent_runtime.checkpoint import (
 )
 from coordinare.services.agent_runtime.errors import refuse_agent
 from coordinare.services.agent_runtime.evidence_protocol import EvidenceFailureBudget
-from coordinare.services.agent_runtime.models import AgentResult
+from coordinare.services.agent_runtime.models import AdmissionIssue, AgentResult
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
 
 if TYPE_CHECKING:
@@ -199,6 +200,34 @@ async def _close_owned_transport(transport: Transport) -> None:
             await result
 
 
+# Maintainer ruling 2026-12-06: a repair phase refused identically this many times in a row stops early.
+REPEATED_REFUSAL_LIMIT = 3
+# Structured id fields a refusal's sanitized message may carry, named in the stop's diagnostic.
+_REFUSAL_ID_KEYS = ('ids', 'pairs', 'unavailable', 'missing_criteria', 'invalid_criteria', 'invalid_check_ids',
+                    'command_id', 'fixed_records')
+_SAFE_ID = re.compile(r'[A-Za-z0-9_.:-]{1,128}')
+
+
+def refusal_ids(issues: list[AdmissionIssue]) -> set[str]:
+    """The id-shaped values a refusal's structured fields name; guidance text and model values are never read."""
+    found: set[str] = set()
+    for issue in issues:
+        try:
+            detail = json.loads(issue.message)
+        except ValueError:
+            continue
+        if not isinstance(detail, dict):
+            continue
+        for key in _REFUSAL_ID_KEYS:
+            value = detail.get(key)
+            items = list(value) if isinstance(value, dict | list) else [value]
+            for item in items:
+                for identifier in (item if isinstance(item, list) else [item]):
+                    if isinstance(identifier, str) and _SAFE_ID.fullmatch(identifier):
+                        found.add(identifier)
+    return found
+
+
 class _Execution:
     def __init__(self, request: AgentRequest) -> None:
         self.request = request
@@ -217,6 +246,11 @@ class _Execution:
         self.terminal = False
         self.prerequisite_reminders: set[str] = set()
         self.free_reminder = False
+        # The last refusal's signature and how many charged corrections in a row it has drawn (repeated_refusal), the
+        # signature of the refusal check() just returned, and the daemon-composed detail of a hold.
+        self.refusal: tuple[str | None, int] = (None, 0)
+        self.pending_refusal: str | None = None
+        self.hold_detail: str | None = None
         self.phase_expires_at = time.time() + max(0, min(request.budget.deadline,
             request.phase_deadline or request.budget.deadline) - time.monotonic())
 
@@ -346,6 +380,8 @@ class _Execution:
             if issues[0].code in self.prerequisite_reminders:
                 refuse_agent('Required prerequisite remains unexecuted.', code=issues[0].code)
             self.prerequisite_reminders.add(issues[0].code)
+        elif issues:
+            self._stop_repeated_refusal(issues)
         if (issues and self.request.shard_corrections is None
                 and not self.free_reminder
                 and self.request.budget.schema_repairs_left(self.correction_key) <= 0):
@@ -353,8 +389,47 @@ class _Execution:
             refuse_agent('Domain correction allowance exhausted.', code='attempt_schema_limit')
         return [asdict(issue) for issue in issues]
 
+    def _stop_repeated_refusal(self, issues: list[AdmissionIssue]) -> None:
+        """A repair phase refused the same way REPEATED_REFUSAL_LIMIT times in a row stops as if its corrections had
+        run out (maintainer ruling 2026-12-06): a delta falls back to the full repair, a full repair holds.
+
+        Dettmore resume-012k: the delta drew the same S9f138 refusal seven times in a row, and the full repair the same
+        sixteen-command execution_command_changed twelve times, each spending its whole allowance unchanged. Only
+        charged corrections count: an uncharged one (a strictly improving reply, or a prerequisite reminder) is
+        progress the allowance already forgives, so it is never a step towards the stop, and a refusal that differs,
+        charged or not, starts the count again."""
+        signature = json.dumps([[issue.code, issue.message, list(issue.location)] for issue in issues])
+        self.pending_refusal = signature
+        budget = self.request.budget
+        if not (budget.executed_manifests or budget.repair_triage is not None):
+            return
+        last, count = self.refusal
+        if signature != last or count + 1 < REPEATED_REFUSAL_LIMIT:
+            return
+        codes = sorted({issue.code for issue in issues})
+        ids = sorted(refusal_ids(issues))
+        self.hold_detail = (f"the same refusal ({', '.join(codes)}) {REPEATED_REFUSAL_LIMIT} times in a row"
+                            + (f"; ids {', '.join(ids[:16])}" if ids else ''))
+        budget.repeated_refusals.append({'phase': self.request.identity.phase, 'role': self.request.identity.role,
+                                         'codes': codes, 'ids': ids[:32], 'count': REPEATED_REFUSAL_LIMIT})
+        budget.validation_codes.append('repeated_refusal')
+        self.hold_code = 'attempt_schema_limit'
+        refuse_agent('The same refusal repeated; the phase stops as its corrections would.', code='attempt_schema_limit')
+
+    def _count_refusal(self, correction: JsonObject) -> None:
+        """A domain correction keeps the refusal check() returned; any other (a schema error) is a different one."""
+        signature = (self.pending_refusal if correction.get('kind') == 'domain'
+                     else json.dumps(sorted(str(code) for code in correction.get('codes') or [])))
+        last, count = self.refusal
+        if not correction['charged']:
+            self.refusal = (signature, 0)
+        else:
+            self.refusal = (signature, count + 1 if signature == last else 1)
+
     async def record_correction(self, correction: JsonObject, *, reconcile: bool = False) -> None:
         budget = self.request.budget
+        if not self.free_reminder and not reconcile:
+            self._count_refusal(correction)
         if self.free_reminder:
             self.free_reminder = False
         elif not correction['charged']:
@@ -460,7 +535,8 @@ class _Execution:
     def result(self) -> AgentResult:
         receipt = self.request.evidence_catalog.receipt() if self.request.evidence_catalog is not None else None
         return AgentResult(status=self.status, answer=self.admitted if self.status == 'accepted' else None,
-            hold_code=self.hold_code, checkpoint_key=self.key,
+            hold_code=self.hold_code, hold_detail=self.hold_detail if self.status != 'accepted' else None,
+            checkpoint_key=self.key,
             evidence_receipt=tuple(f'{receipt.catalog_digest}:{page}' for page in receipt.delivered) if receipt else (),
             usage={'input_tokens': self.session.usage.input, 'output_tokens': self.session.usage.output,
                    'cached_tokens': self.session.usage.cache_read, 'cache_write_tokens': self.session.usage.cache_write})
