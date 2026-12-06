@@ -131,8 +131,10 @@ async def test_a_failed_check_rewritten_in_place_is_retired_and_replaced_by_the_
 
 
 @pytest.mark.asyncio
-async def test_a_fixed_check_that_may_not_be_retired_is_still_refused_when_rewritten() -> None:
-    """Only a check that failed and never passed is converted: one that passed keeps today's refusal."""
+async def test_a_fixed_check_that_may_not_be_retired_is_never_converted() -> None:
+    """Only a check that failed and never passed is converted. One that passed is not: without a passing record (no
+    passed_commands) its rewrite is refused; with one it is put back as it ran (test_376_full_repair_restores_passing,
+    maintainer ruling 2026-12-06, superseding this test's earlier "keeps today's refusal")."""
     author = Author(_rewrite("lint", "zog lint --strict", mapped=("version",)),
                     _rewrite("version", "zog --version --offline", mapped=("lint",)))
     budget = AttemptBudget()

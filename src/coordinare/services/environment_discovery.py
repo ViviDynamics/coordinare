@@ -344,15 +344,18 @@ UNRUN_CHECKS_REVIEW = (
 
 
 RESTORED_RECORDS_REVIEW = (
-    'daemon_restored_records, when present, are records outside the repair\'s closure that its author changed and the '
-    'daemon put back exactly as they were: the author could not change them. Judge them as they stand, and never read '
+    'daemon_restored_records, when present, are records outside the repair\'s closure, or passing executed commands, '
+    'that its author changed and the daemon put back exactly as they were: the author could not change them. Judge them as they stand, and never read '
     'a finding about one as unanswered for that reason alone.'
 )
 
 
-def restored_records(plan: DeltaPlan | None) -> dict[str, Any]:
-    """The review packet's restored records, present only once a delta author's change to a frozen record was undone."""
-    return {'daemon_restored_records': sorted(plan.restored)} if plan is not None and plan.restored else {}
+def restored_records(plan: DeltaPlan | None, budget: AttemptBudget | None = None) -> dict[str, Any]:
+    """The review packet's restored records, present only once a delta author's change to a frozen record, or a full
+    repair author's change to a passing executed command (restore_passing), was undone."""
+    restored = {*(plan.restored if plan is not None else ()),
+                *(getattr(budget, 'restored_commands', ()) if plan is None else ())}
+    return {'daemon_restored_records': sorted(restored)} if restored else {}
 
 
 RETIRED_IN_PLACE_REVIEW = (
@@ -1330,6 +1333,25 @@ class _CandidateValidator:
         if result.restored:
             self.budget.validation_codes.append("retirement_restored")
 
+    def restore_passing(self, data: dict[str, Any]) -> None:
+        """In the full repair, each passing executed check or service command the candidate changed is put back exactly
+        as it ran (maintainer ruling 2026-12-06), as the divided merge does (restore_execution_commands, e2e-25).
+
+        Dettmore resume-012k: the full repair's author re-authored sixteen passing commands and was refused with
+        execution_command_changed twelve times in a row. A passing command may not change, so restoring it is exactly
+        the correction. It supersedes the 2026-11-29 clause that any other fixed command is still refused, for passing
+        commands only: failed and retirable checks follow the retirement rules, a check stopped at the ceiling the
+        ceiling rule, and other executed commands (a shorter timeout, a consequence that never ran) are still refused.
+        A removed passing record is not put back: the obligation rules still refuse it, as the merge's restore does.
+        The delta is judged by its closure guard instead."""
+        if getattr(self.budget, 'repair_delta', False) or not (passed := getattr(self.budget, 'passed_commands', None)):
+            return
+        restored = restore_execution_commands(data, self.budget.executed_manifests, self.budget.retirable_checks,
+                                              only=passed)
+        if restored:
+            self.budget.validation_codes.append("execution_command_restored")
+            self.budget.restored_commands.update(restored)
+
     def _rewrites(self, data: dict[str, Any]) -> RetiredRewrites:
         retirable, executed = self.budget.retirable_checks, self.budget.executed_manifests
         # A delta converts only inside its closure (DeltaPlan.retire_edited); the closure guard judges the rest.
@@ -1345,6 +1367,7 @@ class _CandidateValidator:
             self.budget.validation_codes.append("install_dependency_stripped")
         # Before the lock and every preservation rule, which would refuse the rewrite the conversion makes legal.
         self.retire_rewrites(data)
+        self.restore_passing(data)
         try:
             self.lock(data)
         except EnvironmentDiscoveryError as exc:
@@ -2470,7 +2493,7 @@ async def _review(attempt: _Attempt, build: DividedConstruction | None,
             "declared_services": attempt.options.declared_services,
             "untrusted_execution_history": budget.execution_review_evidence,
             **repaired_commands(manifest.model_dump(mode="json"), budget.execution_review_evidence),
-            **trial_observations(budget), **restored_records(getattr(attempt, "delta", None)),
+            **trial_observations(budget), **restored_records(getattr(attempt, "delta", None), budget),
             **retired_in_place(budget, manifest),
             "fixed_ids": sorted(fixed_command_ids(budget.executed_manifests)),
             "retirable_check_ids": sorted(budget.retirable_checks),
@@ -3238,7 +3261,7 @@ async def _divided_review(build: DividedConstruction, attempt: _Attempt, manifes
         shared = {**base, 'manifest_digest': manifest.digest(), 'global_part': summary, 'probe_evidence': budget.probe_reports,
                   'untrusted_execution_history': budget.execution_review_evidence,
                   **repaired_commands(manifest.model_dump(mode='json'), budget.execution_review_evidence), **trial_observations(budget),
-                  **restored_records(getattr(attempt, "delta", None)), **retired_in_place(budget, manifest),
+                  **restored_records(getattr(attempt, "delta", None), budget), **retired_in_place(budget, manifest),
                   'fixed_ids': sorted(fixed_command_ids(budget.executed_manifests)),
                   'retirable_check_ids': sorted(budget.retirable_checks)}
         own: dict[str, Any] = {'part': part_manifest_view(manifest, group, groups=groups), 'mandatory_evidence': index, 'assigned_findings': mine,
