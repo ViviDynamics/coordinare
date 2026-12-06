@@ -257,6 +257,10 @@ class FakeBuild:
         self.group_inputs: dict = {}
         self.global_part = None
         self.revising = False
+        self.narrow = None
+
+    def admits(self, group, part, *, summary):
+        return True
 
     async def author_all(self, *, summary, probes, groups=None):
         asked = list(self.groups if groups is None else groups)

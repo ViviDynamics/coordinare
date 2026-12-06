@@ -115,6 +115,13 @@ from coordinare.services.environment_findings import (
     validate_finding_responses,
 )
 from coordinare.services.environment_inspection import SourceInspection
+from coordinare.services.environment_narrow_repair import (
+    Expansion,
+    RepairRound,
+    note_round,
+    part_name,
+    part_names,
+)
 from coordinare.services.environment_obligations import (
     EXECUTION_COMMAND_CHANGED,
     REPAIR_CORRECTABLE,
@@ -157,6 +164,7 @@ from coordinare.services.environment_repair_triage import (
     install_only_failure,
     is_admission,
     part_of,
+    repair_parts,
 )
 from coordinare.services.environment_repair_trial import (
     NATIVE_TRIAL_INSTRUCTION,
@@ -211,6 +219,7 @@ from coordinare.services.environment_shard_construction import (
     delta_part_key,
     divided,
     execution_feedback_by_group,
+    finding_parts,
     global_copies_dropped,
     global_summary,
     global_view,
@@ -2244,7 +2253,8 @@ def _delta_revision(attempt: _Attempt, build: DividedConstruction | None, assess
         build.route_findings(cast("FindingLedger", assessment.finding_ledger))
     plan = cast("DeltaPlan", attempt.delta)
     attempt.messages.extend([
-        {"role": "assistant", "content": _json(attempt.delta_reply or {})},
+        # A global part the delta pinned had no author: its turn is the empty delta it amounts to.
+        {"role": "assistant", "content": _json(attempt.delta_reply or {"manifest_delta": {}, "finding_responses": []})},
         {"role": "user", "content": _json({"delta_revision": {
             "untrusted_review_feedback": redact_command_text(assessment.rationale)[:4096],
             "sources": assessment.sources, "finding_ledger": _ledger_for_prompt(assessment.finding_ledger),
@@ -2445,6 +2455,8 @@ async def _rescope(attempt: _Attempt, build: DividedConstruction | None) -> Divi
     attempt.messages[1]['content'] = _json({**json.loads(attempt.messages[1]['content']), **construction.context()})
     if build is not None:
         build.scope = rescoped
+        # Every author reconstructs against the current criteria: nothing is pinned to the scope it was reviewed under.
+        build.narrow = None
         attempt.messages[1]['content'] = _json(compact_scope_identity(json.loads(attempt.messages[1]['content']), rescoped))
         return build
     # A reopened scope can outgrow one author.
@@ -2488,6 +2500,11 @@ def _divided_construction(scope: ScopeContract, attempt: _Attempt) -> DividedCon
         build.feedback = execution_feedback_by_group(options.execution_feedback, groups)
     elif options.admission_feedback is not None:
         build.feedback = admission_feedback_by_group(options.admission_feedback, groups)
+    if (narrow := _narrow_parts(attempt)) is not None:
+        build.narrow = narrow
+        # A pinned group is offered to no author: its checks that never ran are consequences its repaired roots answer,
+        # and its feedback would otherwise count it as touched in each coverage revision (untouched).
+        build.feedback = {prefix: entry for prefix, entry in build.feedback.items() if part_name(prefix) in narrow}
     messages = attempt.messages
     identity = json.loads(messages[1]['content'])
     if isinstance(identity.get('previous_manifest'), dict):
@@ -2500,6 +2517,15 @@ def _divided_construction(scope: ScopeContract, attempt: _Attempt) -> DividedCon
         **({'repair_delta': attempt.delta.brief(divided=True)} if attempt.delta is not None else {}),
         'check_groups': [{'prefix': group.prefix, 'criterion_ids': sorted(group.ids)} for group in groups]})
     return build
+
+
+def _narrow_parts(attempt: _Attempt) -> frozenset[str] | None:
+    """The parts a full execution repair re-authors (repair_parts, maintainer ruling 2026-12-06). None for a delta,
+    which reads them from its plan, and for anything that is not an execution repair: every part is authored."""
+    triage = attempt.budget.repair_triage
+    if attempt.delta is not None or triage is None or attempt.options.execution_feedback is None or is_admission(triage):
+        return None
+    return frozenset(repair_parts(triage))
 
 
 def _divided_instruction(plan: DeltaPlan | None) -> str:
@@ -2535,7 +2561,9 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
                              validate: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
     """Global author, then check authors in parallel, then a deterministic merge through the full admission.
 
-    A merge error naming a check group goes back to that group; any other goes back to the global author.
+    A merge error naming a check group goes back to that group; any other goes back to the global author. In a full
+    execution repair (build.narrow) a pinned part stays as reviewed unless an error names it alone, and a global
+    correction keeps every group part the new global part still admits (maintainer ruling 2026-12-06).
     """
     budget, discovery, messages = attempt.budget, attempt.discovery, attempt.messages
     plan = attempt.delta
@@ -2553,15 +2581,21 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
     errors: list[dict[str, Any]] = []
     # The last round's refusal, whose structured ids the hold's detail names beside its errors.
     failure: Exception | None = None
-    for _ in range(MERGE_ROUNDS):
+    # A narrow repair's global correction is pending, and the expansions the round's redone groups were recorded with.
+    correcting = False
+    expanded: dict[str, Expansion] = {}
+    for merge_round in range(MERGE_ROUNDS):
         if global_data is None:
-            global_data, parts = await _author_round(build, attempt, validate)
+            global_data, parts = await (_corrected_global(build, attempt, validate, parts, merge_round) if correcting
+                                        else _author_round(build, attempt, validate))
             authored_responses = list(attempt.discovery.finding_responses)
+            correcting = False
         else:
             # A redone group replaces every part authored under it, including earlier split remainders.
             parts = {prefix: entry for prefix, entry in parts.items() if not any(owns(group.prefix, prefix) for group in redo)}
             parts.update(await build.author_all(summary=global_summary(global_data), probes=budget.probe_reports,
                                                 groups=redo))
+            _note_redo(build, attempt, redo, expanded, merge_round)
         discovery.inputs.update(build.group_inputs)
         await attempt.construction.observe_sources(discovery.inputs)
         try:
@@ -2594,7 +2628,9 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
             _name_kept(errors, attempt.obligation_ledger.fixed)
             # Recorded so a held attempt shows what the merge rejected.
             budget.validation_codes.extend(str(error.get('code')) for error in errors)
-            redo = _unrepeated(seen, errors, _attributed(_group_errors(errors, pinned), exc, parts, promoted), exc)
+            redo = _unrepeated(seen, errors, _merge_attribution(build, _group_errors(errors, pinned), exc, parts, promoted),
+                               exc)
+            expanded = _expand_redo(build, redo)
             _drop_answered_merge_errors(build.feedback, errors, redo)
             for group in redo:
                 build.feedback[group.prefix] = {**build.feedback.get(group.prefix, {}), 'merge_errors': errors}
@@ -2607,6 +2643,8 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
                 # The correction is for the global author's manifest envelope, whatever the check authors last set.
                 _repair(messages, _json({'manifest': global_data}), errors, budget, context=CorrectionContext('manifest'))
                 global_data = None
+                # A narrow repair re-authors only the global part and the groups its new part no longer admits.
+                correcting = build.narrow is not None
             continue
         for entry in build.feedback.values():
             entry.pop('merge_errors', None)
@@ -2618,6 +2656,70 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
         return merged
     message = 'divided executable proposal could not be merged'
     raise EnvironmentDiscoveryError(message, code='executable_merge_invalid', detail=merge_detail(errors, failure))
+
+
+def _merge_attribution(build: DividedConstruction, errors: list[dict[str, Any]], exc: Exception,
+                       parts: Mapping[str, tuple[CheckGroup, ShardChecks]],
+                       promoted: Mapping[str, Sequence[str]]) -> list[CheckGroup]:
+    """The groups a merge round's errors go back to (_attributed).
+
+    In a full execution repair (maintainer ruling 2026-12-06) each error goes to the re-authored groups it names, and a
+    pinned group it also names stays exactly as reviewed: that part was admitted and reviewed as it is, so the conflict
+    comes from a re-authored part, whose author can resolve it. An error that names only pinned groups goes to them as
+    an explicit, recorded expansion (merge_error): no re-authored author may change a record it does not own, and the
+    only alternative is to hold an attempt one group's correction can save. That group revises its reviewed part in
+    place under its merge errors, and every obligation and preservation rule still holds it."""
+    if build.narrow is None:
+        return _attributed(errors, exc, parts, promoted)
+    chosen: dict[str, CheckGroup] = {}
+    for error in errors:
+        named = _attributed([error], exc, parts, promoted)
+        own = [group for group in named if part_name(group.prefix) in build.narrow]
+        chosen.update((group.prefix, group) for group in own or named)
+    return list(chosen.values())
+
+
+def _expand_redo(build: DividedConstruction, redo: Sequence[CheckGroup]) -> dict[str, Expansion]:
+    """The pinned groups a narrow repair's merge round sends errors to (_merge_attribution), joined to it as merge_error
+    expansions."""
+    if build.narrow is None:
+        return {}
+    expanded: dict[str, Expansion] = dict.fromkeys(sorted(part_names(group.prefix for group in redo) - build.narrow),
+                                                   'merge_error')
+    build.narrow = build.narrow | set(expanded)
+    return expanded
+
+
+def _note_redo(build: DividedConstruction, attempt: _Attempt, redo: Sequence[CheckGroup],
+               expanded: Mapping[str, Expansion], merge_round: int) -> None:
+    if build.narrow is not None:
+        note_round(attempt.budget, _part_universe(build),
+                   RepairRound('full', f'merge-{merge_round}', part_names(group.prefix for group in redo), expanded))
+
+
+async def _corrected_global(build: DividedConstruction, attempt: _Attempt, validate: Callable[[dict[str, Any]], Any],
+                            parts: dict[str, tuple[CheckGroup, ShardChecks]], merge_round: int,
+                            ) -> tuple[dict[str, Any], dict[str, tuple[CheckGroup, ShardChecks]]]:
+    """A narrow repair's global correction (maintainer ruling 2026-12-06): the global author revises its part as the
+    merge errors ask, and every group keeps the part it has unless the new global part no longer admits it (stale), for
+    example because a global check or install it relies on was renamed or retired. Only stale groups are authored again.
+
+    Dettmore resume-012c and resume-012d: after a global correction every group re-authored, and the last merge round
+    held on a reviewed record one of them dropped. A global part that was pinned joins the repair (merge_error)."""
+    global_data = await _global_part(attempt, validate)
+    build.global_part = global_data
+    summary = global_summary(global_data)
+    stale = {group.prefix: group for group, part in parts.values() if not build.admits(group, part, summary=summary)}
+    if stale:
+        authored = await build.author_all(summary=summary, probes=attempt.budget.probe_reports, groups=list(stale.values()))
+        parts = {**{prefix: entry for prefix, entry in parts.items() if prefix not in stale}, **authored}
+    narrow = build.narrow or frozenset()
+    expanded: dict[str, Expansion] = {**({} if GLOBAL in narrow else {GLOBAL: 'merge_error'}),
+                                      **dict.fromkeys(sorted(part_names(stale) - narrow), 'stale')}
+    build.narrow = narrow | {GLOBAL} | part_names(stale)
+    note_round(attempt.budget, _part_universe(build),
+               RepairRound('full', f'merge-{merge_round}', {GLOBAL, *part_names(stale)}, expanded))
+    return global_data, parts
 
 
 def _drop_answered_merge_errors(feedback: Mapping[str, Any], errors: list[dict[str, Any]],
@@ -2782,9 +2884,14 @@ async def _global_and_groups(build: DividedConstruction, attempt: _Attempt, vali
     A group started from the base part keeps its part when the same group admission accepts it under the new global
     summary, which is what it would have met after the global author. Only the groups it rejects are authored again, from
     the new summary; the merge and every admission rule run as before. The global and the groups together stay within the
-    configured concurrency.
+    configured concurrency. A pinned global part (an execution repair that does not re-author it, _pinned_global) is
+    used as it is, and no global author runs.
     """
     budget, plan = attempt.budget, attempt.delta
+    if (pinned := _pinned_global(build, attempt)) is not None:
+        build.global_part = pinned
+        return pinned, (await build.author_all(summary=global_summary(pinned), probes=budget.probe_reports, groups=groups)
+                        if groups else {})
     delta_base = None if plan is None else plan.base_global(build.groups)
     if base is None or not groups or build.concurrency <= 1:
         global_data = await _global_part(attempt, validate, delta_base)
@@ -3184,41 +3291,126 @@ def _declared_scope(plan: DeltaPlan | None, manifest: EnvironmentManifest, group
 
 async def _author_round(build: DividedConstruction, attempt: _Attempt, validate: Callable[[dict[str, Any]], Any],
                         ) -> tuple[dict[str, Any], dict[str, tuple[CheckGroup, ShardChecks]]]:
-    """The global part and every group's part for a fresh round. A delta repair authors only the touched groups and
-    every other group carries its failed part; a coverage revision authors only the groups its findings name and
+    """The global part and every group's part for a fresh round.
+
+    An execution repair (maintainer ruling 2026-12-06) authors only the parts it re-authors (DeltaPlan.parts for a
+    delta, build.narrow for the full repair) and carries every other part as reviewed: the global part and each untouched
+    group exactly as the failed accepted (or reviewed) manifest has them. A carried group the new global part no longer
+    admits is authored again, as a recorded expansion. A coverage revision authors only the groups its findings name and
     carries the rest when they still admit."""
     plan = attempt.delta
-    carry = build.untouched() if plan is None and build.revising else []
+    narrow = build.narrow if plan is None and not build.revising else None
+    owed: dict[str, Expansion] = {}
+    if plan is not None and (owed := _owed_parts(attempt, build, plan.parts)):
+        plan = attempt.delta = build.delta = replace(plan, expanded=plan.expanded | set(owed))
+    elif narrow is not None and (owed := _owed_parts(attempt, build, narrow)):
+        narrow = build.narrow = narrow | set(owed)
+    carry = (build.untouched() if build.revising else _pinned_groups(build, narrow)) if plan is None else []
     build.revising = False
     kept = {group.prefix for group in carry}
     groups = ([group for group in build.groups if group.prefix not in kept] if plan is None
               else [group for group in build.groups if plan.group_touched(group)])
+    pinned = _pinned_global(build, attempt)
     global_data, authored = await _global_and_groups(build, attempt, validate, _speculative_base(build, attempt), groups)
+    if plan is not None:
+        return global_data, await _delta_parts(build, attempt, global_data, authored, owed)
+    stale: list[str] = []
     if carry:
-        authored = {**authored, **await _carry_untouched(build, carry, global_summary(global_data),
-                                                         attempt.budget.probe_reports)}
-    if plan is None:
-        return global_data, authored
+        carried, stale = await _carry_untouched(build, carry, global_summary(global_data), attempt.budget.probe_reports)
+        authored = {**authored, **carried}
+    if narrow is not None:
+        expanded: dict[str, Expansion] = {**owed, **dict.fromkeys(part_names(stale) - narrow, 'stale')}
+        build.narrow = narrow | part_names(stale) | ({GLOBAL} if pinned is None else set())
+        note_round(attempt.budget, _part_universe(build), RepairRound(
+            'full', 'construction', {*(part_name(group.prefix) for group in groups), *part_names(stale),
+                                     *([GLOBAL] if pinned is None else [])}, expanded))
+    return global_data, authored
+
+
+def _part_universe(build: DividedConstruction) -> set[str]:
+    return {GLOBAL, *(group.prefix for group in build.groups)}
+
+
+def _pinned_groups(build: DividedConstruction, narrow: frozenset[str] | None) -> list[CheckGroup]:
+    """The groups a full execution repair carries as reviewed: every group it does not re-author."""
+    if narrow is None:
+        return []
+    return [group for group in build.groups if part_name(group.prefix) not in narrow]
+
+
+def _pinned_global(build: DividedConstruction, attempt: _Attempt) -> dict[str, Any] | None:
+    """The global part an execution repair carries as reviewed when it does not re-author it: a delta's failed global
+    part, or the full repair's reviewed one. None when the global author runs (build.narrow is None during a coverage
+    revision and after a rescope)."""
+    plan = attempt.delta
+    if plan is not None:
+        return None if plan.global_touched else plan.base_global(build.groups)
+    narrow = build.narrow
+    if narrow is None or GLOBAL in narrow:
+        return None
+    return _speculative_base(build, attempt)
+
+
+def _owed_parts(attempt: _Attempt, build: DividedConstruction, parts: Collection[str]) -> dict[str, Expansion]:
+    """Parts an open review finding needs, as review_finding expansions: the global part, whose author answers every
+    open finding (validate_finding_responses refuses a candidate that leaves one unanswered), and each group a finding
+    routes to (finding_parts). A delta adds only a group that owns a closure record, as before the ruling: no other
+    record of it may change. Only parts not already in ``parts``; nothing when no finding is open."""
+    ledger = attempt.budget.finding_ledger
+    open_ids = set(ledger.open_ids()) if ledger is not None else set()
+    if not open_ids or ledger is None:
+        return {}
+    named = {owner for record in ledger.records if record.id in open_ids
+             for owner in finding_parts(record.proposal.affected_ids, build.groups)}
+    plan = attempt.delta
+    groups = {part_name(owner) for owner in named if owner != GLOBAL_OWNER
+              and (plan is None or any(owns(owner, identifier) for identifier in plan.closure))}
+    return dict.fromkeys(sorted({GLOBAL, *groups} - set(parts)), 'review_finding')
+
+
+async def _delta_parts(build: DividedConstruction, attempt: _Attempt, global_data: dict[str, Any],
+                       authored: dict[str, tuple[CheckGroup, ShardChecks]], owed: Mapping[str, Expansion],
+                       ) -> dict[str, tuple[CheckGroup, ShardChecks]]:
+    """A delta's parts: every untouched group's failed part and the touched groups' authored parts, each with the
+    mappings and dependencies on a global check the global author retired moved to its replacement (retirement_renames).
+    A carried group the new global part no longer admits joins the repair as a recorded expansion and is authored as a
+    delta of its own closure (maintainer ruling 2026-12-06: of the untouched groups, only stale ones re-author)."""
+    plan = cast('DeltaPlan', attempt.delta)
     renames = retirement_renames(plan.base_global(build.groups), global_data)
-    return global_data, {prefix: (group, ShardChecks.model_validate(renamed_part(part.model_dump(mode='json'), renames)))
-                         for prefix, (group, part) in {**_carried_parts(plan, build.groups), **authored}.items()}
+
+    def renamed(entries: Mapping[str, tuple[CheckGroup, ShardChecks]]) -> dict[str, tuple[CheckGroup, ShardChecks]]:
+        return {prefix: (group, ShardChecks.model_validate(renamed_part(part.model_dump(mode='json'), renames)))
+                for prefix, (group, part) in entries.items()}
+
+    carried = renamed(_carried_parts(plan, build.groups))
+    summary = global_summary(global_data)
+    stale = [group for group, part in carried.values() if not build.admits(group, part, summary=summary)]
+    if stale:
+        plan = attempt.delta = build.delta = replace(plan, expanded=plan.expanded | part_names(g.prefix for g in stale))
+        carried = {prefix: entry for prefix, entry in carried.items() if entry[0] not in stale}
+        authored = {**authored, **await build.author_all(summary=summary, probes=attempt.budget.probe_reports,
+                                                         groups=stale)}
+    note_round(attempt.budget, _part_universe(build), RepairRound(
+        'delta', 'construction', {*part_names(authored), *([GLOBAL] if plan.global_touched else [])},
+        {**owed, **dict.fromkeys(part_names(group.prefix for group in stale), 'stale')}))
+    return {**carried, **renamed(authored)}
 
 
 async def _carry_untouched(build: DividedConstruction, carry: Sequence[CheckGroup], summary: Mapping[str, Any],
-                           probes: Sequence[Any]) -> dict[str, tuple[CheckGroup, ShardChecks]]:
-    """A revision's untouched groups keep their reviewed part when it admits under the new global part; the others
-    are authored again from it, as a group started early would be."""
+                           probes: Sequence[Any]) -> tuple[dict[str, tuple[CheckGroup, ShardChecks]], list[str]]:
+    """Untouched groups keep their reviewed part when it admits under the new global part; the others are authored again
+    from it, as a group started early would be. Returns the parts and the prefixes authored again (stale)."""
     carried: dict[str, tuple[CheckGroup, ShardChecks]] = {}
     stale: list[CheckGroup] = []
     for group in carry:
-        part = ShardChecks.model_validate(build.obligations[group.prefix])
+        part = ShardChecks.model_validate(build.obligations.get(group.prefix) or {'checks': [], 'criterion_checks': {}})
         if build.admits(group, part, summary=summary):
             carried[group.prefix] = (group, part)
         else:
             stale.append(group)
     if stale:
         carried.update(await build.author_all(summary=summary, probes=probes, groups=stale))
-    return carried
+    return carried, [group.prefix for group in stale]
 
 
 def _carried_parts(plan: DeltaPlan, groups: Sequence[CheckGroup]) -> dict[str, tuple[CheckGroup, ShardChecks]]:
@@ -3349,6 +3541,8 @@ def _divided_revision(attempt: _Attempt, build: DividedConstruction, assessment:
     build.previous = parts_from_manifest(attempt.prior_manifests[-1], build.groups)
     build.obligations = dict(build.previous)
     build.revising = True
+    # Review-driven from here: the revision carries the groups no finding names (untouched), as outside a repair.
+    build.narrow = None
     messages = attempt.messages
     del messages[2:]
     base = build.global_part or {}

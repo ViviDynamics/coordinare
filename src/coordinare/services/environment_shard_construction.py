@@ -772,6 +772,10 @@ class DividedConstruction:
     carrier_process_policy: dict[str, Any] | None = None
     # Set by a coverage revision: its next build carries the groups no finding or feedback names (see ``untouched``).
     revising: bool = False
+    # A full execution repair (maintainer ruling 2026-12-06): the parts it re-authors, by group prefix or 'global'
+    # (repair_parts, plus each recorded expansion). Every other part is carried as reviewed. None outside one: every part
+    # is authored, as before. A delta repair reads the same set from its plan (DeltaPlan.parts).
+    narrow: frozenset[str] | None = None
     # A delta repair's refusal of reads outside the reviewed scope, which the global author already met. nare-native-031:
     # a check author read a test file outside it, and the read reopened scope review on the attempt's last coverage
     # revision.
@@ -981,7 +985,8 @@ class DividedConstruction:
 # Bumped whenever what a delta author is shown changes, so a part saved under an earlier brief is never replayed:
 # 2 = repair feedback lists failures first and per owner (e2e-06's authors saw only consequences).
 # 3 = closure records a past execution fixed are named (fixed_ids, fixed_check_ids).
-DELTA_BRIEF_VERSION = 3
+# 4 = touched_parts names only the parts the repair re-authors (repair_parts, maintainer ruling 2026-12-06).
+DELTA_BRIEF_VERSION = 4
 
 
 def delta_part_key(triage_digest: str, process_policy: Mapping[str, Any] | None, revision: int = 0) -> str:

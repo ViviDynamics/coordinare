@@ -447,7 +447,11 @@ reopening it is refused for that finding, and the refusal is recorded), and a re
 the next round without a model call while every input it cites is unchanged. Nothing is carried across a change of
 source commit, image, capabilities or review policy. An execution repair defaults to a delta: only the records the failed
 execution implicates are re-authored, as changed and added records, and an unchanged record keeps its standing. If the
-delta cannot be admitted or is not accepted by review, the full repair runs while budget remains. Set
+delta cannot be admitted or is not accepted by review, the full repair runs while budget remains. In a divided build
+either repair re-authors only the check groups that hold a failed record, and the global part only when a failed record
+or its cause is global; every other part is carried exactly as reviewed unless the repaired global part no longer
+admits it, a merge error names only it, or an open finding names it. The attempt summary's `repair_rounds` lists the
+parts each round re-authored and pinned, with the reason for each expansion. Set
 `manifest_delta_repair: false` to use the full repair for every execution repair. All categories share the original
 aggregate deadline, model-call and source-read limits. A new candidate, new reviewer,
 cache generation or daemon restart never renews them. The old `manifest_max_repairs`

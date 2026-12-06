@@ -38,9 +38,11 @@ from coordinare.services.environment_repair_triage import (
     depends_on_closure,
     is_admission,
     part_of,
+    repair_parts,
 )
 from coordinare.services.environment_shard_construction import (
     CheckGroup,
+    base_prefix,
     global_view,
     owns,
     parts_from_manifest,
@@ -348,27 +350,46 @@ class DeltaPlan:
     # Records that failed the same way in the last two executions (budget.repeated_failures): guard_part refuses a
     # part that leaves one as it ran or still runs its failing statement.
     repeated: tuple[RepeatedFailure, ...] = ()
+    # Parts added to repair_parts during this repair, each for a reason the attempt records (environment_narrow_repair):
+    # a carried group the new global part no longer admits, or one whose records an open review finding names.
+    expanded: frozenset[str] = frozenset()
 
     @property
     def closure(self) -> frozenset[str]:
         return frozenset(self.triage.closure_ids)
 
     @property
+    def parts(self) -> frozenset[str]:
+        """The parts this repair re-authors (maintainer ruling 2026-12-06): the owners of its failed records, the global
+        part when a failure's cause is global (repair_parts), and the recorded expansions. Every other part is carried
+        exactly as the failed accepted manifest has it."""
+        return frozenset(repair_parts(self.triage)) | self.expanded
+
+    @property
     def touched(self) -> frozenset[str]:
-        return frozenset(self.triage.touched_parts)
+        return self.parts
+
+    @property
+    def global_touched(self) -> bool:
+        return GLOBAL in self.parts
 
     @property
     def digest(self) -> str:
         return self.triage.digest
 
     def group_touched(self, group: CheckGroup) -> bool:
-        """A group is touched when a closure check is one it owns, including the split remainders under its prefix."""
-        return any(owns(group.prefix, identifier) for identifier in self.closure)
+        """A group is touched when it owns a failed record (a root), including a split remainder under its prefix, or
+        when a recorded expansion added it (a remainder of an expanded group is touched with it).
+
+        Until the 2026-12-06 ruling a group was touched when it owned any closure check, so a group whose checks only
+        depended on a failed global check (consequences that never ran) was re-authored though nothing in it failed."""
+        return (any(owns(group.prefix, identifier) for identifier in self.triage.roots)
+                or base_prefix(group.prefix) in self.expanded)
 
     def brief(self, *, divided: bool) -> dict[str, Any]:
         """What a repair author is shown: the failure's roots and consequences, and the closure records and criteria."""
         return {'rejected_manifest_digest': self.base.digest(), 'roots': self.triage.roots,
-                'consequences': list(self.triage.consequences)[:64], 'touched_parts': list(self.triage.touched_parts),
+                'consequences': list(self.triage.consequences)[:64], 'touched_parts': sorted(self.parts),
                 'criterion_ids': list(self.triage.criterion_ids), 'requirement_ids': list(self.triage.requirement_ids),
                 'closure_records': self.closure_global() if divided else self.closure_records(),
                 'closure_criteria': self.closure_criteria(),
@@ -490,7 +511,7 @@ class DeltaPlan:
         before, after = part_records(base), part_records(candidate)
         refuse_frozen(frozen_records(before, after, self.triage))
         # A check group's part holds no installs and cannot see the global part: its failed checks are judged only when
-        # the closure leaves the global part untouched, so nothing it relies on can change elsewhere.
+        # the repair leaves the global part pinned (parts), so nothing it relies on can change elsewhere.
         refuse_unrepaired_roots(before, after, self.triage, PartView(
             _ids_of(base.get('install')), _ids_of(candidate.get('install')),
             environment_changed='install' not in base and GLOBAL in self.touched, repeated=self.repairable_repeats))

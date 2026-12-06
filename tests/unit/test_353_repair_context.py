@@ -172,7 +172,7 @@ def test_a_delta_brief_names_the_closure_records_a_past_execution_fixed(monkeypa
     monkeypatch.setattr(DeltaPlan, 'closure_records', lambda _self, owner=None: {})
     monkeypatch.setattr(DeltaPlan, 'closure_criteria', lambda _self, criteria=None: {})
     triage = SimpleNamespace(closure_ids=['check-tool', 'install-tool'], touched_parts=[], requirement_ids=[],
-                             criterion_ids=[], roots=[], consequences=[])
+                             criterion_ids=[], roots={}, consequences=[])
     base = SimpleNamespace(digest=lambda: 'd' * 64)
     plan = DeltaPlan(base=base, triage=triage, fixed=frozenset({'check-tool', 'check-other'}))
     assert plan.brief(divided=False)['fixed_ids'] == ['check-tool']

@@ -10,6 +10,7 @@ from typing import Any, cast
 import pytest
 from coordinare_service_inference.environment.models import ShardChecks
 
+from coordinare.services.environment_attempt import AttemptBudget
 from coordinare.services.environment_delta import (
     DELTA_FALLBACK,
     DeltaPlan,
@@ -91,9 +92,10 @@ async def test_a_delta_round_renames_a_retired_global_check_in_carried_and_autho
 
     monkeypatch.setattr(discovery_module, '_global_and_groups', global_and_groups)
     monkeypatch.setattr(discovery_module, '_carried_parts', lambda _plan, _groups: {'c01-': (c01, carried)})
-    plan = SimpleNamespace(group_touched=lambda group: group.prefix == 'c00-', base_global=lambda _groups: BASE)
-    build = SimpleNamespace(groups=[c00, c01], revising=False)
-    attempt = SimpleNamespace(delta=plan, budget=SimpleNamespace(probe_reports=[]))
+    plan = SimpleNamespace(group_touched=lambda group: group.prefix == 'c00-', base_global=lambda _groups: BASE,
+                           parts=frozenset({'c00-', 'global'}), global_touched=True)
+    build = SimpleNamespace(groups=[c00, c01], revising=False, narrow=None, admits=lambda *_args, **_kwargs: True)
+    attempt = SimpleNamespace(delta=plan, budget=AttemptBudget())
     monkeypatch.setattr(discovery_module, '_speculative_base', lambda *_args: None)
     _global, parts = await discovery_module._author_round(build, attempt, lambda data: data)  # type: ignore[arg-type]
     assert parts['c01-'][1].criterion_checks == {'S9': ['check-replay-r1']}
