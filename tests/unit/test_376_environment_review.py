@@ -125,7 +125,7 @@ async def test_schema_and_domain_criteria_are_preserved(tmp_path: Any) -> None:
         await run_environment_phase(request)
     assert caught.value.code == 'attempt_schema_limit'
     assert 'review_citations_invalid' in request.budget.validation_codes
-    assert request.budget.schema_repairs == request.budget.max_schema_repairs
+    assert request.budget.reviewer_schema_repairs == request.budget.max_schema_repairs
 
 
 @pytest.mark.asyncio

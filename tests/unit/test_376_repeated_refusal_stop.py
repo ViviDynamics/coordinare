@@ -71,7 +71,7 @@ async def test_a_repair_phase_refused_the_same_way_three_times_stops_as_its_corr
 
     assert result.status == 'held' and result.hold_code == 'attempt_schema_limit'
     assert len(transport.requests) == REPEATED_REFUSAL_LIMIT == 3
-    assert budget.schema_repairs == 2  # the third refusal is not answered, as a spent allowance's is not
+    assert budget.reviewer_schema_repairs == 2  # the third refusal is not answered, as a spent allowance's is not
     assert 'repeated_refusal' in budget.validation_codes
     assert budget.repeated_refusals == [{'phase': 'review', 'role': 'reviewer', 'codes': ['scope_required_check_mapping'],
                                          'ids': ['S9f138e018ef62d8a', 'c00-bundle-check'], 'count': 3}]
@@ -106,7 +106,7 @@ async def test_a_phase_outside_a_repair_spends_its_allowance_as_before() -> None
     transport = Replies('')
     result = await NareRuntime(transport=transport).run(replace(request(_refusing(S9F138)), budget=budget))
 
-    assert result.hold_code == 'attempt_schema_limit' and budget.schema_repairs == 4
+    assert result.hold_code == 'attempt_schema_limit' and budget.reviewer_schema_repairs == 4
     assert not budget.repeated_refusals and result.hold_detail is None
 
 

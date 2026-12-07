@@ -56,6 +56,7 @@ from coordinare.services.environment_attempt import (
     PROBE_BATCH_CEILING,
     REPAIR_COUNTERS,
     REPAIR_LIMITS,
+    REVIEWER_SCHEMA_REPAIRS,
     SCHEMA_BACKSTOP_FACTOR,
     AttemptBudget,
     EnvironmentDiscoveryError,
@@ -259,6 +260,8 @@ class RepairJournal(BaseModel):
     verification_reads: int = Field(default=0, ge=0)
     schema_repairs: int = Field(default=0, ge=0, le=SCHEMA_BACKSTOP_FACTOR * REPAIR_LIMITS["schema"])
     agent_phase_schema_repairs: dict[str, NonNegativeInt] = Field(default_factory=dict)
+    # Reviewer phases' schema corrections, against their own attempt-wide allowance (REVIEWER_SCHEMA_REPAIRS).
+    reviewer_schema_repairs: int = Field(default=0, ge=0, le=REVIEWER_SCHEMA_REPAIRS)
     coverage_revisions: int = Field(default=0, ge=0, le=REPAIR_LIMITS["coverage"])
     scope_revisions: int = Field(default=0, ge=0, le=REPAIR_LIMITS["scope"])
     execution_repairs: int = Field(default=0, ge=0, le=REPAIR_LIMITS["execution"])
@@ -643,6 +646,8 @@ def _save_agent_accounting(journal: RepairJournal, budget: AttemptBudget) -> Non
                                            for key, value in budget.agent_evidence_phase_errors.items()}
     journal.agent_phase_schema_repairs = {key: max(journal.agent_phase_schema_repairs.get(key, 0), value)
                                       for key, value in budget.agent_phase_schema_repairs.items()}
+    journal.reviewer_schema_repairs = max(getattr(journal, 'reviewer_schema_repairs', 0),
+                                          getattr(budget, 'reviewer_schema_repairs', 0))
     journal.trial_runs = max(journal.trial_runs, budget.trial_runs)
     journal.shard_schema_repairs = max(journal.shard_schema_repairs, budget.shard_schema_repairs)
     journal.agent_checkpoints = {key: value.model_copy(deep=True) for key, value in budget.agent_checkpoints.items()}
@@ -704,7 +709,8 @@ def _budget(journal: RepairJournal, now: float) -> AttemptBudget:
         if getattr(journal, name) > limit:
             _refuse(f"environment {name} limit exceeded after configuration change", code=HOLD_CODES[kind])
     budget.schema_repairs = journal.schema_repairs
-    budget.agent_phase_schema_repairs = dict(journal.agent_phase_schema_repairs)
+    budget.agent_phase_schema_repairs, budget.reviewer_schema_repairs = (dict(journal.agent_phase_schema_repairs),
+                                                                         journal.reviewer_schema_repairs)
     budget.coverage_revisions = journal.coverage_revisions
     budget.scope_revisions = journal.scope_revisions
     budget.execution_repairs = journal.execution_repairs
@@ -1487,6 +1493,7 @@ def prepare_repair(cache: EnvCacheState, *, now: float | None = None) -> tuple[E
     # rounds used six of e2e-11's eight, leaving its repair two.
     journal.schema_repairs = 0
     journal.agent_phase_schema_repairs = {}
+    journal.reviewer_schema_repairs = 0
     # Maintainer ruling (2026-11-23): coverage revisions too. nare-native-031 held on attempt_coverage_limit in its
     # sixth generation: the first manifest's review used four of the attempt's eight, and five repairs the rest.
     journal.coverage_revisions = 0

@@ -68,7 +68,7 @@ async def test_two_alternating_replies_stop_on_the_third_repeat() -> None:
 
     # FULL, CUT, FULL, CUT, FULL: the third identical FULL and parse failure stops the phase, unanswered.
     assert result.status == 'held' and result.hold_code == 'attempt_schema_limit'
-    assert len(transport.requests) == 5 and budget.schema_repairs == 4
+    assert len(transport.requests) == 5 and budget.reviewer_schema_repairs == 4
     [stop] = budget.repeated_refusals
     assert stop['cycle'] is True and stop['count'] == 3 and stop['codes'] == ['schema_invalid']
     assert result.hold_detail is not None and 'times in this phase' in result.hold_detail
