@@ -82,8 +82,16 @@ async def test_a_repair_phase_refused_the_same_way_three_times_stops_as_its_corr
 
 @pytest.mark.asyncio
 async def test_alternating_refusals_never_stop_early() -> None:
+    """Alternating refusals to replies that change every turn. The same reply drawing the same refusal three times,
+    in a row or not, is the cycle stop's (test_376_repeated_refusal_cycle, maintainer ruling 2026-12-07)."""
+    class Changing(ScriptedTransport):
+        async def turn(self, messages: Any, tools: Any, *, tool_choice: str | None = None) -> Reply:
+            self.requests.append({'messages': messages.copy()})
+            text = json.dumps({'accepted': True, 'turn': len(self.requests)})
+            return Reply([{'type': 'text', 'text': text}], [], Usage(input=10, output=5), 'end_turn')
+
     budget = _repair_budget(max_calls=7)
-    transport = Replies('')
+    transport = Changing('')
     alternating = [S9F138, CHANGED] * 4
     result = await NareRuntime(transport=transport).run(replace(request(_refusing(*alternating)), budget=budget))
 
