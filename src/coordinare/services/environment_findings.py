@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from coordinare_service_inference.environment.findings import FindingResponse
     from coordinare_service_inference.environment.models import (
@@ -109,8 +109,41 @@ def validate_finding_responses(responses: list[FindingResponse], *, ledger: Find
                        'env and paths are not ids); sources name only files you read.', code='review_findings_invalid')
 
 
+DUPLICATE_RETAINED_GUIDANCE = ('A new finding never repeats a retained one: decide that finding in decisions instead, '
+                               'open with this rationale or resolved. Reopening a resolved finding is judged as any '
+                               'reopen is.')
+
+
+def duplicate_finding_errors(proposal: CoverageAssessmentProposal,
+                             records: Sequence[FindingRecord]) -> list[dict[str, Any]]:
+    """A correctable error for each new finding with the category and the (non-empty) affected_ids of a retained one.
+
+    Dettmore resume-012n: reviews 11 to 13 each filed about six new findings for issues the ledger already held open
+    with the same category and affected_ids (gh as F0021, F0026 and F0031; cucumber as F0023, F0028 and F0033), so the
+    open count grew by duplicates alone and the review loop held as not converging. merge_duplicate_findings only
+    merged findings within one review."""
+    retained: dict[tuple[str, frozenset[str]], list[str]] = {}
+    for record in records:
+        proposal_of = getattr(record, 'proposal', None)
+        category, affected = getattr(proposal_of, 'category', None), getattr(proposal_of, 'affected_ids', None)
+        if isinstance(category, str) and affected:
+            retained.setdefault((category, frozenset(affected)), []).append(record.id)
+    errors: list[dict[str, Any]] = []
+    for index, finding in enumerate(proposal.findings):
+        ids = retained.get((finding.category, frozenset(finding.affected_ids))) if finding.affected_ids else None
+        if ids:
+            errors.append({'code': 'review_findings_invalid', 'location': ['assessment', 'findings', str(index)],
+                           'retained_ids': ids,
+                           'guidance': f'finding {index} repeats {", ".join(ids)} (same category and affected_ids). '
+                                       + DUPLICATE_RETAINED_GUIDANCE})
+    return errors
+
+
 def apply_finding_review(ledger: FindingLedger, *, manifest: EnvironmentManifest,
                          proposal: CoverageAssessmentProposal, reviewer_inputs: Mapping[str, str]) -> FindingLedger:
+    if duplicates := duplicate_finding_errors(proposal, ledger.records):
+        named = '; '.join(error['guidance'].removesuffix(DUPLICATE_RETAINED_GUIDANCE).strip() for error in duplicates)
+        refuse_finding(f'{named} {DUPLICATE_RETAINED_GUIDANCE}', location=tuple(duplicates[0]['location']))
     result = apply_evidence_review(ledger, subject=ReviewSubject(manifest.source_commit, manifest.digest(), _ids(manifest)),
         proposal=proposal, reviewer_inputs=reviewer_inputs)
     # Executable review only: a source review's indeterminate on unknown applicability still holds as designed.
