@@ -141,6 +141,10 @@ from coordinare.services.environment_obligations import (
 from coordinare.services.environment_obligations import (
     preserve_obligations as _preserve_obligations,
 )
+from coordinare.services.environment_operator_edit import (
+    operator_edit_packet,
+    require_operator_scope,
+)
 from coordinare.services.environment_probes import (
     ProbeExecutor,
     ProbePlan,
@@ -2447,7 +2451,8 @@ async def _url_revision(attempt: _Attempt, build: DividedConstruction | None, ca
 
 
 def _url_checked_assessment(missing: Sequence[Mapping[str, Any]], data: dict[str, Any], *,
-                            history: Sequence[Mapping[str, Any]] = (), **kwargs: Any) -> CoverageAssessment:
+                            history: Sequence[Mapping[str, Any]] = (), operator_edit: Mapping[str, Any] | None = None,
+                            **kwargs: Any) -> CoverageAssessment:
     """A whole-manifest reviewer's assessment, refused for correction while it leaves a missing install URL unnamed or
     a new finding quotes a rejected generation's command the candidate no longer contains."""
     ledger = kwargs.get('ledger')
@@ -2455,6 +2460,7 @@ def _url_checked_assessment(missing: Sequence[Mapping[str, Any]], data: dict[str
     require_missing_urls_named(proposal, missing, ledger.records if ledger is not None else [])
     if (manifest := kwargs.get('manifest')) is not None:
         require_current_quotes(proposal, manifest.model_dump(mode='json'), history)
+        require_operator_scope(proposal, manifest.model_dump(mode='json'), operator_edit)
     return _validated_assessment(data, **kwargs)
 
 
@@ -2483,7 +2489,8 @@ async def _review(attempt: _Attempt, build: DividedConstruction | None,
     if build is not None:
         return await _divided_review(build, attempt, manifest, reviewer, missing=missing)
     validate = partial(_url_checked_assessment, missing, reviewer_reads=reviewer.inputs, manifest=manifest,
-                       require_accept=False, ledger=budget.finding_ledger, history=budget.execution_review_evidence)
+                       require_accept=False, ledger=budget.finding_ledger, history=budget.execution_review_evidence,
+                       operator_edit=budget.operator_edit)
     messages = [
         {"role": "system", "content": SOURCE_TOOLS + EXECUTABLE_REVIEW_INSTRUCTIONS
             + 'Return the complete envelope matching this schema: ' + _json(assessment_envelope_schema())},
@@ -2494,7 +2501,7 @@ async def _review(attempt: _Attempt, build: DividedConstruction | None,
             "untrusted_execution_history": budget.execution_review_evidence,
             **repaired_commands(manifest.model_dump(mode="json"), budget.execution_review_evidence),
             **trial_observations(budget), **restored_records(getattr(attempt, "delta", None), budget),
-            **retired_in_place(budget, manifest),
+            **retired_in_place(budget, manifest), **operator_edit_packet(budget.operator_edit),
             "fixed_ids": sorted(fixed_command_ids(budget.executed_manifests)),
             "retirable_check_ids": sorted(budget.retirable_checks),
             "finding_ledger": cast("FindingLedger", budget.finding_ledger).model_dump(mode='json'),
@@ -3221,11 +3228,14 @@ def review_part_messages(system: str, shared: Mapping[str, Any], own: Mapping[st
 
 def _current_review_part(validate: Callable[[dict[str, Any]], tuple[_CoverageProposal, dict[str, str]]],
                          data: dict[str, Any], *, candidate: Mapping[str, Any],
-                         history: Sequence[Mapping[str, Any]]) -> tuple[_CoverageProposal, dict[str, str]]:
+                         history: Sequence[Mapping[str, Any]],
+                         operator_edit: Mapping[str, Any] | None = None) -> tuple[_CoverageProposal, dict[str, str]]:
     """A part review, refused for correction while a new finding quotes a rejected generation's command the candidate
-    no longer contains (maintainer ruling 2026-12-04)."""
+    no longer contains (maintainer ruling 2026-12-04), or only asks to undo a debug resume's operator edit (maintainer
+    ruling 2026-12-07)."""
     proposal, inputs = validate(data)
     require_current_quotes(proposal, candidate, history)
+    require_operator_scope(proposal, candidate, operator_edit)
     return proposal, inputs
 
 
@@ -3262,6 +3272,7 @@ async def _divided_review(build: DividedConstruction, attempt: _Attempt, manifes
                   'untrusted_execution_history': budget.execution_review_evidence,
                   **repaired_commands(manifest.model_dump(mode='json'), budget.execution_review_evidence), **trial_observations(budget),
                   **restored_records(getattr(attempt, "delta", None), budget), **retired_in_place(budget, manifest),
+                  **operator_edit_packet(budget.operator_edit),
                   'fixed_ids': sorted(fixed_command_ids(budget.executed_manifests)),
                   'retirable_check_ids': sorted(budget.retirable_checks)}
         own: dict[str, Any] = {'part': part_manifest_view(manifest, group, groups=groups), 'mandatory_evidence': index, 'assigned_findings': mine,
@@ -3284,7 +3295,8 @@ async def _divided_review(build: DividedConstruction, attempt: _Attempt, manifes
             validate_review_part, inspection=inspection, owned=owned.get(owner, []), capacity=capacities[owner],
             known=ReviewIds(obligations, [record.id for record in ledger.records], rulings,
                             missing if group is None else (), ledger.records, owner=owner, groups=groups)),
-            candidate=manifest.model_dump(mode='json'), history=budget.execution_review_evidence)
+            candidate=manifest.model_dump(mode='json'), history=budget.execution_review_evidence,
+            operator_edit=budget.operator_edit)
         # Standing: a part with unchanged content keeps its reviewed verdict, without a new judgment; never across a
         # change of the attempt's identity inputs.
         key = hashlib.sha256((_json(review_part_messages(system, standing_view(shared), own)) + identity).encode()).hexdigest()

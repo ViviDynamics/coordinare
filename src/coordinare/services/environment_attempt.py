@@ -246,6 +246,9 @@ class AttemptBudget:
     # Native repair phases stopped early on the same refusal repeated (maintainer ruling 2026-12-06): phase, role,
     # codes and ids only.
     repeated_refusals: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    # A debug resume's operator edit (environment_operator_edit.operator_edit_record): the edited ids, the reason and
+    # each record as edited. None in every fresh and reviewed run.
+    operator_edit: dict[str, Any] | None = field(default=None, repr=False)
     # Native model requests resent for an HTTP status nare's shared rule does not resend (a gateway 500), by status.
     agent_retry_statuses: dict[str, int] = field(default_factory=dict, repr=False)
     agent_checkpoints: dict[str, CheckpointReference] = field(default_factory=dict, repr=False)
