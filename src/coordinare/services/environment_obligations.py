@@ -196,7 +196,7 @@ def stopped_at_ceiling(result: CheckResult, check: Command) -> bool:
 
 def retirable_check_ids(history: object, *, source_commit: str) -> frozenset[str]:
     """Required checks that failed after running, or that the runner stopped at the check ceiling (stopped_at_ceiling),
-    in some execution and passed in none: only these may be retired. Every rule that judges a retirement reads this
+    in some execution and passed in none while required: only these may be retired. Every rule that judges a retirement reads this
     set (the budget's retirable_checks)."""
     failed: set[str] = set()
     passed: set[str] = set()
@@ -210,7 +210,11 @@ def retirable_check_ids(history: object, *, source_commit: str) -> frozenset[str
             for result in VerificationReport.model_validate(data).results:
                 if result.id not in checks:
                     continue
-                if result.status == "pass":
+                # Dettmore resume-012o: c00-skills-wiring, retired in place by a reviewed repair, passed as the retired
+                # (not required) record once install-gh existed; that pass made it unretirable, so its reviewed
+                # retirement read as a changed executed command and the attempt held before its next repair. Only a
+                # pass while required fixes a check; a retired record's pass leaves its retirement standing.
+                if result.status == "pass" and result.required:
                     passed.add(result.id)
                 elif (result.required and result.status == "fail" and (
                         result.exit_code is not None or result.duration_seconds > 0)) or stopped_at_ceiling(
