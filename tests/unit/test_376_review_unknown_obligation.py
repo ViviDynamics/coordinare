@@ -90,7 +90,8 @@ class Varying(ScriptedTransport):
 
     async def turn(self, messages: Any, tools: Any, **kwargs: Any) -> Reply:
         self.requests.append({'messages': messages.copy()})
-        text = json.dumps({'accepted': len(self.requests) % 2 == 0})
+        # A new reply each turn: two replies alternating would be the cycle stop's (maintainer ruling 2026-12-07).
+        text = json.dumps({'accepted': True, 'turn': len(self.requests)})
         return Reply([{'type': 'text', 'text': text}], [], Usage(input=10, output=5), 'end_turn')
 
 
@@ -108,8 +109,17 @@ def _repair_budget() -> AttemptBudget:
 async def test_an_id_less_refusal_to_changing_replies_is_not_a_repeat() -> None:
     budget = _repair_budget()
     transport = Varying('')
-    await NareRuntime(transport=transport).run(replace(request(_refuse), budget=budget))
+    schema = {'type': 'object', 'properties': {'accepted': {'type': 'boolean'}, 'turn': {'type': 'integer'}},
+              'required': ['accepted']}
+    refused: list[Any] = []
+
+    async def refuse(answer: Any) -> list[AdmissionIssue]:
+        refused.append(answer)
+        return await _refuse(answer)
+
+    await NareRuntime(transport=transport).run(replace(request(refuse), budget=budget, answer_schema=schema))
     assert len(transport.requests) == 6 and not budget.repeated_refusals
+    assert len(refused) == 6  # every reply reached admission and drew the id-less refusal
 
 
 @pytest.mark.asyncio

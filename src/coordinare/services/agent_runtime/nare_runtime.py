@@ -250,6 +250,10 @@ class _Execution:
         # signature of the refusal check() just returned, and the daemon-composed detail of a hold.
         self.refusal: tuple[str | None, int] = (None, 0)
         self.pending_refusal: str | None = None
+        # Charged corrections by (refusal, byte-identical reply), anywhere in the phase (_stop_cycle), and the issues
+        # check() last returned, whose ids a cycle stop names.
+        self.reply_refusals: dict[str, int] = {}
+        self.pending_issues: list[AdmissionIssue] = []
         self.hold_detail: str | None = None
         self.phase_expires_at = time.time() + max(0, min(request.budget.deadline,
             request.phase_deadline or request.budget.deadline) - time.monotonic())
@@ -401,6 +405,7 @@ class _Execution:
         # Dettmore resume-012m: an id-less refusal ("finding refers to unknown manifest obligation", with no finding or
         # id) drew three corrections whatever the reviewer changed, and the stop read them as one refusal repeated. A
         # refusal that names no id is the same refusal only when the reply that drew it is the same as well.
+        self.pending_issues = list(issues)
         refused: list[object] = [[issue.code, issue.message, list(issue.location)] for issue in issues]
         if not refusal_ids(issues):
             refused.append(hashlib.sha256(json.dumps(answer, sort_keys=True).encode()).hexdigest())
@@ -432,10 +437,53 @@ class _Execution:
         else:
             self.refusal = (signature, count + 1 if signature == last else 1)
 
+    def _last_reply(self) -> str:
+        """The text of the model's last reply, as the session holds it: the reply a correction answers."""
+        for message in reversed(self.session.messages):
+            if message.role == 'assistant':
+                blocks = message.content if isinstance(message.content, list) else [{'type': 'text', 'text': message.content}]
+                return ''.join(str(block.get('text', '')) for block in blocks
+                               if isinstance(block, dict) and block.get('type') == 'text')
+        return ''
+
+    def _stop_cycle(self, correction: JsonObject) -> None:
+        """A repair phase stops, as if its corrections had run out, once the same byte-identical reply has drawn the
+        same refusal REPEATED_REFUSAL_LIMIT times anywhere in it (maintainer ruling 2026-12-07).
+
+        Dettmore resume-012p: the delta revision author alternated two replies, a full delta missing one closing brace
+        (refused as incomplete JSON) and a cut-down delta without its install records (refused as obligation_removed),
+        each resent byte for byte four or five times. Neither refusal ever came three times in a row, so the
+        consecutive stop never fired and the phase spent all sixteen corrections. Parse failures count too: their
+        refusal is nare's text, and the reply is hashed as the session holds it. Only charged corrections count."""
+        budget = self.request.budget
+        if not correction['charged'] or not (budget.executed_manifests or budget.repair_triage is not None):
+            return
+        refusal = (self.pending_refusal if correction.get('kind') == 'domain'
+                   else json.dumps(sorted(str(code) for code in correction.get('codes') or [])))
+        key = hashlib.sha256(json.dumps([refusal, self._last_reply()]).encode()).hexdigest()
+        seen = self.reply_refusals.get(key, 0) + 1
+        self.reply_refusals[key] = seen
+        if seen < REPEATED_REFUSAL_LIMIT:
+            return
+        domain = correction.get('kind') == 'domain'
+        codes = (sorted({issue.code for issue in self.pending_issues}) if domain
+                 else ['schema_invalid'])
+        ids = sorted(refusal_ids(self.pending_issues)) if domain else []
+        self.hold_detail = (f"the same reply drew the same refusal ({', '.join(codes)}) {REPEATED_REFUSAL_LIMIT} "
+                            'times in this phase' + (f"; ids {', '.join(ids[:16])}" if ids else ''))
+        budget.repeated_refusals.append({'phase': self.request.identity.phase, 'role': self.request.identity.role,
+                                         'codes': codes, 'ids': ids[:32], 'count': REPEATED_REFUSAL_LIMIT,
+                                         'cycle': True})
+        budget.validation_codes.append('repeated_refusal')
+        self.status, self.hold_code = 'held', 'attempt_schema_limit'
+        refuse_agent('The same reply drew the same refusal again; the phase stops as its corrections would.',
+                     code='attempt_schema_limit')
+
     async def record_correction(self, correction: JsonObject, *, reconcile: bool = False) -> None:
         budget = self.request.budget
         if not self.free_reminder and not reconcile:
             self._count_refusal(correction)
+            self._stop_cycle(correction)
         if self.free_reminder:
             self.free_reminder = False
         elif not correction['charged']:
