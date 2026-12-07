@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol, cast
 
 from nare import Reply
+from nare.transport import Transient, transient
 
 from coordinare.services.agent_runtime.errors import refuse_agent
 from coordinare.services.agent_runtime.request_stage import RequestSelection, RequestStage
@@ -171,6 +172,26 @@ class TransportContext:
     structured_output: str | None = None
 
 
+# Dettmore resume-012l: three HTTP 500s from the OpenAI-compatible gateway, each five to seven minutes into a request,
+# were each terminal for their phase, because nare's shared rule resends 429, 502, 503, 504 and 529 only. One of the
+# three requests, resent unchanged when the harness resumed the phase, then succeeded. A gateway 500 is resent this many
+# times in a row for one request, within nare's own retry policy (its count and wait bound); after that, or for any
+# other status, the failure stands. A deterministic 500 therefore costs at most this many extra requests.
+SERVER_ERROR_RESENDS = 2
+SERVER_ERROR_STATUS = 500
+
+
+def _status(exc: BaseException) -> int | None:
+    """The HTTP status a failure (or anything in its cause chain) carries, as nare's rule reads it."""
+    current: BaseException | None = exc
+    while current is not None:
+        status = getattr(current, 'status_code', None)
+        if type(status) is int:
+            return status
+        current = current.__cause__
+    return None
+
+
 class BudgetTransport:
     """Nare retries re-enter this seam, so every physical request is reserved."""
 
@@ -191,6 +212,23 @@ class BudgetTransport:
         self.supports_structured_output = bool(getattr(inner, 'supports_structured_output', False))
         self.structured_output_modes = getattr(inner, 'structured_output_modes',
             ('json_schema',) if self.supports_structured_output else ())
+        # Consecutive gateway 500s for the request in flight (transient); a reply resets it.
+        self.server_errors = 0
+
+    def transient(self, exc: BaseException) -> Transient | None:
+        """Whether nare's loop may resend a failed request: the inner transport's rule (which this wrapper used to hide,
+        so the Anthropic rail lost its own 500 and overloaded_error rule), else nare's shared one, plus a gateway 500
+        resent at most SERVER_ERROR_RESENDS times in a row. Every resend is a new physical request this seam reserves."""
+        hook = getattr(self.inner, 'transient', None)
+        found = hook(exc) if callable(hook) else transient(exc)
+        if found is not None or _status(exc) != SERVER_ERROR_STATUS:
+            return found
+        if self.server_errors >= SERVER_ERROR_RESENDS:
+            return None
+        self.server_errors += 1
+        self.bridge.budget.agent_retry_statuses[str(SERVER_ERROR_STATUS)] = (
+            self.bridge.budget.agent_retry_statuses.get(str(SERVER_ERROR_STATUS), 0) + 1)
+        return Transient('status', status=SERVER_ERROR_STATUS)
 
     def check_response_schema(self, schema: dict[str, Any]) -> None:
         vet = getattr(self.inner, 'check_response_schema', None)
@@ -256,6 +294,7 @@ class BudgetTransport:
 
     async def _reply(self, receipt: str, record: CallRecord, reply: Reply) -> None:
         self.bridge.failure_code = None
+        self.server_errors = 0
         record.reply = ModelReply(text=''.join(str(block.get('text', '')) for block in reply.content
                                                if block.get('type') == 'text'),
             usage=usage_of(reply) if reply.usage.total_tokens else None, finish_reason=_domain_finish_reason(reply),
