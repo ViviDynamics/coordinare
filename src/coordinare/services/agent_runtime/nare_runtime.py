@@ -381,7 +381,7 @@ class _Execution:
                 refuse_agent('Required prerequisite remains unexecuted.', code=issues[0].code)
             self.prerequisite_reminders.add(issues[0].code)
         elif issues:
-            self._stop_repeated_refusal(issues)
+            self._stop_repeated_refusal(issues, answer)
         if (issues and self.request.shard_corrections is None
                 and not self.free_reminder
                 and self.request.budget.schema_repairs_left(self.correction_key) <= 0):
@@ -389,7 +389,7 @@ class _Execution:
             refuse_agent('Domain correction allowance exhausted.', code='attempt_schema_limit')
         return [asdict(issue) for issue in issues]
 
-    def _stop_repeated_refusal(self, issues: list[AdmissionIssue]) -> None:
+    def _stop_repeated_refusal(self, issues: list[AdmissionIssue], answer: JsonObject) -> None:
         """A repair phase refused the same way REPEATED_REFUSAL_LIMIT times in a row stops as if its corrections had
         run out (maintainer ruling 2026-12-06): a delta falls back to the full repair, a full repair holds.
 
@@ -398,7 +398,13 @@ class _Execution:
         charged corrections count: an uncharged one (a strictly improving reply, or a prerequisite reminder) is
         progress the allowance already forgives, so it is never a step towards the stop, and a refusal that differs,
         charged or not, starts the count again."""
-        signature = json.dumps([[issue.code, issue.message, list(issue.location)] for issue in issues])
+        # Dettmore resume-012m: an id-less refusal ("finding refers to unknown manifest obligation", with no finding or
+        # id) drew three corrections whatever the reviewer changed, and the stop read them as one refusal repeated. A
+        # refusal that names no id is the same refusal only when the reply that drew it is the same as well.
+        refused: list[object] = [[issue.code, issue.message, list(issue.location)] for issue in issues]
+        if not refusal_ids(issues):
+            refused.append(hashlib.sha256(json.dumps(answer, sort_keys=True).encode()).hexdigest())
+        signature = json.dumps(refused)
         self.pending_refusal = signature
         budget = self.request.budget
         if not (budget.executed_manifests or budget.repair_triage is not None):

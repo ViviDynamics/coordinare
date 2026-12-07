@@ -73,6 +73,15 @@ def _response_problem(response: FindingResponse, inspected: Mapping[str, str], k
     return f'{_named([response.finding_id])} has ' + ' and '.join(parts) if parts else ''
 
 
+# Dettmore resume-012m: the single reviewer named scope criterion ids (S9f138..., Sbbd49...) in affected_ids and was
+# refused "finding refers to unknown manifest obligation", with no finding, no id and no rule; one reviewer spent three
+# corrections on it and the last one four, the early stop holding the attempt. The divided review's part reviewers
+# were always told (environment_shard_construction._finding_reference_errors); the single review now is too.
+UNKNOWN_OBLIGATION_GUIDANCE = ('affected_ids must name manifest obligations (requirement, install, check or service '
+                               'ids), never scope criterion ids. Name the check or requirement that should cover a '
+                               'criterion, or leave affected_ids empty.')
+
+
 def manifest_obligation_ids(manifest: EnvironmentManifest) -> set[str]:
     """The ids an executable finding may name."""
     return _ids(manifest)
@@ -186,11 +195,15 @@ def apply_evidence_review(ledger: FindingLedger, *, subject: ReviewSubject, prop
     if len(ledger.records) + len(proposal.findings) > MAX_FINDINGS:
         refuse_finding(f'At most {MAX_FINDINGS-len(ledger.records)} new findings fit; adjudicate retained IDs in decisions instead of re-adding them.',
             code='review_findings_limit', location=('findings',))
-    for finding in proposal.findings:
-        if not set(finding.sources) <= reviewer_inputs.keys():
-            refuse_finding('finding cites unread evidence', code='review_citations_invalid')
-        if not set(finding.affected_ids) <= obligation_ids:
-            refuse_finding('finding refers to unknown manifest obligation', code='review_findings_invalid')
+    for index, finding in enumerate(proposal.findings):
+        location = ('assessment', 'findings', str(index))
+        if unread := [path for path in finding.sources if path not in reviewer_inputs]:
+            refuse_finding(f'finding {index} cites unread evidence ({_named(unread)}): cite only files indexed in '
+                           'mandatory_evidence or read with tools', code='review_citations_invalid',
+                           location=(*location, 'sources'))
+        if unknown := [identifier for identifier in finding.affected_ids if identifier not in obligation_ids]:
+            refuse_finding(f'finding {index} names {_named(unknown)} in affected_ids, which are not manifest '
+                           'obligations. ' + UNKNOWN_OBLIGATION_GUIDANCE, location=(*location, 'affected_ids'))
     for decision in proposal.decisions:
         if not set(decision.sources) <= reviewer_inputs.keys():
             refuse_finding('decision cites unread evidence', code='review_citations_invalid')
