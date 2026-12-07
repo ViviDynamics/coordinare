@@ -102,7 +102,7 @@ async def test_schema_correction_is_charged_once_before_next_call() -> None:
 
     result = await NareRuntime(transport=ScriptedTransport('{"accepted":true}')).run(replace(request(check), budget=budget))
     assert result.status == 'accepted'
-    assert budget.schema_repairs == 1
+    assert budget.reviewer_schema_repairs == 1
     assert budget.coverage_revisions == budget.scope_revisions == budget.execution_repairs == 0
     assert budget.calls == 2
 

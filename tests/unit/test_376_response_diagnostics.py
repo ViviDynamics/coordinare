@@ -87,7 +87,7 @@ async def test_hidden_schema_and_citation_errors_share_one_native_correction() -
     assert admitted == [good]
     feedback = str(transport.requests[1]['messages'])
     assert '2266' in feedback and 'scope_citations_invalid' in feedback
-    assert req.budget.schema_repairs == 1 and req.budget.calls == 2
+    assert req.budget.reviewer_schema_repairs == 1 and req.budget.calls == 2
 
 
 @pytest.mark.asyncio
@@ -110,7 +110,7 @@ async def test_diagnostic_correction_survives_cancellation_and_resume(tmp_path: 
     req = replace(review_request(check), checkpoint_store=CheckpointStore(tmp_path), shard_corrections=shard_corrections)
     runtime = NareRuntime(transport=SequenceTransport([candidate(source='unread.md'), asyncio.CancelledError()]))
     first = await runtime.run(req)
-    counter = 'shard_schema_repairs' if shard_corrections is not None else 'schema_repairs'
+    counter = 'shard_schema_repairs' if shard_corrections is not None else 'reviewer_schema_repairs'
     assert first.status == 'cancelled' and getattr(req.budget, counter) == 1
     resumed = await NareRuntime(transport=SequenceTransport([candidate(source='unread.md')])).run(
         replace(req, checkpoint_key=first.checkpoint_key))
@@ -244,7 +244,7 @@ async def test_required_reads_finish_before_the_first_answer_so_its_correction_n
     assert len(first_feedback) == 1 and '2266' in first_feedback[0]
     assert not any(name in first_feedback[0] for name in ('read_source', 'read_observation', 'review_evidence'))
     assert admitted == [candidate()['scope_assessment']]
-    assert budget.schema_repairs == budget.max_schema_repairs == 1
+    assert budget.reviewer_schema_repairs == budget.max_schema_repairs == 1
     assert budget.calls == budget.calls_completed == len(transport.requests) == 2
     assert budget.agent_runtime_reads >= 3  # The packet, the rest of the source and the observation.
 

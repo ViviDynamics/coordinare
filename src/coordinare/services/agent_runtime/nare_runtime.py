@@ -235,6 +235,9 @@ class _Execution:
         self.slot = hashlib.sha256(json.dumps(asdict(request.identity), sort_keys=True).encode()).hexdigest()
         self.bridge = BudgetBridge(request.budget, phase=request.identity.phase,
                                    phase_key=self.slot, phase_limit=request.phase_max_calls)
+        if request.identity.role == 'reviewer':
+            # Reviewer corrections charge their own attempt-wide allowance (maintainer ruling 2026-12-07).
+            request.budget.reviewer_sessions.add(self.slot)
         self.evidence_failures = EvidenceFailureBudget(self.bridge, request.evidence_tools)
         self.admitted: JsonObject | None = None
         self.status: Literal['accepted', 'held', 'cancelled', 'error'] = 'held'

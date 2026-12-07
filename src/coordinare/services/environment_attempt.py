@@ -49,6 +49,10 @@ REPAIR_LIMITS = {"schema": 16, "coverage": 8, "scope": 8, "execution": 8}
 # is held to this multiple of it. nare-native-045: reviewers' format slips and one full-repair author's eleven
 # one-at-a-time corrections shared sixteen, and the attempt held with 1,489 calls and 3.9 hours left.
 SCHEMA_BACKSTOP_FACTOR = 2
+# Maintainer ruling 2026-12-07 (Dettmore resume-012p): reviewer phases' schema corrections have their own attempt-wide
+# allowance and no longer count against the authors' backstop. In 012p the authors and earlier reviewers spent 31 of
+# the 32, and the final reviewer was held on its first correction, before it judged the improved candidate.
+REVIEWER_SCHEMA_REPAIRS = 16
 # The invalid-evidence accounting version (agent_runtime.evidence_protocol). 2: a session is charged once per model reply
 # that made invalid evidence calls, not once per call (nare-native-046: one first reply of 20 parallel calls held).
 EVIDENCE_PROTOCOL = 2
@@ -243,6 +247,10 @@ class AttemptBudget:
     agent_evidence_phase_errors: dict[str, int] = field(default_factory=dict, repr=False)
     # Per native agent session (its phase key), the schema corrections it was charged this generation.
     agent_phase_schema_repairs: dict[str, int] = field(default_factory=dict, repr=False)
+    # Reviewer phases' charged schema corrections across the attempt (REVIEWER_SCHEMA_REPAIRS), counted apart from
+    # schema_repairs (the authors'), and the native session keys of reviewer phases, which charge it.
+    reviewer_schema_repairs: int = 0
+    reviewer_sessions: set[str] = field(default_factory=set, repr=False)
     # Native repair phases stopped early on the same refusal repeated (maintainer ruling 2026-12-06): phase, role,
     # codes and ids only.
     repeated_refusals: list[dict[str, Any]] = field(default_factory=list, repr=False)
@@ -318,10 +326,15 @@ class AttemptBudget:
         if session is None:
             return max(0, self.max_schema_repairs - self.schema_repairs)
         own = self.max_schema_repairs - self.agent_phase_schema_repairs.get(session, 0)
+        if session in self.reviewer_sessions:
+            return max(0, min(own, REVIEWER_SCHEMA_REPAIRS - self.reviewer_schema_repairs))
         return max(0, min(own, SCHEMA_BACKSTOP_FACTOR * self.max_schema_repairs - self.schema_repairs))
 
     def charge_schema(self, session: str | None = None) -> None:
-        self.schema_repairs += 1
+        if session is not None and session in self.reviewer_sessions:
+            self.reviewer_schema_repairs += 1
+        else:
+            self.schema_repairs += 1
         if session is not None:
             self.agent_phase_schema_repairs[session] = self.agent_phase_schema_repairs.get(session, 0) + 1
 
@@ -415,6 +428,8 @@ class AttemptBudget:
                 "invalid_evidence_calls": self.agent_evidence_errors,
                 "shard_agents": self.shard_agents, "shard_schema_repairs": self.shard_schema_repairs,
                 "max_phase_schema_repairs": max(self.agent_phase_schema_repairs.values(), default=0),
+                "reviewer_schema_repairs": self.reviewer_schema_repairs,
+                "max_reviewer_schema_repairs": REVIEWER_SCHEMA_REPAIRS,
                 "validation_codes": list(self.validation_codes),
                 "call_stats": {phase: dict(stats) for phase, stats in self.call_stats.items()},
                 "scope_reused_from": self.scope_reused_from, "repeated_refusals": [dict(entry) for entry in self.repeated_refusals],

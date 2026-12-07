@@ -94,7 +94,7 @@ async def test_strictly_improving_native_correction_is_not_charged_twice() -> No
     result = await NareRuntime(transport=Improving('')).run(replace(request(admit), budget=budget, answer_schema=schema))
     assert result.status == 'accepted'
     assert budget.calls == 3
-    assert budget.schema_repairs == 1
+    assert budget.reviewer_schema_repairs == 1
     assert 'correction_progress' in budget.validation_codes
 
 
@@ -146,12 +146,12 @@ async def test_cancellation_before_correction_event_keeps_completed_charge(tmp_p
     assert first.status == 'cancelled'
     saved = await disk.load_verified(first.checkpoint_key, req.identity)
     assert loads(saved.session_text).schema_corrections == 1
-    assert (budget.shard_schema_repairs if shard else budget.schema_repairs) == 1
+    assert (budget.shard_schema_repairs if shard else budget.reviewer_schema_repairs) == 1
     resumed = await NareRuntime(transport=ScriptedTransport('{}')).run(
         replace(req, checkpoint_key=first.checkpoint_key, event_sink=None))
     assert resumed.status == 'held' and resumed.hold_code == 'attempt_schema_limit'
     assert budget.calls == 2
-    assert (budget.shard_schema_repairs if shard else budget.schema_repairs) == 1
+    assert (budget.shard_schema_repairs if shard else budget.reviewer_schema_repairs) == 1
 
 
 @pytest.mark.asyncio

@@ -51,7 +51,7 @@ async def test_cutoff_recovers_with_one_existing_correction(reason, shard):
         request(check), budget=budget, shard_corrections=1 if shard else None))
     assert result.status == 'accepted'
     assert checked == [{'accepted': True}]  # Cut-off JSON cannot pass admission.
-    assert (budget.shard_schema_repairs if shard else budget.schema_repairs) == 1
+    assert (budget.shard_schema_repairs if shard else budget.reviewer_schema_repairs) == 1
     assert budget.calls == budget.calls_completed == 2
     assert result.usage['input_tokens'] == 22 and result.usage['output_tokens'] == 14
     assert budget.call_stats['review']['input_tokens'] == 22
@@ -71,7 +71,7 @@ async def test_schema_and_cutoffs_share_one_allowance(shard, reasons):
         request(admit), budget=budget, shard_corrections=1 if shard else None))
     assert result.status == 'held' and result.answer is None
     assert budget.calls == budget.calls_completed == 2
-    assert (budget.shard_schema_repairs if shard else budget.schema_repairs) == 1
+    assert (budget.shard_schema_repairs if shard else budget.reviewer_schema_repairs) == 1
 
 
 @pytest.mark.asyncio
@@ -84,7 +84,7 @@ async def test_zero_allowance_preserves_terminal_reason_and_usage(reason, code):
     result = await NareRuntime(transport=Replies([reply(reason), reply()])).run(req)
     assert result.status == 'held' and result.hold_code == code
     assert req.budget.calls == req.budget.calls_completed == 1
-    assert req.budget.schema_repairs == 0
+    assert req.budget.reviewer_schema_repairs == 0
     assert result.usage['output_tokens'] == 7
 
 
@@ -101,7 +101,7 @@ async def test_streamed_empty_cutoff_uses_same_allowance(reason):
     result = await NareRuntime(transport=Streaming([reply(reason, ''), reply()])).run(
         replace(request(admit), budget=budget))
     assert result.status == 'accepted'
-    assert budget.schema_repairs == 1 and budget.calls == 2
+    assert budget.reviewer_schema_repairs == 1 and budget.calls == 2
 
 
 @pytest.mark.asyncio
@@ -115,7 +115,7 @@ async def test_cutoff_correction_cannot_extend_deadline():
     result = await NareRuntime(transport=Replies([reply('repetition'), reply()])).run(
         replace(request(admit), budget=budget, event_sink=expire))
     assert result.status == 'held' and result.hold_code == 'attempt_deadline'
-    assert budget.calls == 1 and budget.schema_repairs == 1
+    assert budget.calls == 1 and budget.reviewer_schema_repairs == 1
 
 
 @pytest.mark.asyncio
@@ -146,7 +146,7 @@ async def test_cutoff_correction_does_not_bypass_domain_validator():
         replace(request(reject), budget=budget))
     assert result.status == 'held' and result.hold_code == 'attempt_schema_limit'
     assert 'missing_proof' in budget.validation_codes
-    assert budget.calls == 2 and budget.schema_repairs == 1
+    assert budget.calls == 2 and budget.reviewer_schema_repairs == 1
 
 
 @pytest.mark.asyncio
@@ -168,7 +168,7 @@ async def test_unfinished_tool_calls_never_execute_but_corrected_call_can(reason
         replace(request(admit), budget=budget, allowed_tools=(tool,)))
     assert result.status == 'accepted'
     assert effects == [2]
-    assert budget.schema_repairs == 1 and budget.calls == 3
+    assert budget.reviewer_schema_repairs == 1 and budget.calls == 3
 
 
 @pytest.mark.asyncio
@@ -190,7 +190,7 @@ async def test_cutoff_charge_survives_cancellation_and_resume(tmp_path, shard):
         replace(req, checkpoint_key=first.checkpoint_key, event_sink=None))
     assert resumed.status == 'held'
     assert budget.calls == 2
-    assert (budget.shard_schema_repairs if shard else budget.schema_repairs) == 1
+    assert (budget.shard_schema_repairs if shard else budget.reviewer_schema_repairs) == 1
 
 
 @pytest.mark.asyncio
@@ -200,7 +200,7 @@ async def test_cutoff_recovery_cannot_extend_call_limit():
         replace(request(admit), budget=budget))
     assert result.status == 'held'
     assert budget.calls == budget.calls_completed == 1
-    assert budget.schema_repairs == 1
+    assert budget.reviewer_schema_repairs == 1
 
 
 @pytest.mark.asyncio
@@ -223,7 +223,7 @@ async def test_queued_cutoff_reconciles_before_cancelled_checkpoint_resume(tmp_p
         replace(req, checkpoint_key=first.checkpoint_key, event_sink=None))
     assert resumed.status == 'accepted'
     assert budget.calls == 2
-    assert (budget.shard_schema_repairs if shard else budget.schema_repairs) == 1
+    assert (budget.shard_schema_repairs if shard else budget.reviewer_schema_repairs) == 1
 
 
 @pytest.mark.asyncio
@@ -241,7 +241,7 @@ async def test_queued_cutoff_cannot_evade_spent_schema_allowance(tmp_path, shard
     resumed = await NareRuntime(transport=Replies([reply()])).run(
         replace(req, checkpoint_key=first.checkpoint_key, event_sink=None))
     assert resumed.status == 'held' and budget.calls == 2
-    assert (budget.shard_schema_repairs if shard else budget.schema_repairs) == 1
+    assert (budget.shard_schema_repairs if shard else budget.reviewer_schema_repairs) == 1
 
 
 @pytest.mark.asyncio
@@ -275,7 +275,7 @@ async def test_provider_detected_repetition_recovers_through_real_wire_adapter(s
         result = await NareRuntime(transport=transport).run(replace(request(admit), budget=budget))
     assert result.status == 'accepted' and result.answer == {'accepted': True}
     assert budget.calls == budget.calls_completed == 2
-    assert budget.schema_repairs == 1 and budget.agent_retries == 0
+    assert budget.reviewer_schema_repairs == 1 and budget.agent_retries == 0
     assert budget.call_stats['review']['repetition_stops'] == 1
     # Streaming repetition is cut off before the trailing usage chunk arrives.
     # Preserve that unknown charge rather than inventing a token count.
