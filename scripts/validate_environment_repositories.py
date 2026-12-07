@@ -1062,8 +1062,9 @@ async def _adopt_resumed(service: EnvCacheService, snapshot: Snapshot, cache: En
     target = ContractTarget(symphony_name=snapshot.name, repo=snapshot.name, github_org=snapshot.org,
         github_service=snapshot, cache_state=cache, cache_dir=cache.cache_dir,
         cache_mount_path="/devenv/" + cache.sanitised_name, performer_mounts=(output,))
+    # Maintainer ruling 2026-12-07: a debug resume's reviewers are shown its operator edit and judge it out of scope.
     saved = SavedContract(manifest=resume.manifest, assessment=resume.assessment,
-                          source_execution=resume.execution_source)
+                          source_execution=resume.execution_source, operator_edit=result.get("resume_operator_edit"))
     changed = await service.adopt_accepted_artifacts(target, saved, rebind)
     result["resumed_from"] = resumed_from_record(
         resume, manifest=Manifest.model_validate(cache.environment_manifest),

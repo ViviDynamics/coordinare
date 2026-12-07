@@ -226,6 +226,8 @@ class RepairJournal(BaseModel):
     # An archived attempt's accepted scope offered for a fresh review, and the record once adopted.
     scope_reuse: dict[str, Any] | None = None
     scope_reused_from: dict[str, Any] | None = None
+    # A debug resume's operator edit, shown to and judged by the coverage reviewer (environment_operator_edit).
+    operator_edit: dict[str, Any] | None = None
     scope_policy_version: str = SCOPE_POLICY_VERSION
     # Journals written before rules 2 load as 1; a new journal records the rules its scope is authored under.
     scope_rules: int = 1
@@ -479,7 +481,7 @@ def _save_scope_checkpoint(journal: RepairJournal, budget: AttemptBudget) -> Non
                                 if budget.executable_parts is not None else None)
     journal.review_memory = json.loads(json.dumps(budget.review_memory)) if budget.review_memory is not None else None
     journal.scope_reuse = budget.scope_reuse
-    journal.scope_reused_from = budget.scope_reused_from
+    journal.scope_reused_from, journal.operator_edit = budget.scope_reused_from, budget.operator_edit
     try:
         journal.scope_responses = [FindingResponse.model_validate(value) for value in budget.scope_responses]
     except ValidationError:
@@ -676,7 +678,7 @@ def _budget(journal: RepairJournal, now: float) -> AttemptBudget:
                                if journal.executable_parts is not None else None)
     budget.review_memory = json.loads(json.dumps(journal.review_memory)) if journal.review_memory is not None else None
     budget.scope_reuse = json.loads(json.dumps(journal.scope_reuse)) if journal.scope_reuse is not None else None
-    budget.scope_reused_from = journal.scope_reused_from
+    budget.scope_reused_from, budget.operator_edit = journal.scope_reused_from, journal.operator_edit
     budget.scope_responses = [r.model_dump(mode="json") for r in journal.scope_responses]
     budget.scope_definition = journal.scope_definition.model_copy(deep=True) if journal.scope_definition is not None else None
     budget.scope_contract = journal.scope_contract.model_copy(deep=True) if journal.scope_contract is not None else None

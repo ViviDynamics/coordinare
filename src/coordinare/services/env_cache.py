@@ -78,6 +78,7 @@ from coordinare.services.environment_agent_lifecycle import (
 )
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
 from coordinare.services.environment_capabilities import EnvironmentCapabilityError
+from coordinare.services.environment_operator_edit import operator_edit_record
 from coordinare.services.environment_repair import (
     begin_attempt,
     dispatch_refusal,
@@ -199,6 +200,8 @@ class SavedContract:
     manifest: EnvironmentManifest
     assessment: CoverageAssessment
     source_execution: Mapping[str, Any]
+    # A debug resume's operator edit record (edited_ids, reason), shown to and judged by its coverage reviewers.
+    operator_edit: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -2899,6 +2902,7 @@ class EnvCacheService:
             # As after an accepted review: the established candidate and its closed findings are the attempt's.
             budget.coverage_manifest = manifest
             budget.finding_ledger = assessment.finding_ledger
+            budget.operator_edit = operator_edit_record(saved.operator_edit, manifest)
         await self._publish_accepted_contract(target, budget, manifest, assessment, capabilities)
         return list(changed)
 
