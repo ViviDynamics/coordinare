@@ -47,7 +47,11 @@ from coordinare.services.environment_discovery_prompts import (
     source_navigation,
     source_tool_guidance,
 )
-from coordinare.services.environment_findings import BARE_INDETERMINATE, MAX_FINDINGS
+from coordinare.services.environment_findings import (
+    BARE_INDETERMINATE,
+    MAX_FINDINGS,
+    duplicate_finding_errors,
+)
 from coordinare.services.environment_inspection import SourceInspection
 from coordinare.services.environment_obligations import RETIRE_FAILED_CHECK
 from coordinare.services.environment_repair_triage import is_admission
@@ -1186,6 +1190,7 @@ def validate_review_part(data: dict[str, Any], *, inspection: SourceInspection, 
                        'guidance': 'Cite only files indexed in mandatory_evidence or read with tools.'})
     errors.extend(_finding_reference_errors(proposal, inspection=inspection, obligation_ids=known.obligations))
     errors.extend(_foreign_finding_errors(proposal, known))
+    errors.extend(duplicate_finding_errors(proposal, known.records))
     errors.extend(_decision_errors(proposal, inspection=inspection, retained_ids=known.retained))
     opened = any(decision.status == 'open' for decision in proposal.decisions)
     if (proposal.verdict == 'accept' and (proposal.findings or opened)) or (
