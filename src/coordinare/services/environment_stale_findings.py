@@ -77,6 +77,58 @@ def repaired_commands(candidate: Mapping[str, Any], history: Sequence[Mapping[st
     return {"repaired_commands": rows[:REPAIRED_COMMANDS_LIMIT], "repaired_commands_note": REPAIRED_COMMANDS_NOTE}
 
 
+# Dettmore resume-012n: the review packet is paged in key order, so the candidate (manifest) came early and
+# untrusted_execution_history last; compaction had elided the early pages by the time reviewers judged, and four reviews
+# in a row judged the failed generation's manifest and results as the candidate's. F0031 said "no install step provides
+# gh under {cache} or on the activation PATH" of a candidate holding install-gh and {cache}/opt/gh/bin on its PATH.
+# The last history entry now says it is not the candidate and what the candidate changed since it ran.
+NOT_THE_CANDIDATE = ('This manifest ran and failed before the candidate under review was authored; its results are '
+                     'history, not the candidate\'s. The candidate is manifest and has not run. candidate_changes lists '
+                     'what the candidate adds, retires and changes relative to this manifest: judge those records as '
+                     'the candidate defines them.')
+CANDIDATE_CHANGES_LIMIT = 64
+
+
+def _activation(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    activation = manifest.get('activation')
+    return activation if isinstance(activation, dict) else {}
+
+
+def candidate_changes(candidate: Mapping[str, Any], previous: Mapping[str, Any]) -> dict[str, Any]:
+    """What the candidate adds, retires and changes relative to an executed manifest: added and changed commands with
+    their current argv, retired check ids, and the activation before and after when it changed."""
+    before, after = _commands_by_id(previous), _commands_by_id(candidate)
+    before.pop('activation', None)
+    after.pop('activation', None)
+    added = [{'id': identifier, 'argv': _bounded(command.get('argv')), 'required': command.get('required', True)}
+             for identifier, command in sorted(after.items()) if identifier not in before]
+    changed = [{'id': identifier, 'current_argv': _bounded(command.get('argv'))}
+               for identifier, command in sorted(after.items())
+               if identifier in before and command.get('argv') != before[identifier].get('argv')]
+    retired = sorted(identifier for identifier, command in after.items() if identifier in before
+                     and command.get('required', True) is False and before[identifier].get('required', True) is not False)
+    changes: dict[str, Any] = {}
+    if added:
+        changes['added'] = added[:CANDIDATE_CHANGES_LIMIT]
+    if changed:
+        changes['changed'] = changed[:CANDIDATE_CHANGES_LIMIT]
+    if retired:
+        changes['retired'] = retired[:CANDIDATE_CHANGES_LIMIT]
+    if (now := _activation(candidate)) != (then := _activation(previous)):
+        changes['activation'] = {'previous': then, 'current': now}
+    return changes
+
+
+def history_for_review(candidate: Mapping[str, Any], history: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """The execution history as a reviewer is shown it: unchanged, but for the last entry, which says it is not the
+    candidate and carries candidate_changes against it."""
+    shown = [dict(entry) for entry in history]
+    if shown and isinstance(shown[-1].get('manifest'), dict):
+        shown[-1] = {'not_the_candidate': NOT_THE_CANDIDATE,
+                     'candidate_changes': candidate_changes(candidate, shown[-1]['manifest']), **shown[-1]}
+    return shown
+
+
 def _quotes(text: str) -> list[str]:
     return [_normal(next(group for group in match.groups() if group is not None)) for match in _QUOTE.finditer(text)]
 

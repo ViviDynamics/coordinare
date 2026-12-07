@@ -240,7 +240,11 @@ from coordinare.services.environment_shard_construction import (
     validate_review_part,
 )
 from coordinare.services.environment_shard_scope import AgentContext, AgentTask, _compact, run_agent
-from coordinare.services.environment_stale_findings import repaired_commands, require_current_quotes
+from coordinare.services.environment_stale_findings import (
+    history_for_review,
+    repaired_commands,
+    require_current_quotes,
+)
 from coordinare.services.environment_url_check import require_missing_urls_named, url_check_evidence
 from coordinare.services.kubernetes_verifier import check_project_files
 
@@ -2498,7 +2502,8 @@ async def _review(attempt: _Attempt, build: DividedConstruction | None,
             "manifest": manifest.model_dump(mode="json"), "manifest_digest": manifest.digest(),
             "mandatory_evidence": mandatory_evidence, "probe_evidence": budget.probe_reports,
             "declared_services": attempt.options.declared_services,
-            "untrusted_execution_history": budget.execution_review_evidence,
+            "untrusted_execution_history": history_for_review(manifest.model_dump(mode="json"),
+                                                              budget.execution_review_evidence),
             **repaired_commands(manifest.model_dump(mode="json"), budget.execution_review_evidence),
             **trial_observations(budget), **restored_records(getattr(attempt, "delta", None), budget),
             **retired_in_place(budget, manifest), **operator_edit_packet(budget.operator_edit),
@@ -3269,7 +3274,8 @@ async def _divided_review(build: DividedConstruction, attempt: _Attempt, manifes
         system = (native_review_instructions() + REVIEW_PART_PREAMBLE if budget.agent_context is not None
                   else SOURCE_TOOLS + REVIEW_PART_PREAMBLE + EXECUTABLE_REVIEW_INSTRUCTIONS)
         shared = {**base, 'manifest_digest': manifest.digest(), 'global_part': summary, 'probe_evidence': budget.probe_reports,
-                  'untrusted_execution_history': budget.execution_review_evidence,
+                  'untrusted_execution_history': history_for_review(manifest.model_dump(mode='json'),
+                                                                    budget.execution_review_evidence),
                   **repaired_commands(manifest.model_dump(mode='json'), budget.execution_review_evidence), **trial_observations(budget),
                   **restored_records(getattr(attempt, "delta", None), budget), **retired_in_place(budget, manifest),
                   **operator_edit_packet(budget.operator_edit),
