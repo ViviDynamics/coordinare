@@ -1,6 +1,7 @@
 """Bind executable proposals to reviewed source scope and configured facilities."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -107,11 +108,28 @@ class ReviewedConstruction:
     def admit(self, candidate: dict[str, Any], inspected: dict[str, str]) -> EnvironmentManifest:
         proposal = EnvironmentManifestProposal.model_validate(candidate)
         scope = self.require_scope()
-        if not inspected or any(requirement.source not in inspected for requirement in proposal.requirements):
+        if not inspected:
             message = 'discovery requirement cites unread source'
             raise EnvironmentDiscoveryError(message, code='source_identity')
+        if unread := [requirement for requirement in proposal.requirements if requirement.source not in inspected]:
+            # Dettmore resume-012s: the full repair's author added req-estimator-design citing
+            # docs/design/estimator-editor/app.mjs, named in a criterion's description but never read, and the attempt
+            # held as source_identity with a review converging. The author's citation is corrected, as a reviewer's is.
+            named = '; '.join(f'{_safe(requirement.id)} cites {_safe(requirement.source)}' for requirement in unread[:8])
+            message = f'requirements cite sources not read in this attempt: {named}'
+            raise EnvironmentDiscoveryError(message, code=REQUIREMENT_SOURCE_UNREAD,
+                                            ids=[requirement.id for requirement in unread])
         return assemble_manifest(proposal, scope=scope, capabilities=self.capabilities,
                                  source_identity=self.source_identity, inspected=inspected)
+
+
+REQUIREMENT_SOURCE_UNREAD = 'requirement_source_unread'
+_SAFE_NAME = re.compile(r'[A-Za-z0-9_.:/@+-]{1,160}')
+
+
+def _safe(value: str) -> str:
+    """A model-chosen id or path, echoed only when it is a plain name."""
+    return value if _SAFE_NAME.fullmatch(value) else '(unnamed)'
 
 
 def assemble_manifest(proposal: EnvironmentManifestProposal, *, scope: ScopeContract,
