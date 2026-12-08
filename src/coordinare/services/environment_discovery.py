@@ -1395,6 +1395,11 @@ class _CandidateValidator:
                        "this debug run (operator_edits): keep it exactly as edited")
             raise EnvironmentDiscoveryError(message, code="obligation_removed", ids=missing)
 
+    def last_activation_path(self) -> list[str]:
+        """The activation path of the last admitted candidate (or the failed base), empty before any."""
+        prior = getattr(self, 'prior_manifests', None) or []
+        return list(prior[-1].activation.path) if prior else []
+
     def refuse_removed_endpoints(self, data: dict[str, Any]) -> None:
         """In a repair, the runtime_endpoint_removed correction the divided global author gets (_global_rules).
 
@@ -1430,6 +1435,8 @@ class _CandidateValidator:
         self.retire_rewrites(data)
         self.restore_passing(data)
         self.refuse_removed_endpoints(data)
+        if errors := _omitted_activation_path(self.last_activation_path(), data):
+            raise ValidationError.from_exception_data('EnvironmentManifestProposal', errors)
         try:
             self.lock(data)
         except EnvironmentDiscoveryError as exc:
@@ -3115,6 +3122,20 @@ def _removed_endpoints(previous: Mapping[int, dict[str, Any]], proposal: Environ
             if port not in kept and any(re.search(PORT_PATTERN.format(port=port), text) for text in containers)]
 
 
+def _omitted_activation_path(previous: Sequence[str], data: Mapping[str, Any]) -> list[InitErrorDetails]:
+    """The activation_path_omitted correction, when an answer leaves activation.path out (which reads as no entries)
+    while the last admitted candidate had entries.
+
+    Dettmore resume-012u: the full repair's author, resending its manifest after a schema correction about a criterion
+    key, wrote activation with env only. The schema's default made its path empty, the reviewer raised F0028 for it,
+    and the attempt held one finding short of an accepted repair. An author may still write [] explicitly."""
+    activation = data.get('activation')
+    if not previous or not isinstance(activation, dict) or 'path' in activation:
+        return []
+    return [{'type': PydanticCustomError('activation_path_omitted', 'activation path omitted',
+                                         {'activation_path': list(previous)[:32]}), 'loc': (), 'input': None}]
+
+
 def _endpoint_errors(merge: object, proposal: EnvironmentManifestProposal) -> list[InitErrorDetails]:
     """The runtime_endpoint_removed correction, when the answer dropped a forward a service still uses."""
     dropped = _removed_endpoints(getattr(merge, 'endpoints', {}), proposal)
@@ -3193,6 +3214,7 @@ def _global_rules(merge: Callable[[dict[str, Any]], Any] | None) -> Callable[[di
                                                        {'unavailable': missing[:16], 'retirable': retire}),
                            'loc': (), 'input': None})
         errors.extend(_endpoint_errors(merge, proposal))
+        errors.extend(_omitted_activation_path(merge.last_activation_path(), data))
         if errors:
             raise ValidationError.from_exception_data('EnvironmentManifestProposal', errors)
 
