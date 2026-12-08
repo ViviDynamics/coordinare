@@ -9,6 +9,11 @@ ruling of 2026-12-06 refuses) be undone; they stayed open and could never be ans
 So in a debug resume only:
 
 - The reviewer is shown each operator-edited record id and the edit's reason (``operator_edit_packet``).
+- Maintainer ruling 2026-12-08 (Dettmore resume-012t, whose full repair put the real app-image build back in place of
+  the operator's echo stub): a repair author's change to an operator-edited record is put back exactly as edited,
+  whatever the record's execution status, and removing one is refused as removing a locked record is
+  (``restore_operator_edits``). It applies wherever a candidate is admitted (delta, full repair, divided merge), and
+  the reviewer is shown the restored ids.
 - A new finding that only asks to undo or restore an operator-edited record is out of scope: it is returned to the
   reviewer as a correctable review error naming the edit (``require_operator_scope``). Mechanically, a finding is
   judged that way when every id in its affected_ids is an operator-edited record the candidate still holds exactly as
@@ -29,7 +34,7 @@ from coordinare.services.environment_repair import _commands_by_id
 from coordinare.services.environment_scope import _ResponseReferenceError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Collection, Mapping
 
     from coordinare_service_inference.environment.models import (
         CoverageAssessmentProposal,
@@ -41,7 +46,8 @@ OPERATOR_EDIT_NOTE = (
     'operator_edits lists the command records the operator replaced for this debug run, with the edit\'s reason. The '
     'replacements are deliberate and out of scope for review: never report a finding that only asks to undo or restore '
     'an operator-edited record (for example, to put back a build or verification the edit replaced). Report any other '
-    'problem normally, including one in a record that depends on an edited record.')
+    'problem normally, including one in a record that depends on an edited record. restored_ids, when present, lists '
+    'edited records the repair author changed and the daemon put back exactly as the operator edited them.')
 OUT_OF_SCOPE_GUIDANCE = (
     'This finding names only records the operator replaced for this debug run (operator_edits), each still exactly as '
     'the operator edited it, so it can only ask to undo or restore the edit, which is out of scope here. Drop it. If it '
@@ -61,12 +67,55 @@ def operator_edit_record(edit: Mapping[str, Any] | None, manifest: EnvironmentMa
     return {'edited_ids': sorted(records), 'reason': str(edit.get('reason') or '')[:REASON_CHARS], 'records': records}
 
 
-def operator_edit_packet(edit: Mapping[str, Any] | None) -> dict[str, Any]:
-    """The review packet's view of the operator edit: ids and reason only, present only in a debug resume with one."""
+def operator_edit_packet(edit: Mapping[str, Any] | None, restored: Collection[str] = ()) -> dict[str, Any]:
+    """The review packet's view of the operator edit: ids, reason and the edited records a repair author's change to
+    was undone, present only in a debug resume with one."""
     if not edit:
         return {}
-    return {'operator_edits': {'edited_ids': list(edit['edited_ids']), 'reason': edit['reason']},
-            'operator_edits_note': OPERATOR_EDIT_NOTE}
+    view: dict[str, Any] = {'edited_ids': list(edit['edited_ids']), 'reason': edit['reason']}
+    if kept := sorted(set(restored) & set(edit['edited_ids'])):
+        view['restored_ids'] = kept
+    return {'operator_edits': view, 'operator_edits_note': OPERATOR_EDIT_NOTE}
+
+
+def _same_command(item: Any, record: Mapping[str, Any]) -> bool:
+    try:
+        return isinstance(item, dict) and Command.model_validate(item).model_dump() == Command.model_validate(record).model_dump()
+    except ValidationError:
+        return False
+
+
+def restore_operator_edits(candidate: dict[str, Any], edit: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
+    """Put each operator-edited record the candidate changed back exactly as edited; return (restored, missing) ids.
+
+    Every install, check and service lifecycle command with an edited id is replaced by the edited record, whether it
+    passed, failed or never ran: the edit is the operator's, and only the operator changes it. A missing edited record
+    is returned, never re-added: the caller refuses its removal. Without an operator edit nothing changes."""
+    records: Mapping[str, Any] = (edit or {}).get('records') or {}
+    if not records:
+        return [], []
+    found: set[str] = set()
+    restored: list[str] = []
+
+    def put_back(item: Any) -> Any:
+        identifier = item.get('id') if isinstance(item, dict) else None
+        if not isinstance(identifier, str) or identifier not in records:
+            return item
+        found.add(identifier)
+        if _same_command(item, records[identifier]):
+            return item
+        restored.append(identifier)
+        return dict(records[identifier])
+
+    for key in ('install', 'checks'):
+        if isinstance(candidate.get(key), list):
+            candidate[key] = [put_back(item) for item in candidate[key]]
+    for service in candidate.get('services') or []:
+        if isinstance(service, dict):
+            for phase in ('init', 'start', 'health', 'stop'):
+                if isinstance(service.get(phase), dict):
+                    service[phase] = put_back(service[phase])
+    return sorted(set(restored)), sorted(set(records) - found)
 
 
 def _as_edited(candidate: Mapping[str, Any], records: Mapping[str, Any]) -> set[str]:
