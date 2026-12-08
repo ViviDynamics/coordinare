@@ -6,7 +6,10 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, get_args
 
-from coordinare_service_inference.environment.models import MAX_DUPLICATE_PAIRS
+from coordinare_service_inference.environment.models import (
+    EXECUTION_PATH_PATTERN,
+    MAX_DUPLICATE_PAIRS,
+)
 from coordinare_service_inference.environment.scope_revision import MAX_SCOPE_REVISION_CHANGES
 from coordinare_service_inference.environment.static_rules import CHECK_TIMEOUT_CEILING
 from coordinare_service_inference.environment.system_packages import (
@@ -193,6 +196,11 @@ GRAPH_GUIDANCE = {
                              '(dropped_pins lists each command and the pin it dropped). Keep the pin: write the image '
                              'exactly as dropped_pins shows it, or pin it to another sha256 digest. Never replace a digest '
                              'pin with a bare image name or a tag.'),
+    # Dettmore resume-012u: a resent manifest left activation.path out, and the schema default emptied it.
+    'activation_path_omitted': ('Your answer left activation.path out, which means no PATH entries, while the earlier '
+                                'candidate had the entries activation_path lists. Write activation.path explicitly in '
+                                'every answer: keep the listed entries that your installs still create, or write [] '
+                                'only when no command needs any of them.'),
     'runtime_endpoint_removed': ('Your earlier answer declared the listed runtime_endpoints, and a service still '
                                  'publishes their guest ports. Put each back in runtime_endpoints exactly as shown, as '
                                  'a JSON array of objects. Remove one only together with the service port it forwards.'),
@@ -530,6 +538,16 @@ def _pin_values(error: Mapping[str, Any]) -> list[dict[str, str]]:
             and isinstance(item.get('pin'), str) and DIGEST_PIN.fullmatch(item['pin'])]
 
 
+ACTIVATION_PATH = re.compile(EXECUTION_PATH_PATTERN)
+ACTIVATION_PATH_CHARS = 512
+
+
+def _path_values(error: Mapping[str, Any]) -> list[str]:
+    """The activation path entries an activation_path_omitted error names, each matched against the schema pattern."""
+    paths = (error.get('ctx') or {}).get('activation_path') or []
+    return [path for path in paths[:32] if isinstance(path, str) and len(path) <= ACTIVATION_PATH_CHARS and ACTIVATION_PATH.fullmatch(path)]
+
+
 def _validation_feedback(exc: ValidationError) -> list[dict[str, Any]]:
     """Do not expose arbitrary keys, candidate values, validator context or prose."""
     allowed_fields = {"requirements", "checks", "install", "services", "activation", "id", "source", "description",
@@ -596,6 +614,7 @@ def _validation_feedback(exc: ValidationError) -> list[dict[str, Any]]:
         _name_choices(code, error, detail)
         detail.update({'runtime_endpoints': _endpoint_values(error)} if code == 'runtime_endpoint_removed' else {})
         detail.update({'dropped_pins': _pin_values(error)} if code == 'image_digest_dropped' else {})
+        detail.update({'activation_path': _path_values(error)} if code == 'activation_path_omitted' else {})
         if (code == "extra_forbidden" and location[1:2] == ["finding_responses"] and location[0] != "*") or (
                 code == "missing" and location == ["finding_responses"]):
             detail["guidance"] = nested_responses_guidance(nested_key)
