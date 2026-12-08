@@ -23,6 +23,7 @@ from coordinare_service_inference.environment.static_rules import (
     activation_path_sources,
 )
 from pydantic import ValidationError
+from pydantic_core import PydanticCustomError
 
 from coordinare.services.environment_admission import retirement_guidance
 from coordinare.services.environment_attempt import REPAIR_LIMITS, EnvironmentDiscoveryError
@@ -35,6 +36,68 @@ if TYPE_CHECKING:
 
     from coordinare.services.environment_repair_triage import RepairTriage
     from coordinare.services.environment_repeated_failure import RepeatedFailure
+
+
+# An image reference: an optional registry host (with port), then lowercase path components (Docker's grammar).
+_IMAGE = r"(?:[a-z0-9][a-z0-9.-]*(?::[0-9]+)?/)?[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*"
+_TAG = r"(?::[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?"
+_PINNED_IMAGE = re.compile(rf"(?<![\w./:@-])({_IMAGE}){_TAG}@sha256:([0-9a-f]{{64}})(?![0-9a-f])")
+
+
+def _image_commands(manifest: Any) -> list[Command]:
+    """Every install, check and service command of a manifest or proposal."""
+    return [*manifest.install, *manifest.checks,
+            *(command for service in manifest.services
+              for command in (service.init, service.start, service.health, service.stop) if command is not None)]
+
+
+def _unpinned(texts: Sequence[str], images: Collection[str]) -> set[str]:
+    """The images the texts name without a digest: bare or with a tag, never followed by @sha256. An image without a
+    registry or namespace (postgres) counts only with a tag, since its bare name is an ordinary word (-U postgres)."""
+    named: set[str] = set()
+    for image in images:
+        tag = _TAG if "/" in image else _TAG.replace(")?", ")")
+        pattern = re.compile(rf"(?<![\w./:@-]){re.escape(image)}{tag}(?![\w./:@-])")
+        if any(pattern.search(text) for text in texts):
+            named.add(image)
+    return named
+
+
+def dropped_digest_pins(candidate: Any, earlier: Sequence[EnvironmentManifest]) -> dict[str, list[str]]:
+    """Each candidate command that names, without a digest, an image an earlier manifest pinned by digest, with the
+    pins it dropped (maintainer ruling 2026-12-08).
+
+    Dettmore resume-012t: the generation 2 full repair wrote docker pull axllent/mailpit where install-images had
+    pulled axllent/mailpit@sha256:74d6..., and review accepted it. A different pinned digest is not a dropped pin, an
+    image no earlier manifest pinned need not be pinned, and a command that already named the image without a digest
+    in an earlier manifest may keep doing so."""
+    pins: dict[str, str] = {}
+    for manifest in earlier:
+        for command in _image_commands(manifest):
+            for text in [*command.argv, *command.env.values()]:
+                for match in _PINNED_IMAGE.finditer(text):
+                    pins.setdefault(match.group(1), f"{match.group(1)}@sha256:{match.group(2)}")
+    if not pins:
+        return {}
+    unpinned_before: dict[str, set[str]] = {}
+    for manifest in earlier:
+        for command in _image_commands(manifest):
+            unpinned_before.setdefault(command.id, set()).update(
+                _unpinned([*command.argv, *command.env.values()], pins))
+    dropped: dict[str, list[str]] = {}
+    for command in _image_commands(candidate):
+        if images := _unpinned([*command.argv, *command.env.values()], pins) - unpinned_before.get(command.id, set()):
+            dropped[command.id] = sorted(pins[image] for image in images)
+    return dropped
+
+
+def refuse_dropped_digest_pins(candidate: Any, earlier: Sequence[EnvironmentManifest]) -> None:
+    """The correctable image_digest_dropped refusal, naming each dropped pin and the command that dropped it."""
+    if dropped := dropped_digest_pins(candidate, earlier):
+        ids = sorted(dropped)
+        raise PydanticCustomError("image_digest_dropped", "a repair dropped an image digest pin", {
+            "command_id": ids[0], "command_ids": ids,
+            "dropped_pins": [{"command_id": identifier, "pin": pin} for identifier in ids for pin in dropped[identifier]]})
 
 
 def _required_execution_commands(manifest: EnvironmentManifest) -> list[Command]:
