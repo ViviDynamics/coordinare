@@ -253,8 +253,16 @@ def retired_checks(manifest: EnvironmentManifest, retirable: Collection[str]) ->
 
 def _served_when_ran(identifier: str, old: Sequence[str], ran: Sequence[Sequence[str]] | None) -> set[str]:
     """The checks a retired check's replacement must differ from: those beside it in ``old``, or, given ``ran`` (the
-    same criterion's or requirement's checks in each executed manifest), those that served it when it executed."""
-    return set(old) if ran is None else {identifier, *(item for ids in ran for item in ids)}
+    same criterion's or requirement's checks in each executed manifest), those that served it when it executed.
+
+    Only the executions in which the retired check itself served it count. Dettmore resume-012t: generation 1 retired
+    c00-ci-entrypoint and its replacement ran and passed; reading generation 1 as "when it executed" counted that
+    replacement as serving beside it, so generation 2 could keep the reviewed retirement only by inventing another
+    check. With no such execution, every executed list counts, as before."""
+    if ran is None:
+        return set(old)
+    serving = [ids for ids in ran if identifier in ids] or list(ran)
+    return {identifier, *(item for ids in serving for item in ids)}
 
 
 def _retirement_errors(manifest: EnvironmentManifest, previous: Sequence[EnvironmentManifest],
