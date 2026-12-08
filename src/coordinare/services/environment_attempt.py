@@ -257,6 +257,8 @@ class AttemptBudget:
     # A debug resume's operator edit (environment_operator_edit.operator_edit_record): the edited ids, the reason and
     # each record as edited. None in every fresh and reviewed run.
     operator_edit: dict[str, Any] | None = field(default=None, repr=False)
+    # Operator-edited records a repair author changed and the daemon put back as edited (maintainer ruling 2026-12-08).
+    operator_edit_restored: set[str] = field(default_factory=set, repr=False)
     # Native model requests resent for an HTTP status nare's shared rule does not resend (a gateway 500), by status.
     agent_retry_statuses: dict[str, int] = field(default_factory=dict, repr=False)
     agent_checkpoints: dict[str, CheckpointReference] = field(default_factory=dict, repr=False)
@@ -434,5 +436,6 @@ class AttemptBudget:
                 "call_stats": {phase: dict(stats) for phase, stats in self.call_stats.items()},
                 "scope_reused_from": self.scope_reused_from, "repeated_refusals": [dict(entry) for entry in self.repeated_refusals],
                 "restored_commands": sorted(self.restored_commands),
+                "operator_edit_restored": sorted(self.operator_edit_restored),
                 "agent_retry_statuses": dict(self.agent_retry_statuses),
                 **convergence_summary(self.review_memory)}

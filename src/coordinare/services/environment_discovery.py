@@ -149,6 +149,7 @@ from coordinare.services.environment_obligations import (
 from coordinare.services.environment_operator_edit import (
     operator_edit_packet,
     require_operator_scope,
+    restore_operator_edits,
 )
 from coordinare.services.environment_probes import (
     ProbeExecutor,
@@ -1375,6 +1376,25 @@ class _CandidateValidator:
             self.budget.validation_codes.append("execution_command_restored")
             self.budget.restored_commands.update(restored)
 
+    def restore_operator_edits(self, data: dict[str, Any]) -> None:
+        """In a debug resume with an operator edit, each edited record the candidate changed is put back exactly as the
+        operator edited it, and a removed one is refused as a removed locked record is (maintainer ruling 2026-12-08).
+
+        Dettmore resume-012t: the full repair rewrote install-build-app-image from the operator's echo stub back to the
+        real docker build, and review accepted it. Every candidate passes here, so it holds in the delta, the full
+        repair and the divided merge alike. Fresh and reviewed runs carry no operator edit."""
+        edit = getattr(self.budget, 'operator_edit', None)
+        if not edit:
+            return
+        restored, missing = restore_operator_edits(data, edit)
+        if restored:
+            self.budget.validation_codes.append("operator_edit_restored")
+            self.budget.operator_edit_restored.update(restored)
+        if missing:
+            message = (f"required obligation removed during repair: {', '.join(missing)}. The operator edited each for "
+                       "this debug run (operator_edits): keep it exactly as edited")
+            raise EnvironmentDiscoveryError(message, code="obligation_removed", ids=missing)
+
     def refuse_removed_endpoints(self, data: dict[str, Any]) -> None:
         """In a repair, the runtime_endpoint_removed correction the divided global author gets (_global_rules).
 
@@ -1404,6 +1424,8 @@ class _CandidateValidator:
     def _admit(self, data: dict[str, Any]) -> EnvironmentManifest:
         if strip_install_dependencies(data):
             self.budget.validation_codes.append("install_dependency_stripped")
+        # First, so no conversion acts on an author's change to an operator-edited record.
+        self.restore_operator_edits(data)
         # Before the lock and every preservation rule, which would refuse the rewrite the conversion makes legal.
         self.retire_rewrites(data)
         self.restore_passing(data)
@@ -2547,7 +2569,7 @@ async def _review(attempt: _Attempt, build: DividedConstruction | None,
                                                               budget.execution_review_evidence),
             **repaired_commands(manifest.model_dump(mode="json"), budget.execution_review_evidence),
             **trial_observations(budget), **restored_records(getattr(attempt, "delta", None), budget),
-            **retired_in_place(budget, manifest), **operator_edit_packet(budget.operator_edit),
+            **retired_in_place(budget, manifest), **operator_edit_packet(budget.operator_edit, budget.operator_edit_restored),
             "fixed_ids": sorted(fixed_command_ids(budget.executed_manifests)),
             "retirable_check_ids": sorted(budget.retirable_checks),
             "finding_ledger": cast("FindingLedger", budget.finding_ledger).model_dump(mode='json'),
@@ -3321,7 +3343,7 @@ async def _divided_review(build: DividedConstruction, attempt: _Attempt, manifes
                                                                     budget.execution_review_evidence),
                   **repaired_commands(manifest.model_dump(mode='json'), budget.execution_review_evidence), **trial_observations(budget),
                   **restored_records(getattr(attempt, "delta", None), budget), **retired_in_place(budget, manifest),
-                  **operator_edit_packet(budget.operator_edit),
+                  **operator_edit_packet(budget.operator_edit, budget.operator_edit_restored),
                   'fixed_ids': sorted(fixed_command_ids(budget.executed_manifests)),
                   'retirable_check_ids': sorted(budget.retirable_checks)}
         own: dict[str, Any] = {'part': part_manifest_view(manifest, group, groups=groups), 'mandatory_evidence': index, 'assigned_findings': mine,
