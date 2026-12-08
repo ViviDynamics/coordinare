@@ -71,6 +71,7 @@ from coordinare.services.environment_response_schema import (
 from coordinare.services.environment_review_memory import (
     hold_if_not_converging,
     loop_state,
+    merged_onto,
     note_refused,
     record_round,
     refuse_unchanged_reopens,
@@ -858,7 +859,7 @@ async def conclude_review(budget: AttemptBudget, review: tuple[ScopeAssessmentPr
     budget.scope_assessment = record
     state = loop_state(budget, 'scope', scope_identity(budget, definition))
     remember_resolutions(state, ledger, cited_ids=scope_cited_ids(budget, record), view=scope_view(definition))
-    record_round(budget, 'scope', ledger.open_ids(), assessment.verdict)
+    record_round(budget, 'scope', ledger.open_ids(), assessment.verdict, merged=merged_onto(ledger))
     if assessment.verdict == 'revise':
         budget.scope_phase = 'investigation' if _current_investigations(budget) else 'revision'
         budget.scope_revision_base_digest = definition.digest()

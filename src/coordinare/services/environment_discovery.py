@@ -197,12 +197,14 @@ from coordinare.services.environment_review_memory import (
     carry_digest,
     hold_if_not_converging,
     loop_state,
+    merged_onto,
     note_carried,
     note_refused,
     record_round,
     refuse_unchanged_reopens,
     remember_resolutions,
     reopen_refused,
+    reset_convergence,
     review_identity,
 )
 from coordinare.services.environment_scope import (
@@ -1531,6 +1533,9 @@ def _fall_back(budget: AttemptBudget, code: str, detail: str | None = None) -> N
     _fallback_time_gate(budget)
     budget.repair_delta, budget.delta_fallback, budget.error_code = False, True, None
     budget.delta_fallback_at = time.time()
+    # Maintainer ruling 2026-12-08: the full repair is a new review loop, as a new generation is (Dettmore resume-012u's
+    # delta rounds counted against its full repair).
+    budget.review_memory = reset_convergence(budget.review_memory, 'coverage')
 
 
 def _fallback_time_gate(budget: AttemptBudget) -> None:
@@ -2339,7 +2344,7 @@ def _remember_round(attempt: _Attempt, assessment: CoverageAssessment) -> None:
     state = loop_state(budget, "coverage", coverage_identity(budget, attempt.identity))
     if attempt.prior_manifests:
         remember_resolutions(state, ledger, cited_ids=_cited_ids(attempt), view=cited_records(attempt.prior_manifests[-1]))
-    record_round(budget, "coverage", ledger.open_ids(), assessment.verdict)
+    record_round(budget, "coverage", ledger.open_ids(), assessment.verdict, merged=merged_onto(ledger))
 
 
 def _refuse_unchanged_reopens(attempt: _Attempt, manifest: EnvironmentManifest, data: dict[str, Any],
