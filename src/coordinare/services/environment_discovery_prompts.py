@@ -342,6 +342,13 @@ EXECUTION_RULES = (
     "read-only there and in the installer: they read what the installs persisted in {cache}, which is how they use "
     "it, but every file a tool writes while they run (a lockfile, tool cache, HOME or build output) goes under "
     "{scratch}, never into {cache}. "
+    # Dettmore resume-012s: env-check-bundle-r2 and c00-bundle-check-r2 failed with "cp: cannot create regular file
+    # '{scratch}/Gemfile': Permission denied". An earlier check had copied {cache}/Gemfile into {scratch} itself; the copy
+    # kept the cache file's read-only mode, and copying over it again was refused. {scratch} was writable throughout.
+    "{scratch} is one directory that every command of an execution shares, in order: a command that writes there uses "
+    "its own subdirectory (such as {scratch}/<its id>) and never assumes a path there is new. A file copied from the "
+    "read-only {cache} keeps its read-only mode, so a later copy onto the same path fails with Permission denied: copy "
+    "into the command's own subdirectory instead. "
     "A check uses the environment the installs built directly (its interpreter, binaries, or a run command that does "
     "not sync) and verifies installed state without installer-only prerequisites; it never resolves, downloads or "
     "re-syncs dependencies, not even offline, since a re-sync must write a cache, lock or environment. "

@@ -66,7 +66,10 @@ separate from project selection.
 
 Services declare their initialization, start, health and stop commands. They use
 writable consumer-local scratch state rather than writing runtime state into the
-read-only cache. Required health gates verification; cleanup runs at the explicit
+read-only cache. `{scratch}` is one directory shared by every command of an
+execution, in order, so a command that writes there uses its own subdirectory. A
+file copied from the read-only cache keeps its read-only mode, and a later copy
+onto the same path is refused. Required health gates verification; cleanup runs at the explicit
 lifecycle boundary. The bootstrap container's running processes are not reused by
 consumers. Legacy inferred service kinds and built-in recipes do not establish
 readiness under the reviewed contract.
