@@ -1322,11 +1322,11 @@ class _CandidateValidator:
         # later reply, and 16 refusals ran out the correction budget. A candidate's obligations are kept only once it
         # is admitted: a refused reply leaves the ledger as it was, and accepted obligations still cannot be dropped.
         before = copy.deepcopy((self.required_ids, self.obligation_ledger.checks, self.obligation_ledger.install,
-                                self.obligation_ledger.lifecycle, self.obligation_ledger.coverage))
+                                self.obligation_ledger.lifecycle, self.obligation_ledger.coverage, self.endpoints))
         try:
             return self._admit(data)
         except Exception:
-            required, checks, install, lifecycle, coverage = before
+            required, checks, install, lifecycle, coverage, self.endpoints = before
             for group, ids in self.required_ids.items():
                 ids.clear()
                 ids.update(required.get(group, set()))
@@ -1374,6 +1374,22 @@ class _CandidateValidator:
             self.budget.validation_codes.append("execution_command_restored")
             self.budget.restored_commands.update(restored)
 
+    def refuse_removed_endpoints(self, data: dict[str, Any]) -> None:
+        """In a repair, the runtime_endpoint_removed correction the divided global author gets (_global_rules).
+
+        Dettmore resume-012t: the single-author full repair dropped the postgres forward (guest 5432, outer 5439) while
+        the restored postgres start still published 5432 and its health probed 127.0.0.1:5439, and review accepted the
+        candidate. The rule ran only in a divided construction's global phase. Before the lock, which keeps the
+        forwards of the candidate it locks. A reply that is not a manifest proposal is left to admission."""
+        if not self.prior_manifests or not self.endpoints or getattr(self.budget, 'repair_delta', False):
+            return
+        try:
+            proposal = EnvironmentManifestProposal.model_validate(data)
+        except ValidationError:
+            return
+        if errors := _endpoint_errors(self, proposal):
+            raise ValidationError.from_exception_data('EnvironmentManifestProposal', errors)
+
     def _rewrites(self, data: dict[str, Any]) -> RetiredRewrites:
         retirable, executed = self.budget.retirable_checks, self.budget.executed_manifests
         # A delta converts only inside its closure (DeltaPlan.retire_edited); the closure guard judges the rest.
@@ -1390,6 +1406,7 @@ class _CandidateValidator:
         # Before the lock and every preservation rule, which would refuse the rewrite the conversion makes legal.
         self.retire_rewrites(data)
         self.restore_passing(data)
+        self.refuse_removed_endpoints(data)
         try:
             self.lock(data)
         except EnvironmentDiscoveryError as exc:
