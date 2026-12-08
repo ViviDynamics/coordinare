@@ -77,7 +77,11 @@ from coordinare.services.environment_attempt import (
     failure_detail,
 )
 from coordinare.services.environment_capabilities import carrier_process_policy, platform_roles
-from coordinare.services.environment_construction import ReviewedConstruction, ScopeReopenedError
+from coordinare.services.environment_construction import (
+    REQUIREMENT_SOURCE_UNREAD,
+    ReviewedConstruction,
+    ScopeReopenedError,
+)
 from coordinare.services.environment_delta import (
     DELTA_FALLBACK,
     DeltaPlan,
@@ -737,7 +741,12 @@ PROBE_TOOL_DESCRIPTION = (
 
 # The declaration refusals _declaration_feedback turns into a correction rather than a hold.
 CORRECTABLE_DECLARATION_CODES = frozenset({*REPAIR_CORRECTABLE, "obligation_removed", "review_citations_invalid",
-                                           "review_findings_invalid", "finding_response_ids_invalid"})
+                                           "review_findings_invalid", "finding_response_ids_invalid",
+                                           REQUIREMENT_SOURCE_UNREAD})
+REQUIREMENT_SOURCE_GUIDANCE = (' Each requirement\'s source must be one file you have read in this attempt '
+                               '(inspected_files lists them): cite the read file that documents the obligation, such as '
+                               'the workflow or document that names the command, or read the cited file first with '
+                               'read_source. Reading a file outside the reviewed scope reopens the scope review.')
 OBLIGATION_RESTORE = (' Restore each named record, check or mapping exactly as it was, and change only what the '
                       'feedback asks for; every required obligation of the earlier manifest stays.')
 
@@ -764,6 +773,10 @@ def _declaration_feedback(exc: EnvironmentDiscoveryError, inspection: _Inspectio
         records = _fixed_records(exc, budget)
         return [{"location": [], "code": exc.code, "guidance": str(exc) + retire + (FIXED_RECORDS_GUIDANCE if records else ''),
                  **({'fixed_records': records} if records else {})}]
+    if exc.code == REQUIREMENT_SOURCE_UNREAD:
+        inspected = sorted(inspection.inputs)
+        return [{"location": ["requirements"], "code": exc.code, "guidance": str(exc) + REQUIREMENT_SOURCE_GUIDANCE,
+                 "inspected_files": inspected[:200], "more_inspected_files": max(0, len(inspected) - 200)}]
     if exc.code == "obligation_removed":
         # Dettmore e2e-84 (a repair) and e2e-89 (first discovery): a correction dropped an obligation, and this refusal
         # held the attempt. Its message names exactly what to restore; the candidate is never accepted without it.
