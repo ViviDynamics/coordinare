@@ -533,6 +533,62 @@ def forwarded_unset_secrets(command: Command, defined: Collection[str]) -> set[s
 CHECK_TIMEOUT_CEILING = 900.0
 
 
+# A bare Ruby symbol literal with a dash, such as :bundle-ok. Ruby reads it as :bundle minus a local named ok and
+# raises NameError. A preceding word character, ':' (Foo::Bar), '@' or '$' is not a symbol's opening colon.
+_DASHED_SYMBOL = re.compile(r"(?<![\w:@$]):[A-Za-z_]\w*(?:-\w+)+")
+
+
+def _without_ruby_strings(code: str) -> str:
+    """A Ruby program with the contents of its single- and double-quoted literals removed, so a dash inside a string
+    or a quoted symbol (:"a-b") is never read as a bare symbol."""
+    kept: list[str] = []
+    quote: str | None = None
+    index = 0
+    while index < len(code):
+        character = code[index]
+        if quote is not None:
+            if character == "\\":
+                index += 2
+                continue
+            if character == quote:
+                quote = None
+                kept.append(character)
+        else:
+            if character in "\"'":
+                quote = character
+            kept.append(character)
+        index += 1
+    return "".join(kept)
+
+
+def _ruby_programs(words: list[str]) -> list[str]:
+    """The -e programs of a ruby command, run directly or through bundle exec."""
+    program = _program(words)
+    if len(program) > 2 and program[0].rsplit("/", 1)[-1] == "bundle" and program[1] == "exec":
+        program = program[2:]
+    if not program or program[0].rsplit("/", 1)[-1] != "ruby":
+        return []
+    programs: list[str] = []
+    arguments = iter(program[1:])
+    for word in arguments:
+        if word == "-e":
+            if (code := next(arguments, None)) is not None:
+                programs.append(code)
+        elif word.startswith("-e"):
+            programs.append(word[2:])
+    return programs
+
+
+def dashed_ruby_symbols(command: Command) -> list[str]:
+    """Bare symbol literals with a dash in the command's ruby -e programs, such as puts :bundle-ok.
+
+    Dettmore resume-012s: env-check-ruby, c00-ci-entrypoint, c01-rubycritic and c01-maxio-mock-rack each ended with
+    a success marker like puts :maxio-mock-rack-ok, which Ruby parses as subtraction and fails with NameError after
+    the work it verified had passed. Narrow by design: only ruby -e programs, and nothing inside a quoted literal."""
+    return [symbol for words in _segments(command) for code in _ruby_programs(words)
+            for symbol in _DASHED_SYMBOL.findall(_without_ruby_strings(code))]
+
+
 def validate_static_rules(install: Sequence[Command], activation: Activation, platform: str | None = None, *,
                           others: Sequence[Command] = (), system_packages: bool = True,
                           checks: Sequence[Command] = (), credentials: Collection[str] = (),
@@ -552,6 +608,12 @@ def validate_static_rules(install: Sequence[Command], activation: Activation, pl
         if masked_check_status(command):
             raise _graph_error("masked_check_status", "a required check discards the failure of the work it verifies",
                                command.id, set())
+    # Every such command in one refusal: an admission repair may change only the records a refusal names, and the
+    # Dettmore 012 lineage carried four of them.
+    if dashed := {command.id: symbols for command in [*install, *checks] if (symbols := dashed_ruby_symbols(command))}:
+        raise _graph_error("ruby_dashed_symbol", "a ruby -e program writes a symbol with a dash, which Ruby reads "
+                           "as subtraction", next(iter(dashed)), {symbol for symbols in dashed.values()
+                                                                   for symbol in symbols}, list(dashed))
     if not system_packages:
         for command in install:
             if system_package_install(command) or package_fetch(command):
