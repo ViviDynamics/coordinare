@@ -73,12 +73,13 @@ def test_three_flat_rounds_hold_with_the_loops_own_code(loop):
     assert not_converging(budget, other) is None
 
 
-def test_a_shrinking_round_resets_the_streak():
+def test_a_round_that_resolves_a_finding_resets_the_streak():
+    """Maintainer ruling 2026-12-08: progress is a resolved finding, not a smaller count (test_376_review_progress)."""
     budget = AttemptBudget()
     for count in (3, 3, 3, 2, 2, 2):
         record_round(budget, 'coverage', [f'F{index:04}' for index in range(count)], 'revise')
         assert not_converging(budget, 'coverage') is None
-    record_round(budget, 'coverage', ['F0001', 'F0002'], 'revise')
+    record_round(budget, 'coverage', ['F0000', 'F0001'], 'revise')
     assert not_converging(budget, 'coverage') is not None
 
 
