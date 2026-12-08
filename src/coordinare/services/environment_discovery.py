@@ -138,6 +138,7 @@ from coordinare.services.environment_obligations import (
     guard_repair_diff,
     preservation_view,
     preserve_execution_commands,
+    refuse_dropped_digest_pins,
     refuse_repeated_roots,
     restore_execution_commands,
     validate_retirements,
@@ -1440,6 +1441,14 @@ class _CandidateValidator:
         refuse_unused_image_builds(manifest, files=sources, inventory=getattr(self.discovery, 'inventory', ()),
                                    inherited=self._held_records)
 
+    def pinned_manifests(self) -> list[EnvironmentManifest]:
+        """The manifests whose image digest pins a repair keeps (refuse_dropped_digest_pins): the failed base and every
+        executed manifest. None outside a repair, whose earlier candidates are its own revisions."""
+        budget = self.budget
+        if not budget.executed_manifests and getattr(budget, 'admission_repair', None) is None:
+            return []
+        return [*getattr(self, 'prior_manifests', [])[:1], *budget.executed_manifests]
+
     def _held_records(self) -> set[str]:
         """The install ids and required check ids an earlier generation holds, which a repair may not remove."""
         manifests = [*self.prior_manifests, *self.budget.executed_manifests]
@@ -1451,6 +1460,7 @@ class _CandidateValidator:
         manifest = self.construction.admit(data, self.discovery.inputs)
         try:
             self._static_rules(manifest)
+            refuse_dropped_digest_pins(manifest, self.pinned_manifests())
         except PydanticCustomError as exc:
             raise ValidationError.from_exception_data('EnvironmentManifestProposal',
                                                       [{'type': exc, 'loc': (), 'input': None}]) from exc
@@ -3122,6 +3132,8 @@ def _global_rules(merge: Callable[[dict[str, Any]], Any] | None) -> Callable[[di
                              proposal.activation.env, runtime=merge.construction.capabilities.runtime is not None)
             validate_static_rules(proposal.install, proposal.activation, merge.construction.capabilities.platform,
                                   **_carrier_rules(proposal, merge.construction.capabilities, merge.budget))
+            # In the global author's own phase, where it can still keep the pin; the merge judges the whole candidate.
+            refuse_dropped_digest_pins(proposal, merge.pinned_manifests())
             service_commands = [command for service in proposal.services
                                 for command in (service.init, service.start, service.health, service.stop) if command]
             validate_shell_locals([*proposal.install, *proposal.checks, *service_commands],

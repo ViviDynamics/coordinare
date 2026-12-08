@@ -188,6 +188,11 @@ GRAPH_GUIDANCE = {
                             '(for example req-<id>) and keep the check, install and service command ids unchanged.'),
     'global_obligation_removed': ('Your earlier proposals declared the listed required records; keep each id and revise '
                                   'the record in place. Only an id that reuses a scope criterion id may be renamed.'),
+    # Maintainer ruling 2026-12-08 (Dettmore resume-012t: axllent/mailpit@sha256:74d6... became axllent/mailpit).
+    'image_digest_dropped': ('The named commands name an image without the digest an earlier manifest pinned it by '
+                             '(dropped_pins lists each command and the pin it dropped). Keep the pin: write the image '
+                             'exactly as dropped_pins shows it, or pin it to another sha256 digest. Never replace a digest '
+                             'pin with a bare image name or a tag.'),
     'runtime_endpoint_removed': ('Your earlier answer declared the listed runtime_endpoints, and a service still '
                                  'publishes their guest ports. Put each back in runtime_endpoints exactly as shown, as '
                                  'a JSON array of objects. Remove one only together with the service port it forwards.'),
@@ -514,6 +519,17 @@ def _endpoint_values(error: Mapping[str, Any]) -> list[dict[str, Any]]:
             and all(type(item.get(key)) is int and 0 < item[key] <= MAX_PORT for key in ('guest_port', 'outer_port'))]
 
 
+DIGEST_PIN = re.compile(r"[a-z0-9][a-z0-9._/:-]{0,255}@sha256:[0-9a-f]{64}")
+
+
+def _pin_values(error: Mapping[str, Any]) -> list[dict[str, str]]:
+    """The pins an image_digest_dropped error names, each matched against the id and pin patterns, never echoed."""
+    pins = (error.get('ctx') or {}).get('dropped_pins') or []
+    return [{'command_id': item['command_id'], 'pin': item['pin']} for item in pins[:16]
+            if isinstance(item, dict) and isinstance(item.get('command_id'), str) and GRAPH_ID.fullmatch(item['command_id'])
+            and isinstance(item.get('pin'), str) and DIGEST_PIN.fullmatch(item['pin'])]
+
+
 def _validation_feedback(exc: ValidationError) -> list[dict[str, Any]]:
     """Do not expose arbitrary keys, candidate values, validator context or prose."""
     allowed_fields = {"requirements", "checks", "install", "services", "activation", "id", "source", "description",
@@ -579,6 +595,7 @@ def _validation_feedback(exc: ValidationError) -> list[dict[str, Any]]:
             detail['pairs'] = _id_pairs(error)
         _name_choices(code, error, detail)
         detail.update({'runtime_endpoints': _endpoint_values(error)} if code == 'runtime_endpoint_removed' else {})
+        detail.update({'dropped_pins': _pin_values(error)} if code == 'image_digest_dropped' else {})
         if (code == "extra_forbidden" and location[1:2] == ["finding_responses"] and location[0] != "*") or (
                 code == "missing" and location == ["finding_responses"]):
             detail["guidance"] = nested_responses_guidance(nested_key)
