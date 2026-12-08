@@ -26,6 +26,7 @@ from coordinare_service_inference.environment.models import (
 )
 from coordinare_service_inference.environment.scope import canonical
 from coordinare_service_inference.environment.static_rules import (
+    dashed_ruby_symbols,
     masked_check_status,
     self_matching_process_pattern,
     validate_static_rules,
@@ -373,12 +374,16 @@ def validate_group(data: dict[str, Any], *, group: CheckGroup, summary: Mapping[
                            'guidance': f'Every check id must start with {group.prefix}.'})
         # Each rule in the author's own phase, so a correction never waits for a merge round: Dettmore e2e-38's
         # masked check reached the merge twice and its last rounds ran out. An executed check is frozen, so exempt.
+        # Dettmore resume-012s: c01-maxio-mock-rack's puts :maxio-mock-rack-ok failed with NameError once it ran.
+        symbols = [] if check.id in frozen else dashed_ruby_symbols(check)
         for code, applies in (('self_matching_process_pattern', self_matching_process_pattern(check)),
                               ('masked_check_status', check.required and check.id not in frozen
-                               and masked_check_status(check))):
+                               and masked_check_status(check)),
+                              ('ruby_dashed_symbol', bool(symbols))):
             if applies:
                 errors.append({'code': code, 'location': ['shard_checks', 'checks', str(index), 'argv'],
-                               'command_id': check.id, 'guidance': GRAPH_GUIDANCE[code]})
+                               'command_id': check.id, 'guidance': GRAPH_GUIDANCE[code]}
+                              | ({'unavailable': sorted(set(symbols))[:8]} if code == 'ruby_dashed_symbol' else {}))
         unknown = [dependency for dependency in check.depends_on if dependency not in known]
         if unknown:
             errors.append({'code': 'check_dependency_unknown', 'location': ['shard_checks', 'checks', str(index), 'depends_on'],

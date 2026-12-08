@@ -216,6 +216,11 @@ GRAPH_GUIDANCE = {
                                       'that, so the pattern matches the script\'s own shell and kills or finds it. Write the '
                                       'process id to a file under {scratch} when it starts, and stop it by killing that '
                                       'pid.'),
+    # Dettmore resume-012s: four checks failed with NameError on their own success marker (puts :bundle-ok).
+    'ruby_dashed_symbol': ('The named command\'s ruby -e program writes a symbol with a dash (unavailable lists it), '
+                           'such as puts :bundle-ok, which Ruby reads as :bundle minus a name ok and fails with '
+                           'NameError after the work it verified. Write the marker as a quoted string, puts "bundle-ok", '
+                           'or as a symbol without dashes, puts :bundle_ok.'),
     'masked_check_status': ('The named required check discards the failure of the work it verifies: it ends with a '
                             'command masked by || true, || :, || echo or || exit 0, or masks a chain of commands '
                             'joined by && that way, so it passes whatever that work does. Let the verified command\'s '
