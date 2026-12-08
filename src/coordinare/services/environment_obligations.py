@@ -227,8 +227,8 @@ def retirable_check_ids(history: object, *, source_commit: str) -> frozenset[str
 
 
 def passed_command_ids(history: object, *, source_commit: str) -> frozenset[str]:
-    """Required checks and service commands that passed in some execution and never failed or stopped in any: the
-    passing executed records a full repair puts back as they ran (restore_execution_commands, maintainer ruling
+    """Installs, required checks and service commands that passed in some execution and never failed or stopped in any:
+    the passing executed records a full repair puts back as they ran (restore_execution_commands, maintainer ruling
     2026-12-06). A check that also failed somewhere is judged by the retirement rules instead."""
     passed: set[str] = set()
     other: set[str] = set()
@@ -377,7 +377,8 @@ def _restored(item: dict[str, Any], old: Command, restored: list[str], retirable
 
 
 def restore_execution_commands(data: dict[str, Any], executed: Sequence[EnvironmentManifest],
-                               retirable: Collection[str] = (), *, only: Collection[str] | None = None) -> list[str]:
+                               retirable: Collection[str] = (), *, only: Collection[str] | None = None,
+                               installs: bool = False) -> list[str]:
     """Put back every executed required check or service command a merged candidate changed; return their ids.
 
     Dettmore e2e-25: after the first execution, a check group added a dependency to an executed check and the global
@@ -386,10 +387,18 @@ def restore_execution_commands(data: dict[str, Any], executed: Sequence[Environm
     rejected, so restoring it is exactly the correction; a removed one is still reported by preservation.
 
     ``only`` limits it to those ids: the full repair restores the passing ones alone (passed_command_ids), and every
-    other executed command is still judged by preservation and the retirement rules.
+    other executed command is still judged by preservation and the retirement rules. With ``only``, ``installs`` puts
+    back those installs too (maintainer ruling 2026-12-06 names install, check and service commands). Dettmore
+    resume-012t: the full repair rewrote all eleven passing installs, unpinning an image digest and undoing an operator
+    edit, and review accepted it. The divided merge leaves installs alone: it restores failed records as well.
     """
     restored: list[str] = []
     for previous in executed:
+        pinned = {command.id: command for command in previous.install
+                  if installs and only is not None and command.id in only}
+        if pinned and isinstance(install := data.get("install"), list):
+            data["install"] = [_restored(item, pinned[item["id"]], restored)
+                               if isinstance(item, dict) and item.get("id") in pinned else item for item in install]
         frozen = {check.id: check for check in previous.checks if check.required and (only is None or check.id in only)}
         if isinstance(checks := data.get("checks"), list):
             data["checks"] = [_restored(item, frozen[item["id"]], restored, retirable)

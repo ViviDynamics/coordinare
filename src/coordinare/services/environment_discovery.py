@@ -1355,8 +1355,8 @@ class _CandidateValidator:
             self.budget.validation_codes.append("retirement_restored")
 
     def restore_passing(self, data: dict[str, Any]) -> None:
-        """In the full repair, each passing executed check or service command the candidate changed is put back exactly
-        as it ran (maintainer ruling 2026-12-06), as the divided merge does (restore_execution_commands, e2e-25).
+        """In the full repair, each passing executed install, check or service command the candidate changed is put back
+        exactly as it ran (maintainer ruling 2026-12-06), as the divided merge does (restore_execution_commands, e2e-25).
 
         Dettmore resume-012k: the full repair's author re-authored sixteen passing commands and was refused with
         execution_command_changed twelve times in a row. A passing command may not change, so restoring it is exactly
@@ -1364,11 +1364,12 @@ class _CandidateValidator:
         commands only: failed and retirable checks follow the retirement rules, a check stopped at the ceiling the
         ceiling rule, and other executed commands (a shorter timeout, a consequence that never ran) are still refused.
         A removed passing record is not put back: the obligation rules still refuse it, as the merge's restore does.
-        The delta is judged by its closure guard instead."""
+        The delta is judged by its closure guard instead. Dettmore resume-012t: installs, first left out because a
+        changed install was never refused, were all rewritten; the ruling names them, so they are restored too."""
         if getattr(self.budget, 'repair_delta', False) or not (passed := getattr(self.budget, 'passed_commands', None)):
             return
         restored = restore_execution_commands(data, self.budget.executed_manifests, self.budget.retirable_checks,
-                                              only=passed)
+                                              only=passed, installs=True)
         if restored:
             self.budget.validation_codes.append("execution_command_restored")
             self.budget.restored_commands.update(restored)
