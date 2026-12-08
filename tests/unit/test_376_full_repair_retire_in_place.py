@@ -29,7 +29,8 @@ def _check(identifier: str, script: str, **extra: Any) -> dict[str, Any]:
 
 
 async def full_run(chat: Any, *, budget: AttemptBudget, checks: list[dict[str, Any]], failed: list[str],
-                   passed: tuple[str, ...] = ()) -> tuple[env.EnvironmentManifest, Any]:
+                   passed: tuple[str, ...] = (), install: list[dict[str, Any]] | None = None,
+                   ) -> tuple[env.EnvironmentManifest, Any]:
     """A full repair (the delta already fell back) of an executed manifest whose ``failed`` checks failed."""
     from tests.unit.scope_chat_fixture import discover_with_fixture_scope
     from tests.unit.test_351_environment_discovery import candidate as previous_candidate
@@ -40,6 +41,7 @@ async def full_run(chat: Any, *, budget: AttemptBudget, checks: list[dict[str, A
     data["inputs"] = {path: hashlib.sha256(text.encode()).hexdigest() for path, text in files.items()}
     data["inventory_digest"] = hashlib.sha256(json.dumps(sorted(files), separators=(",", ":")).encode()).hexdigest()
     data["checks"] = checks
+    data["install"] = install or []
     data["requirements"] = [{"id": "tool", "description": "zog version 7", "source": PATH,
                              "checks": [check["id"] for check in checks], "required": True}]
     previous = env.EnvironmentManifest.model_validate(data)
