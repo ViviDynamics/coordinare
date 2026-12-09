@@ -229,6 +229,11 @@ GRAPH_GUIDANCE = {
                                       'that, so the pattern matches the script\'s own shell and kills or finds it. Write the '
                                       'process id to a file under {scratch} when it starts, and stop it by killing that '
                                       'pid.'),
+    # Dettmore resume-012y: a narrowed seeds check dropped DATABASE_HOST and DATABASE_PORT and could not reach Postgres.
+    'replacement_env_dropped': ('The named new check replaces a check this repair retires (it acts on one of the same '
+                                'paths) but leaves out environment variables the retired check set (unavailable lists '
+                                'them), so it runs against different settings, such as a database it cannot reach. Copy '
+                                'each listed variable, with the retired check\'s value, into the new check\'s env.'),
     # Dettmore resume-012v: a check failed on Permission denied for a stale output directory, and the repair narrowed
     # its target twice and then replaced it. command_ids lists every such check.
     'environment_failure_dodged': ('Each named check failed on environment state (a permission, read-only file system or '

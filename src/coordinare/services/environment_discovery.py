@@ -113,6 +113,7 @@ from coordinare.services.environment_evidence import (
 from coordinare.services.environment_failure_class import (
     REVIEW_FACTS_NOTE,
     failure_lines,
+    refuse_dropped_replacement_env,
     refuse_environment_dodges,
 )
 from coordinare.services.environment_findings import (
@@ -1500,6 +1501,8 @@ class _CandidateValidator:
             refuse_dropped_digest_pins(manifest, self.pinned_manifests())
             if (failures := getattr(self.budget, 'environment_failures', ())) and self.prior_manifests:
                 refuse_environment_dodges(manifest, self.prior_manifests[0], failures)
+            if (timed_out := getattr(self.budget, 'timed_out_checks', ())) and self.prior_manifests:
+                refuse_dropped_replacement_env(manifest, self.prior_manifests[0], timed_out)
         except PydanticCustomError as exc:
             raise ValidationError.from_exception_data('EnvironmentManifestProposal',
                                                       [{'type': exc, 'loc': (), 'input': None}]) from exc
