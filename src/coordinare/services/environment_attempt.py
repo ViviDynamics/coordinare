@@ -208,6 +208,8 @@ class AttemptBudget:
     retired_in_place: dict[str, str] = field(default_factory=dict, repr=False)
     # The failed execution's triage while a repair is pending; its closure is the only part a repair may change.
     repair_triage: RepairTriage | None = field(default=None, repr=False)
+    # Required checks of the last execution that failed on environment state (environment_failure_class).
+    environment_failures: list[Any] = field(default_factory=list, repr=False)
     # Whether this attempt authors a delta, and whether a delta already fell back to the full repair (persisted).
     repair_delta: bool = field(default=False, repr=False)
     delta_fallback: bool = False

@@ -229,6 +229,21 @@ GRAPH_GUIDANCE = {
                                       'that, so the pattern matches the script\'s own shell and kills or finds it. Write the '
                                       'process id to a file under {scratch} when it starts, and stop it by killing that '
                                       'pid.'),
+    # Dettmore resume-012v: a check failed on Permission denied for a stale output directory, and the repair narrowed
+    # its target twice and then replaced it. command_ids lists every such check.
+    'environment_failure_dodged': ('Each named check failed on environment state (a permission, read-only file system or '
+                                   'full disk error in its failure output), and this repair retires it or drops its '
+                                   'program or one of the paths it acts on. That makes the check easier to pass without '
+                                   'touching the cause. Keep the check with its program and every path it names, and '
+                                   'repair the cause instead: for example write its output under {scratch}, remove or '
+                                   'recreate the stale path, or fix the install that created it read-only.'),
+    # Dettmore resume-012v: a failing rubycritic check was replaced by c00-rubycritic-spec's own command with
+    # --format progress for --format documentation, and the real failure (Permission denied) was never repaired.
+    'near_duplicate_check': ('The named new check repeats the existing check in unavailable except for how its output '
+                             'is shown: a --format, --reporter, colour or verbosity flag, shell options such as set -euo '
+                             'pipefail, or ; against &&. It verifies the same thing and passes or fails with it, so it '
+                             'adds nothing and cannot stand in for a failing check. Remove the new check, keep the '
+                             'existing one, and repair the cause the failure output names.'),
     # Dettmore resume-012s: four checks failed with NameError on their own success marker (puts :bundle-ok).
     'ruby_dashed_symbol': ('The named command\'s ruby -e program writes a symbol with a dash (unavailable lists it), '
                            'such as puts :bundle-ok, which Ruby reads as :bundle minus a name ok and fails with '
