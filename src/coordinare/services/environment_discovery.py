@@ -110,7 +110,11 @@ from coordinare.services.environment_discovery_prompts import (
 from coordinare.services.environment_evidence import (
     check_evidence_context,
 )
-from coordinare.services.environment_failure_class import refuse_environment_dodges
+from coordinare.services.environment_failure_class import (
+    REVIEW_FACTS_NOTE,
+    failure_lines,
+    refuse_environment_dodges,
+)
 from coordinare.services.environment_findings import (
     FindingValidationError,
     apply_finding_review,
@@ -446,6 +450,7 @@ EXECUTABLE_REVIEW_CRITERIA = (
     'Bind your assessment to the provided manifest digest '
     'and source commit supplied by the daemon. Return verdict, rationale, sources, findings, decisions and capability_unavailable, without provenance fields, '
     'inside {"assessment":...}. '
+    + REVIEW_FACTS_NOTE + ' '
 )
 
 EXECUTABLE_REVIEW_INSTRUCTIONS = EXECUTABLE_REVIEW_CRITERIA + (
@@ -1689,7 +1694,7 @@ async def _initial_repair(
         async with asyncio.timeout(min(discovery.limits.phase_timeout_seconds, max(0, budget.deadline - time.monotonic()))):
             evidence = await discovery.bind_verified(previous.inputs, phase="repair",
                                                      cited_by=scope_citations(budget.scope_contract))
-        messages[1]["content"] = _json({**json.loads(messages[1]["content"]),
+        messages[1]["content"] = _json({**failure_lines(options.execution_feedback), **json.loads(messages[1]["content"]),
             "previous_manifest": _previous_for_prompt(previous), "mandatory_evidence": evidence,
             "untrusted_execution_feedback": options.execution_feedback, "probe_evidence": budget.probe_reports,
             **_attempt_history(budget),
@@ -1753,7 +1758,8 @@ async def _bind_admission_repair(messages: list[dict[str, str]], options: _Disco
     async with asyncio.timeout(min(discovery.limits.phase_timeout_seconds, max(0, budget.deadline - time.monotonic()))):
         evidence = await discovery.bind_verified({path: digest for path, digest in previous.inputs.items() if path in cited},
                                                  phase="repair", cited_by=scope_citations(budget.scope_contract))
-    messages[1]["content"] = _json({**json.loads(messages[1]["content"]), "repair_delta": plan.brief(divided=False),
+    messages[1]["content"] = _json({**failure_lines(options.execution_feedback), **json.loads(messages[1]["content"]),
+        "repair_delta": plan.brief(divided=False),
         "admission_refusal": options.admission_feedback, "mandatory_evidence": evidence,
         "probe_evidence": budget.probe_reports, "repair_instruction": ADMISSION_REPAIR_INSTRUCTION})
     messages[1]["content"] = _json(_dedupe_evidence(json.loads(messages[1]["content"])))
@@ -1841,7 +1847,8 @@ async def _bind_delta(messages: list[dict[str, str]], options: _DiscoveryOptions
     # Dettmore e2e-73: the delta author was told its failed checks were fixed but never that one can be retired,
     # so it rewrote them in place. Failed closure checks are offered for retirement as the full repair offers them.
     retirable = sorted(plan.closure & set(budget.retirable_checks))
-    messages[1]["content"] = _json({**json.loads(messages[1]["content"]), "repair_delta": plan.brief(divided=False),
+    messages[1]["content"] = _json({**failure_lines(options.execution_feedback), **json.loads(messages[1]["content"]),
+        "repair_delta": plan.brief(divided=False),
         "mandatory_evidence": evidence, "untrusted_execution_feedback": options.execution_feedback,
         **_attempt_history(budget), **({"retirable_check_ids": retirable} if retirable else {}),
         "probe_evidence": budget.probe_reports,

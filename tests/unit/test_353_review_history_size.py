@@ -18,7 +18,9 @@ def test_the_history_keeps_records_and_results_but_not_the_scope_or_input_digest
                            'output': 'secret-ish output'}]}
     [entry] = execution_review_evidence([{'manifest_digest': 'm' * 64, 'manifest': manifest, 'report': report}])
     assert set(entry['manifest']) == {'checks', 'install', 'criterion_checks', 'scope_contract_digest'}
-    assert entry['results'] == [{'id': 'c00-a', 'status': 'fail', 'required': True, 'exit_code': 1, 'duration_seconds': 2.0}]
+    # ended is the daemon's own reading of how the command finished (issue 376, Dettmore resume-012v).
+    assert entry['results'] == [{'id': 'c00-a', 'status': 'fail', 'required': True, 'exit_code': 1, 'duration_seconds': 2.0,
+                                 'ended': 'exited_nonzero'}]
     # The error line is the reviewer's too (issue 376, Dettmore scope-012); with no error word it is the last line.
     assert entry['failure_output'] == [{'id': 'c00-a', 'output': 'secret-ish output', 'output_truncated': False,
                                         'error_line': 'secret-ish output'}]
