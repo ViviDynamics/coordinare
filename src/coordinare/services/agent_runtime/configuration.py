@@ -62,18 +62,17 @@ class AgentModelConfig:
                               request_timeout=self.request_timeout)
 
 
-# Phases whose reviewer the ladder raises: the executable review judges repairs against run evidence. Scope reviews
-# run dozens of calls per attempt and keep the configured effort.
-LADDER_REVIEW_PHASES = frozenset({'review'})
-
-
 def laddered(config: AgentModelConfig, phase: str, *, role: str | None, repair: bool) -> bool:
     """The effort ladder (issue 376, research item 5): low for first drafts, high for a repair author once an execution
-    has failed, and high for the executable reviewer. Verification actions rose with effort for every model in the
-    study that measured it, and laddering beat a uniform effort; no study shows higher effort reduces shortcuts."""
+    has failed. Verification actions rose with effort for every model in the study that measured it, and laddering beat
+    a uniform effort; no study shows higher effort reduces shortcuts.
+
+    Reviewers keep the configured effort (ruling 2026-12-09): in the reviewer bake-off glm-5.3-flash at high effort gave
+    8 invalid reviews against 3 at low, with no clear gain in judgement."""
+    del phase  # every author phase of a repair is raised alike
     if not config.effort_ladder or config.effort not in {'low', 'medium'}:
         return False
-    return (role == 'reviewer' and phase in LADDER_REVIEW_PHASES) or (role == 'author' and repair)
+    return role == 'author' and repair
 
 
 def resolve_conducting(config: ConductingConfig, *, environ: Mapping[str, str]) -> AgentModelConfig:
