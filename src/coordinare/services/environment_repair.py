@@ -24,7 +24,12 @@ from coordinare_service_inference.environment.models import (
     ExecutionCapabilities,
     VerificationReport,
 )
-from coordinare_service_inference.environment.runner import ACTIVATION_CONSEQUENCE, stopped_at_limit
+from coordinare_service_inference.environment.runner import (
+    ACTIVATION_CONSEQUENCE,
+    COMMAND_CUT_SHORT,
+    COMMAND_TIMED_OUT,
+    stopped_at_limit,
+)
 from coordinare_service_inference.environment.scope import (
     ScopeContract,
     ScopeDefinition,
@@ -1104,6 +1109,31 @@ def record_execution_failure(cache: EnvCacheState, report: dict[str, Any], *, cl
 REVIEW_HISTORY_EXCLUDED = frozenset({"scope_contract", "inputs"})
 
 
+def review_facts(result: Mapping[str, Any], command: Any) -> dict[str, Any]:
+    """How a result ended and its timeout, computed by the daemon for reviewers (issue 376).
+
+    Dettmore resume-012v: a reviewer described a rubycritic check that crashed in 9 s as a 900 s timeout; another
+    check in the same execution had been indeterminate at 900 s, and nothing separated the two but the reviewer's
+    reading of durations."""
+    status, output = result.get("status"), str(result.get("output") or "")
+    if status == "pass":
+        ended = "passed"
+    elif status == "not_run":
+        ended = "not_run"
+    elif COMMAND_TIMED_OUT in output:
+        ended = "timed_out"
+    elif COMMAND_CUT_SHORT in output:
+        ended = "cut_short_by_deadline"
+    elif status == "fail" and result.get("exit_code") is not None:
+        ended = "exited_nonzero"
+    else:
+        ended = "indeterminate"
+    facts: dict[str, Any] = {"ended": ended}
+    if isinstance(command, dict) and isinstance(command.get("timeout_seconds"), (int, float)):
+        facts["timeout_seconds"] = command["timeout_seconds"]
+    return facts  # the error line is already in failure_output, from the same bounded excerpt
+
+
 def execution_review_evidence(rejected: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """Each rejected manifest and its results for the review prompt; scope_contract_digest still binds the scope.
 
@@ -1112,7 +1142,8 @@ def execution_review_evidence(rejected: Sequence[Mapping[str, Any]]) -> list[dic
     """
     return [{"manifest_digest": entry["manifest_digest"],
              "manifest": {key: value for key, value in entry["manifest"].items() if key not in REVIEW_HISTORY_EXCLUDED},
-             "results": [{key: result.get(key) for key in ("id", "status", "required", "exit_code", "duration_seconds")}
+             "results": [{**{key: result.get(key) for key in ("id", "status", "required", "exit_code", "duration_seconds")},
+                          **review_facts(result, _commands_by_id(entry["manifest"]).get(str(result.get("id"))))}
                          for result in entry["report"]["results"]],
              "failure_output": _review_failure_output(entry)}
             for entry in rejected]
