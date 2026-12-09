@@ -58,7 +58,9 @@ _STACK_FRAME = re.compile(rb"^\s*(from\s+)?\S+:\d+:in\b|^\s+at\s")
 # A traceback's exception line. Ruby prints it in a frame's shape ("erb.rb:9:in '<module:Handlers>': uninitialized
 # constant ENCODING_FLAG (NameError)"), so the stack frame filter dropped it: Dettmore scope-012's repairs saw only the
 # frames under it for four generations. Python ends a traceback with "ModuleNotFoundError: No module named 'x'".
-RUBY_EXCEPTION = r"\((?:[A-Z][A-Za-z0-9_]*::)*[A-Z][A-Za-z0-9_]*(?:Error|Exception|NotFound)\)\s*$"
+# A system error is Errno::EACCES, Errno::ENOENT and so on (Dettmore resume-012x: "...: Permission denied @ rb_sysopen -
+# .../logo.png (Errno::EACCES)" was read as a stack frame and cut from the excerpt, so no repair saw its cause).
+RUBY_EXCEPTION = r"\((?:[A-Z][A-Za-z0-9_]*::)*(?:[A-Z][A-Za-z0-9_]*(?:Error|Exception|NotFound)|E[A-Z0-9]+)\)\s*$"
 PYTHON_EXCEPTION = r"^(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Z][A-Za-z0-9_]*(?:Error|Exception|Exit|Interrupt)(?::\s.*)?$"
 _EXCEPTION_LINE = re.compile(f"{RUBY_EXCEPTION}|{PYTHON_EXCEPTION}".encode())
 _RUBY_EXCEPTION_TEXT = re.compile(RUBY_EXCEPTION)
@@ -183,7 +185,7 @@ if child == 0:
             read_only_view(read_only)
         except OSError as exc:
             sys.stderr.write(f'coordinare: the read-only view of {read_only} is unavailable ({exc}); '
-                             'only its write bits are removed\n')
+                             'it stays writable for this command, unlike in the clean consumer\n')
     try:
         os.execvpe(argv[0], argv, environment)
     except OSError:
@@ -1529,15 +1531,22 @@ _READ_ONLY_ROOTS: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextV
 
 @contextlib.contextmanager
 def _read_only_tree(root: Path) -> Iterator[None]:
-    """Remove every write bit under ``root`` for the block, then restore each original mode. On Linux each command also
-    runs in its own mount namespace, where ``root`` is a read-only bind, as the clean consumer's read-only mount is.
+    """``root`` read-only for each command launched in the block, as the clean consumer's read-only mount is.
 
-    The carrier runs without Linux capabilities, so even its root user is held to these bits where the filesystem keeps
-    them. A macOS host bind under Docker Desktop does not: nare-native-043's installer checks wrote uv's lock into a
-    {cache} stripped of its write bits, passed, and its repair trial on the consumer's read-only mount failed. Links
-    are left alone.
+    On Linux each command runs in its own mount namespace where ``root`` is a read-only bind (read_only_view), and file
+    modes are left exactly as they are, as on the consumer's mount. Elsewhere (a development host, where the view is
+    not available) every write bit is removed for the block and each original mode restored after; links are left
+    alone.
+
+    Dettmore resume-012x: stripping write bits on Linux as well made every file under {cache} read-only, so rubycritic's
+    FileUtils.cp_r of its gem's assets made read-only copies in tmp/rubycritic, and its next write into them failed
+    with Permission denied. The consumer's read-only mount keeps file modes, so it never fails that way: the installer
+    invented a failure, and three repairs (resume-012v) narrowed and replaced a check that was right.
+    nare-native-043: a macOS host bind under Docker Desktop ignores the bits, which the mount view does not.
     """
-    modes = {path: stat.S_IMODE(path.lstat().st_mode) for path in (root, *root.rglob("*")) if not path.is_symlink()}
+    linux = sys.platform == 'linux'
+    modes = {} if linux else {path: stat.S_IMODE(path.lstat().st_mode) for path in (root, *root.rglob("*"))
+                              if not path.is_symlink()}
     token = _READ_ONLY_ROOTS.set((*_READ_ONLY_ROOTS.get(), str(root)))
     try:
         for path, mode in modes.items():
