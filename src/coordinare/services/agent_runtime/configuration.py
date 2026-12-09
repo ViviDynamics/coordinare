@@ -26,11 +26,15 @@ class AgentModelConfig:
     api_key: str | None = field(default=None, repr=False)
     structured_transport: Literal['json_schema', 'tool_call', 'json_object'] = 'json_schema'
     request_timeout: float | None = None
+    effort_ladder: bool = False
 
-    def for_phase(self, phase: str) -> AgentModelConfig:
-        """This model with max_tokens lowered to the phase's output cap, the one the chat route applies, at an effort
-        the caps were measured at. A capped reply that reaches the limit stops with max_tokens, the same cutoff path
-        the configured maximum takes."""
+    def for_phase(self, phase: str, *, role: str | None = None, repair: bool = False) -> AgentModelConfig:
+        """This model for one phase: at high effort where the ladder raises it (laddered), and otherwise with
+        max_tokens lowered to the phase's output cap, the one the chat route applies, at an effort the caps were
+        measured at. A capped reply that reaches the limit stops with max_tokens, the same cutoff path the configured
+        maximum takes."""
+        if laddered(self, phase, role=role, repair=repair):
+            return replace(self, effort='high')
         cap = phase_output_cap(phase)
         if cap is None or cap >= self.max_tokens or self.effort not in CAPPED_EFFORTS:
             return self
@@ -56,6 +60,20 @@ class AgentModelConfig:
                               api_key=self.api_key, max_tokens=self.max_tokens,
                               temperature=self.temperature, effort=self.effort, system=instructions,
                               request_timeout=self.request_timeout)
+
+
+# Phases whose reviewer the ladder raises: the executable review judges repairs against run evidence. Scope reviews
+# run dozens of calls per attempt and keep the configured effort.
+LADDER_REVIEW_PHASES = frozenset({'review'})
+
+
+def laddered(config: AgentModelConfig, phase: str, *, role: str | None, repair: bool) -> bool:
+    """The effort ladder (issue 376, research item 5): low for first drafts, high for a repair author once an execution
+    has failed, and high for the executable reviewer. Verification actions rose with effort for every model in the
+    study that measured it, and laddering beat a uniform effort; no study shows higher effort reduces shortcuts."""
+    if not config.effort_ladder or config.effort not in {'low', 'medium'}:
+        return False
+    return (role == 'reviewer' and phase in LADDER_REVIEW_PHASES) or (role == 'author' and repair)
 
 
 def resolve_conducting(config: ConductingConfig, *, environ: Mapping[str, str]) -> AgentModelConfig:
@@ -90,4 +108,5 @@ def resolve_conducting(config: ConductingConfig, *, environ: Mapping[str, str]) 
         api_key=key,
         structured_transport=config.structured_transport,
         request_timeout=config.request_timeout,
+        effort_ladder=config.effort_ladder and not anthropic,
     )

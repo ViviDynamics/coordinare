@@ -440,6 +440,10 @@ class ConductingConfig(BaseModel):
     # extended thinking isn't enabled.  Default low because the conducting brain
     # runs short one-shot prompts where extra reasoning budget is mostly waste.
     effort: Literal["low", "medium", "high"] | None = "low"
+    # Environment bootstrap's native route raises a low or medium effort to high where it buys verification: a repair
+    # author once an execution has failed, and the executable reviewer. First drafts and scope phases keep `effort`.
+    # Issue 376 (research item 5, ruling 2026-12-09): laddering beat a uniform effort in the only study measuring it.
+    effort_ladder: bool = True
     # Per-request read timeout (seconds) for the native API transport; None keeps the transport's default (600 s).
     # nare-native-048: at medium effort 26 calls outlasted the default on a slow self-hosted model.
     request_timeout: float | None = Field(default=None, gt=0, le=3600)
