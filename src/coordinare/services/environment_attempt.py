@@ -210,6 +210,8 @@ class AttemptBudget:
     repair_triage: RepairTriage | None = field(default=None, repr=False)
     # Required checks of the last execution that failed on environment state (environment_failure_class).
     environment_failures: list[Any] = field(default_factory=list, repr=False)
+    # Required checks the last execution stopped at their timeout (environment_failure_class.timed_out_checks).
+    timed_out_checks: frozenset[str] = field(default_factory=frozenset, repr=False)
     # Whether this attempt authors a delta, and whether a delta already fell back to the full repair (persisted).
     repair_delta: bool = field(default=False, repr=False)
     delta_fallback: bool = False

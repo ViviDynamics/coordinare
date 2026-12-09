@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 from coordinare_service_inference.environment.models import _graph_error
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Collection, Mapping, Sequence
 
     from coordinare_service_inference.environment.models import Command, EnvironmentManifest
 
@@ -129,3 +129,57 @@ REVIEW_FACTS_NOTE = (
     'timed_out at its own timeout_seconds, cut_short_by_deadline, not_run or indeterminate) and timeout_seconds; '
     'failure_output names each failure\'s error_line. A statement about how a command ended, how long it ran, or why it failed must agree with '
     'these fields: a result that ended exited_nonzero after a few seconds did not time out.')
+
+
+_LINE_SUFFIX = re.compile(r":\d+(?::\d+)?$")
+_ASSIGNED = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")  # NAME=value, alone or after export, in the script
+
+
+def _base_targets(command: Command) -> set[str]:
+    """Path-like words with a :LINE selector dropped, so spec.rb:334 is the same target as spec.rb."""
+    targets_found: set[str] = set()
+    for word in _words(command):
+        base = _LINE_SUFFIX.sub("", word)
+        if _PATH.fullmatch(base) and "://" not in base:
+            targets_found.add(base)
+    return targets_found
+
+
+def timed_out_checks(rejected: Sequence[Mapping[str, Any]]) -> frozenset[str]:
+    """The required checks the latest rejected execution stopped at their timeout."""
+    if not rejected:
+        return frozenset()
+    return frozenset(str(result.get('id')) for result in (rejected[-1].get('report') or {}).get('results', [])
+                     if result.get('required') and result.get('status') == 'indeterminate'
+                     and str(result.get('output') or '').rstrip().endswith('command timed out'))
+
+
+def refuse_dropped_replacement_env(manifest: EnvironmentManifest, previous: EnvironmentManifest,
+                                   timed_out: Collection[str]) -> None:
+    """Refuse a new check that replaces a timed-out check retired in this repair without the environment it set.
+
+    Dettmore resume-012y: a seeds check timed out, and the repair narrowed it to one example under a new id, but left
+    out the retired check's DATABASE_HOST and DATABASE_PORT. Rails fell back to a local socket and the new check failed
+    in 17 s, and the next repair's full rewrite thrashed until its corrections ran out. Only a check that timed out is
+    judged: making it smaller does not touch what it runs against, whereas a check that failed on its own settings may
+    be repaired by changing them (nare-review-002 dropped a wrong UV_PROJECT_ENVIRONMENT). A replacement is a new
+    required check acting on one of the retired check's paths; activation's variables and the replacement's own
+    script assignments count as set.
+    """
+    before = {check.id: check for check in previous.checks}
+    current = {check.id: check for check in manifest.checks}
+    retired = [check for identifier, check in before.items() if check.required and check.env and identifier in timed_out
+               and identifier in current and not current[identifier].required]
+    added = [check for check in manifest.checks if check.required and check.id not in before]
+    provided = set(manifest.activation.env)
+    dropped: dict[str, set[str]] = {}
+    for old in retired:
+        old_targets = _base_targets(old)
+        for new in added:
+            assigned = {match.group(1) for word in _words(new) if (match := _ASSIGNED.match(word))}
+            if old_targets & _base_targets(new) and (missing := set(old.env) - set(new.env) - provided - assigned):
+                dropped.setdefault(new.id, set()).update(missing)
+    if dropped:
+        first = next(iter(dropped))
+        raise _graph_error("replacement_env_dropped", "a new check replaces a retired check but leaves out environment "
+                           "variables the retired check set; carry them over", first, dropped[first], list(dropped))
