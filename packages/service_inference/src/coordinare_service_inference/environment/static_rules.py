@@ -6,6 +6,7 @@ candidate, so the author that owns a record is told about its defect before any 
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 from typing import TYPE_CHECKING
@@ -589,6 +590,67 @@ def dashed_ruby_symbols(command: Command) -> list[str]:
             for symbol in _DASHED_SYMBOL.findall(_without_ruby_strings(code))]
 
 
+# Flags that change only how a run reports, never what it runs or checks. Dettmore resume-012v: the repair author
+# replaced a failing rubycritic check with c00-rubycritic-spec's own command under --format progress instead of
+# --format documentation, and exact-content duplicate detection let it through.
+_PRESENTATION_VALUE = frozenset({"--format", "--formatter", "--reporter", "--color", "--colour"})
+_PRESENTATION = re.compile(r"--(format|formatter|reporter|colou?r|no-colou?r|force-colou?r|quiet|verbose|progress|"
+                           r"no-progress)(=\S*)?")
+_SHELL_OPTION = re.compile(r"-[euxo]+|[+-]o|pipefail|errexit|nounset")
+
+
+def presentation_key(command: Command) -> str:
+    """A command's content with its output presentation removed: what it runs, where, with what and for which scope."""
+    script = _script(command.argv)
+    if _UNJUDGED.search(script):
+        return json.dumps(command.argv)
+    lexer = shlex.shlex(script, posix=True, punctuation_chars=_OPERATORS)
+    lexer.whitespace, lexer.whitespace_split = " \t\r", True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return json.dumps(command.argv)
+    kept: list[str] = []
+    skip_value = in_set = False
+    for token in tokens:
+        if token in {";", "&&", "\n"}:
+            token, in_set = ";", False
+        if skip_value:
+            skip_value = False
+            continue
+        if in_set and _SHELL_OPTION.fullmatch(token):
+            continue
+        if token == "set" and (not kept or kept[-1] == ";"):
+            in_set = True
+            kept.append(token)
+            continue
+        if _PRESENTATION.fullmatch(token):
+            skip_value = token in _PRESENTATION_VALUE
+            continue
+        kept.append(token)
+    # A `set` left with no options, and empty statements, are nothing.
+    statements = [part for part in " ".join(kept).split(";") if part.strip() and part.strip() != "set"]
+    return json.dumps([[part.split() for part in statements], command.cwd, sorted(command.env.items()),
+                       sorted(command.scope)])
+
+
+def near_duplicate_pairs(checks: Sequence[Command], new: Collection[str]) -> list[tuple[str, str]]:
+    """Each new required check whose presentation-free content matches another required check's, paired with it.
+
+    Only required checks are standing obligations: a retired check (required false) may be replaced by its own
+    corrected command. An exact copy is left to duplicate_command_content, and two checks that both ran already are
+    left as they stand."""
+    first: dict[str, Command] = {}
+    pairs: list[tuple[str, str]] = []
+    for command in (check for check in checks if check.required):
+        key = presentation_key(command)
+        if (earlier := first.get(key)) is None:
+            first[key] = command
+        elif (command.id in new or earlier.id in new) and json.dumps(earlier.argv) != json.dumps(command.argv):
+            pairs.append((earlier.id, command.id))
+    return pairs
+
+
 def validate_static_rules(install: Sequence[Command], activation: Activation, platform: str | None = None, *,
                           others: Sequence[Command] = (), system_packages: bool = True,
                           checks: Sequence[Command] = (), credentials: Collection[str] = (),
@@ -604,6 +666,12 @@ def validate_static_rules(install: Sequence[Command], activation: Activation, pl
                            f"{int(CHECK_TIMEOUT_CEILING)} seconds; narrow each named check to a sample through the project's "
                            "own runner. A whole suite, every shard of one, a full build or a benchmark tier is never a check",
                            over[0].id, set(), [command.id for command in over])
+    if pairs := near_duplicate_pairs(all_checks, {command.id for command in checks}):
+        raise _graph_error("near_duplicate_check", "a new check repeats an existing check except for how its output is "
+                           "shown (a --format, --reporter, colour or verbosity flag, shell options such as set -euo "
+                           "pipefail, or ; against &&); it verifies the same thing and passes or fails with it. Keep the "
+                           "existing check and repair the cause of its failure instead", pairs[0][1], {pairs[0][0]},
+                           [pair[1] for pair in pairs])
     for command in checks:
         if masked_check_status(command):
             raise _graph_error("masked_check_status", "a required check discards the failure of the work it verifies",

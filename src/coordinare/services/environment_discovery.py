@@ -110,6 +110,7 @@ from coordinare.services.environment_discovery_prompts import (
 from coordinare.services.environment_evidence import (
     check_evidence_context,
 )
+from coordinare.services.environment_failure_class import refuse_environment_dodges
 from coordinare.services.environment_findings import (
     FindingValidationError,
     apply_finding_review,
@@ -1492,6 +1493,8 @@ class _CandidateValidator:
         try:
             self._static_rules(manifest)
             refuse_dropped_digest_pins(manifest, self.pinned_manifests())
+            if (failures := getattr(self.budget, 'environment_failures', ())) and self.prior_manifests:
+                refuse_environment_dodges(manifest, self.prior_manifests[0], failures)
         except PydanticCustomError as exc:
             raise ValidationError.from_exception_data('EnvironmentManifestProposal',
                                                       [{'type': exc, 'loc': (), 'input': None}]) from exc

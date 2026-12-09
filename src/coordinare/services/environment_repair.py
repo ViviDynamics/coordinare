@@ -61,6 +61,7 @@ from coordinare.services.environment_attempt import (
     AttemptBudget,
     EnvironmentDiscoveryError,
 )
+from coordinare.services.environment_failure_class import environment_failures
 from coordinare.services.environment_narrow_repair import MAX_REPAIR_ROUNDS
 from coordinare.services.environment_obligations import (
     MAX_REJECTED_EXECUTIONS,
@@ -722,6 +723,7 @@ def _restore_repair(budget: AttemptBudget, journal: RepairJournal) -> None:
     its last two executions, or the admission refusal a reviewed resume's admission repair began with (issue 376)."""
     budget.repair_triage = repair_triage_for(journal)
     budget.repeated_failures = repeated_failures(journal.rejected)
+    budget.environment_failures = environment_failures(journal.rejected)
     budget.admission_repair = (json.loads(json.dumps(journal.admission_repair))
                                if journal.admission_repair is not None else None)
     _restore_delta(budget, journal)
