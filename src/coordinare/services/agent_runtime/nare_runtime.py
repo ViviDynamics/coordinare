@@ -58,7 +58,10 @@ class NareRuntime:
         execution = _Execution(request)
         transport = self._transport
         # Each request asks for at most its phase's output cap; the call log records the same effective value.
-        config = self._config.for_phase(request.identity.phase) if self._config is not None else None
+        # A repair author runs once an execution has failed: the attempt has spent an execution repair (issue 376).
+        repair = getattr(request.budget, 'execution_repairs', 0) > 0
+        config = (self._config.for_phase(request.identity.phase, role=request.identity.role, repair=repair)
+                  if self._config is not None else None)
         try:
             request.budget.check()
             schema = _native_schema(request.answer_schema)
