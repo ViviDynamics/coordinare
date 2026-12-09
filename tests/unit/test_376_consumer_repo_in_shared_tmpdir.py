@@ -32,7 +32,8 @@ async def test_installer_checks_run_in_a_copy_under_the_shared_tmpdir(tmp_path, 
     report = await run_manifest(manifest, **roots, install=True)
     assert report.passed
     seen = marker.read_text().strip()
-    assert seen.startswith(str(shared.resolve()) + "/coordinare-consumer-repo-") and seen.endswith("/repo")
+    # Each check runs in its own copy of the consumer copy, under the same shared TMPDIR (issue 376).
+    assert seen.startswith(str(shared.resolve()) + "/coordinare-check-copies-") and seen.endswith("/repo")
     # The copy is still removed afterwards.
     assert not list(shared.iterdir())
 

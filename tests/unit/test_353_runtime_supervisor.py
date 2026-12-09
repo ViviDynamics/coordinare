@@ -224,13 +224,13 @@ async def test_runtime_limit_failure_cancels_and_reaps_a_running_project_check(t
     raw = reviewed_metadata()['environment_manifest']
     manifest = current_manifest_fixture({**raw, 'requirements': [], 'install': [], 'services': [],
         'activation': {'path': [], 'env': {}}, 'checks': [{'id': 'writer', 'argv': [sys.executable, '-c',
-        'import os,time;from pathlib import Path;Path("{repo}/pid").write_text(str(os.getpid()));Path("{cache}/data").write_bytes(b"x"*65536);time.sleep(60)']}]})
+        'import os,time;from pathlib import Path;Path("{scratch}/pid").write_text(str(os.getpid()));Path("{cache}/data").write_bytes(b"x"*65536);time.sleep(60)']}]})
     def limits():
         if (cache/'data').exists():
             raise RuntimeError('private runtime cache ceiling exhausted')
     lease = SimpleNamespace(deadline=time.monotonic()+5, check_bounds=limits)
     with pytest.raises(RuntimeError, match='cache ceiling'):
         await run_guarded(lease, run_manifest(manifest, cache=cache, repo=repo, scratch=tmp_path))
-    pid = int((repo/'pid').read_text())
+    pid = int((tmp_path/'pid').read_text())  # {scratch}: each check runs in its own copy of {repo} (issue 376)
     with pytest.raises(ProcessLookupError):
         os.kill(pid, 0)

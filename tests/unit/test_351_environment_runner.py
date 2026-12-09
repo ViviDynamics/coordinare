@@ -220,7 +220,9 @@ async def test_cancellation_kills_command_group(tmp_path):
                 "argv": [
                     sys.executable,
                     "-c",
-                    'import os,time,pathlib;pathlib.Path("pid").write_text(str(os.getpid()));time.sleep(30)',
+                    # An absolute path: each check runs in its own copy of {repo} (issue 376).
+                    'import os,time,pathlib,sys;pathlib.Path(sys.argv[1]).write_text(str(os.getpid()));time.sleep(30)',
+                    str(pidfile),
                 ],
             },
         ],
