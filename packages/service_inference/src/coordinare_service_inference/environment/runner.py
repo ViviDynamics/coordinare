@@ -995,6 +995,67 @@ async def _environment_health(*, roots: dict[str, str], env: dict[str, str], dig
     return (first or f"exit {probe.exit_code}")[:400]
 
 
+def remove_tree(root: Path) -> None:
+    """Remove a tree a command may have left read-only: the carrier runs without Linux capabilities, so even its root
+    user needs write permission on a directory to delete what is in it. Best effort, like the cleanup it replaces."""
+    def writable(function: Callable[..., Any], path: str, _error: BaseException) -> None:
+        with contextlib.suppress(OSError):
+            os.chmod(os.path.dirname(path), stat.S_IRWXU)
+            if os.path.isdir(path) and not os.path.islink(path):
+                os.chmod(path, stat.S_IRWXU)
+            function(path)
+
+    with contextlib.suppress(OSError):
+        shutil.rmtree(root, onexc=writable)
+
+
+class CheckCopies:
+    """Each check's own copy of {repo}, taken from one snapshot made when the checks begin (after services start).
+
+    Dettmore resume-012v: retired rubycritic checks ran first and wrote tmp/rubycritic into the one source copy every
+    check shared, with assets copied from the read-only cache; the required rubycritic check then failed with
+    Permission denied on logo.png, and three repairs worked around a directory no check had made on purpose. A check
+    that depends_on another check runs in that check's copy, so what it produced is there; any other starts clean. A
+    copy is removed once no remaining check depends on a check that ran in it. Environment values naming the shared
+    copy are pointed at the check's own.
+    """
+
+    def __init__(self, repo: Path) -> None:
+        self.repo = repo
+        self.base: Path | None = None
+        self.by_id: dict[str, Path] = {}
+        self.made = 0
+
+    def _base(self) -> Path:
+        if self.base is None:
+            self.base = Path(tempfile.mkdtemp(
+                prefix="coordinare-check-copies-",
+                dir=COMMAND_TMPDIR if os.path.isdir(COMMAND_TMPDIR) else None)).resolve()
+            shutil.copytree(self.repo, self.base / "snapshot", symlinks=True)
+        return self.base
+
+    def for_command(self, command: Command, roots: dict[str, str],
+                    env: dict[str, str]) -> tuple[dict[str, str], dict[str, str]]:
+        copy = next((self.by_id[dependency] for dependency in command.depends_on if dependency in self.by_id), None)
+        if copy is None or not copy.is_dir():
+            base = self._base()
+            self.made += 1
+            copy = base / str(self.made) / self.repo.name
+            shutil.copytree(base / "snapshot", copy, symlinks=True)
+        self.by_id[command.id] = copy
+        shared, own = roots["repo"], str(copy)
+        return {**roots, "repo": own}, {key: value.replace(shared, own) for key, value in env.items()}
+
+    def release(self, command_id: str, needed: Collection[str]) -> None:
+        copy = self.by_id.get(command_id)
+        if copy is not None and not any(self.by_id.get(other) == copy for other in needed):
+            remove_tree(copy.parent)
+
+    def close(self) -> None:
+        if self.base is not None:
+            remove_tree(self.base)
+
+
 async def _commands(
     commands: list[Command],
     *,
@@ -1010,8 +1071,10 @@ async def _commands(
     cache: Path | None = None,
     checkout: str | None = None,
     reused: Mapping[str, CheckResult] | None = None,
+    copies: CheckCopies | None = None,
 ) -> None:
-    """``residual``: in a private runtime guest, Docker state a command leaves fails that command and is removed.
+    """``copies``: each command runs in its own copy of {repo} (checks only; see CheckCopies).
+    ``residual``: in a private runtime guest, Docker state a command leaves fails that command and is removed.
     ``cache``: links a command leaves pointing outside the cache fail that command (installs only).
     ``checkout``: cache files a command writes that point back at this install-time checkout fail it (installs only).
     ``reused``: installs not run, whose given result stands; their output comes with the carried cache and guest disk
@@ -1041,13 +1104,14 @@ async def _commands(
             elif reused is not None and command.id in reused:
                 results[command.id] = reused[command.id].model_copy(update={'context': scope})
             else:
+                command_roots, command_env = copies.for_command(command, roots, env) if copies else (roots, env)
                 before = await _guest_docker_state(env) if residual else None
                 links_before = _escaping(cache) if cache is not None else None
                 started = time.time()
                 results[command.id] = await _execute(
                     command,
-                    roots=roots,
-                    env=env,
+                    roots=command_roots,
+                    env=command_env,
                     digest=digest,
                     scope=scope,
                     results=results,
@@ -1070,6 +1134,8 @@ async def _commands(
                         and (named := _checkout_references(cache, checkout, started - 1.0))):
                     _checkout_bound(results[command.id], named, env, redactions)
             del pending[command.id]
+            if copies is not None:
+                copies.release(command.id, {dependency for waiting in pending.values() for dependency in waiting.depends_on})
 
 
 # dettmore-golden-002: the database image started a temporary server to initialise itself, stopped it and started the
@@ -1427,7 +1493,7 @@ async def _run_manifest_commands(
                 )
     finally:
         if consumer_repo is not None:
-            shutil.rmtree(consumer_repo.parent, ignore_errors=True)
+            remove_tree(consumer_repo.parent)
 
 
 _WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
@@ -1557,10 +1623,15 @@ async def _run_consumer_phase(
                         context=scope,
                     )
             else:
-                await _commands(
-                    manifest.checks, roots=roots, env=env, digest=digest, scope=scope, results=results,
-                    redactions=redactions, budget=command_deadline, residual=runtime_env is not None,
-                )
+                copies = CheckCopies(Path(roots["repo"]))
+                try:
+                    await _commands(
+                        manifest.checks, roots=roots, env=env, digest=digest, scope=scope, results=results,
+                        redactions=redactions, budget=command_deadline, residual=runtime_env is not None,
+                        copies=copies,
+                    )
+                finally:
+                    copies.close()
     if not any(
         check.required and (not scope or not check.scope or scope in check.scope) for check in manifest.checks
     ):
