@@ -77,7 +77,8 @@ def test_an_activation_path_no_install_creates_is_named_by_its_position():
     with pytest.raises(PydanticCustomError) as caught:
         validate_static_rules([install('install-bin', 'mkdir -p {cache}/bin')], activation)
     assert caught.value.type == 'activation_path_uncreated'
-    assert caught.value.context == {'command_id': 'activation', 'unavailable': ['activation-path-1']}
+    assert caught.value.context == {'command_id': 'activation', 'unavailable': ['activation-path-1'],
+                                    'activation_path': ['{cache}/tools/bin']}
 
 
 @pytest.mark.parametrize(('path', 'script', 'env'), [

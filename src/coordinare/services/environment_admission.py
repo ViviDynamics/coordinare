@@ -234,6 +234,14 @@ GRAPH_GUIDANCE = {
                                 'paths) but leaves out environment variables the retired check set (unavailable lists '
                                 'them), so it runs against different settings, such as a database it cannot reach. Copy '
                                 'each listed variable, with the retired check\'s value, into the new check\'s env.'),
+    # Dettmore native-007: a repair moved an export onto its own statement and added mkdir -p, and the install failed
+    # again with the same line. command_ids lists every such command.
+    'failed_command_unchanged': ('Each named install or check failed in the last execution, and this repair edits it '
+                                 'without changing what it runs: only shell options, how its variable assignments are '
+                                 'split or exported, or mkdir of a directory its failure output does not name changed. '
+                                 'It would fail the same way. Change what its failure line names (for a tool that '
+                                 'ignored a setting, the setting that tool actually reads), or leave the command as it '
+                                 'was and repair the install, service or activation it depends on.'),
     # Dettmore resume-012v: a check failed on Permission denied for a stale output directory, and the repair narrowed
     # its target twice and then replaced it. command_ids lists every such check.
     'environment_failure_dodged': ('Each named check failed on environment state (a permission, read-only file system or '
@@ -263,9 +271,10 @@ GRAPH_GUIDANCE = {
                                  'and check command, so even the shell and system tools are not found. Remove PATH from '
                                  'activation.env and list each tool directory in activation.path instead: those entries '
                                  'are prepended to the guest PATH.'),
-    'activation_path_uncreated': ('Each listed activation path entry (its 0-based position in activation.path) is not '
-                                  'created or populated by any install command. Have an install command create that '
-                                  'path or a directory it lives in, or remove the entry.'),
+    'activation_path_uncreated': ('Each listed activation path entry (its 0-based position in activation.path, and in '
+                                  'activation_path the entry itself) is not created or populated by any install '
+                                  'command. Have an install command create that path or a directory it lives in, or '
+                                  'remove the entry.'),
     # Maintainer ruling 2026-11-28 (nare-native-047). Without an entry here the refusal reached authors as a bare
     # invalid_contract_value that named neither the rule nor the checks.
     'check_timeout_ceiling': (f'Each named check is given more than {int(CHECK_TIMEOUT_CEILING)} seconds, the most a '
@@ -563,7 +572,8 @@ ACTIVATION_PATH_CHARS = 512
 
 
 def _path_values(error: Mapping[str, Any]) -> list[str]:
-    """The activation path entries an activation_path_omitted error names, each matched against the schema pattern."""
+    """The activation path entries an activation_path_omitted or activation_path_uncreated error names, each matched
+    against the schema pattern."""
     paths = (error.get('ctx') or {}).get('activation_path') or []
     return [path for path in paths[:32] if isinstance(path, str) and len(path) <= ACTIVATION_PATH_CHARS and ACTIVATION_PATH.fullmatch(path)]
 
@@ -634,7 +644,8 @@ def _validation_feedback(exc: ValidationError) -> list[dict[str, Any]]:
         _name_choices(code, error, detail)
         detail.update({'runtime_endpoints': _endpoint_values(error)} if code == 'runtime_endpoint_removed' else {})
         detail.update({'dropped_pins': _pin_values(error)} if code == 'image_digest_dropped' else {})
-        detail.update({'activation_path': _path_values(error)} if code == 'activation_path_omitted' else {})
+        detail.update({'activation_path': _path_values(error)}
+                      if code in {'activation_path_omitted', 'activation_path_uncreated'} else {})
         if (code == "extra_forbidden" and location[1:2] == ["finding_responses"] and location[0] != "*") or (
                 code == "missing" and location == ["finding_responses"]):
             detail["guidance"] = nested_responses_guidance(nested_key)

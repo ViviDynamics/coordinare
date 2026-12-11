@@ -11,6 +11,8 @@ import re
 import shlex
 from typing import TYPE_CHECKING
 
+from pydantic_core import PydanticCustomError
+
 from .models import _graph_error
 from .system_packages import CARRIER_PYTHON
 from .system_packages import COMMAND as SYSTEM_PACKAGES_COMMAND
@@ -720,9 +722,12 @@ def validate_static_rules(install: Sequence[Command], activation: Activation, pl
     if "PATH" in activation.env:
         raise _graph_error("activation_path_replaced", "activation env cannot set PATH: it replaces the guest PATH; "
                            "list tool directories in activation.path, which is prepended to it", "activation", {"PATH"})
-    uncreated = {f"activation-path-{index}" for index, path in enumerate(activation.path)
+    uncreated = {f"activation-path-{index}": path for index, path in enumerate(activation.path)
                  if activation_path_sources(path, install) == set()}
     if uncreated:
-        raise _graph_error("activation_path_uncreated", "an activation path is not created by any install command",
-                           "activation", uncreated)
+        named = _graph_error("activation_path_uncreated", "", "activation", set(uncreated)).context or {}
+        # The entries themselves, not only their positions: Dettmore native-010's delta author, told only
+        # activation-path-1, guessed which entry that was and spent four corrections creating other directories.
+        raise PydanticCustomError("activation_path_uncreated", "an activation path is not created by any install command",
+                                  {**named, "activation_path": [uncreated[key] for key in named["unavailable"]]})
 

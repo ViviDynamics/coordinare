@@ -212,6 +212,8 @@ class AttemptBudget:
     environment_failures: list[Any] = field(default_factory=list, repr=False)
     # Required checks the last execution stopped at their timeout (environment_failure_class.timed_out_checks).
     timed_out_checks: frozenset[str] = field(default_factory=frozenset, repr=False)
+    # Required installs and checks the last execution ran that exited non-zero (environment_failure_class.failed_commands).
+    failed_commands: list[Any] = field(default_factory=list, repr=False)
     # Whether this attempt authors a delta, and whether a delta already fell back to the full repair (persisted).
     repair_delta: bool = field(default=False, repr=False)
     delta_fallback: bool = False
