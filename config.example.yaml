@@ -876,6 +876,7 @@ conducting:
 # Reviewed discovery limits, shared across bounded repair and independent review.
 # env_cache:
 #   manifest_phase_timeout_seconds: 120
+#   manifest_repair_phase_timeout_seconds: 120   # once an execution repair is under way; unset keeps the line above
 #   manifest_attempt_timeout_seconds: 600
 #   manifest_max_model_calls: 128
 #   manifest_max_total_reads: 512

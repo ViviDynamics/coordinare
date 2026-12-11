@@ -1130,6 +1130,10 @@ class EnvCacheConfig(BaseModel):
     manifest_max_inventory_entries: int = Field(default=100_000, ge=1, le=1_000_000)
     # Over one hour only for sharded discovery; one phase may take up to four hours of an attempt's six.
     manifest_phase_timeout_seconds: float = Field(default=120.0, gt=0, le=4 * 3600)
+    # An execution repair's phases, once a repair is under way; unset keeps manifest_phase_timeout_seconds. Dettmore
+    # native-011 (Jason, 2026-12-11): repair 2's high-effort authors ran about 7 minutes a call on a shared model
+    # server and held on the two-hour phase limit before answering.
+    manifest_repair_phase_timeout_seconds: float | None = Field(default=None, gt=0, le=4 * 3600)
     # Up to one hour; sharded discovery (manifest_shard_context_tokens set) may run up to eight
     # (environment_attempt.MAX_SHARDED_ATTEMPT_SECONDS); its defaults keep six.
     manifest_attempt_timeout_seconds: float = Field(default=600.0, gt=0, le=8 * 3600)
@@ -1153,7 +1157,8 @@ class EnvCacheConfig(BaseModel):
         if self.manifest_shard_context_tokens is None and self.manifest_attempt_timeout_seconds > ONE_HOUR_SECONDS:
             message = "attempts over one hour require sharded discovery (manifest_shard_context_tokens)"
             raise ValueError(message)
-        if self.manifest_shard_context_tokens is None and self.manifest_phase_timeout_seconds > ONE_HOUR_SECONDS:
+        if self.manifest_shard_context_tokens is None and max(
+                self.manifest_phase_timeout_seconds, self.manifest_repair_phase_timeout_seconds or 0) > ONE_HOUR_SECONDS:
             message = "phases over one hour require sharded discovery (manifest_shard_context_tokens)"
             raise ValueError(message)
         return self

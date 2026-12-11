@@ -123,6 +123,7 @@ class Profile:
     # the same gateway's root). The chat route is OpenAI-compatible either way.
     native_provider: str = "openai"
     phase_timeout: float = 120
+    repair_phase_timeout: float | None = None
     attempt_timeout: float | None = None
     execute: bool = False
     # Unattended runs take the daemon's path: no operator gate on probes or execution (Jason, 2026-11-01).
@@ -167,6 +168,26 @@ def reuse_allowed(profile: Profile) -> bool:
 def _profile_record(profile: Profile) -> dict[str, Any]:
     """The profile as JSON: paths are recorded as strings."""
     return {key: str(value) if isinstance(value, Path) else value for key, value in asdict(profile).items()}
+
+
+def env_cache_settings(profile: Profile) -> EnvCacheConfig:
+    """The daemon's env-cache settings for a validation run."""
+    return EnvCacheConfig(
+        manifest_phase_timeout_seconds=profile.phase_timeout,
+        manifest_repair_phase_timeout_seconds=profile.repair_phase_timeout,
+        manifest_max_schema_repairs=profile.max_schema_repairs,
+        manifest_max_coverage_revisions=profile.max_coverage_revisions,
+        manifest_max_scope_revisions=profile.max_scope_revisions,
+        manifest_max_execution_repairs=profile.max_execution_repairs,
+        manifest_max_review_context_bytes=profile.max_review_context_bytes,
+        manifest_shard_context_tokens=profile.context_tokens,
+        manifest_agent_concurrency=profile.agent_concurrency,
+        private_service_runtime=profile.private_service_runtime,
+        # Unset budgets take product defaults: the sharded budget when sharding is enabled.
+        **{name: value for name, value in (("manifest_attempt_timeout_seconds", profile.attempt_timeout),
+            ("manifest_max_total_reads", profile.max_total_reads), ("manifest_max_model_calls", profile.max_model_calls))
+           if value is not None},
+    )
 
 
 def native_conducting(profile: Profile) -> ConductingConfig:
@@ -1175,21 +1196,7 @@ async def validate_repository(
             adoption, adoption_refusal = _unreviewed_adoption(resume, journal, snapshot.commit)
             if adoption is not None:
                 cache.environment_attempt_archive = [{UNREVIEWED_SEED: adoption}]
-    settings = EnvCacheConfig(
-        manifest_phase_timeout_seconds=profile.phase_timeout,
-        manifest_max_schema_repairs=profile.max_schema_repairs,
-        manifest_max_coverage_revisions=profile.max_coverage_revisions,
-        manifest_max_scope_revisions=profile.max_scope_revisions,
-        manifest_max_execution_repairs=profile.max_execution_repairs,
-        manifest_max_review_context_bytes=profile.max_review_context_bytes,
-        manifest_shard_context_tokens=profile.context_tokens,
-        manifest_agent_concurrency=profile.agent_concurrency,
-        private_service_runtime=profile.private_service_runtime,
-        # Unset budgets take product defaults: the sharded budget when sharding is enabled.
-        **{name: value for name, value in (("manifest_attempt_timeout_seconds", profile.attempt_timeout),
-            ("manifest_max_total_reads", profile.max_total_reads), ("manifest_max_model_calls", profile.max_model_calls))
-           if value is not None},
-    )
+    settings = env_cache_settings(profile)
     global_config = SimpleNamespace(
         performer_image=image,
         performer_endpoints=[],
@@ -1580,6 +1587,8 @@ def main(argv: list[str] | None = None) -> int:
                              "(the Anthropic Messages API at the same gateway's root; needs --structured-transport "
                              "tool_call and no --effort)")
     parser.add_argument("--phase-timeout", type=float, default=120)
+    parser.add_argument("--repair-phase-timeout", type=float, default=None,
+                        help="phase timeout once an execution repair is under way (default: --phase-timeout)")
     parser.add_argument("--attempt-timeout", type=float, default=None)
     parser.add_argument("--max-schema-repairs", type=int, choices=range(REPAIR_LIMITS["schema"] + 1), default=2)
     parser.add_argument("--max-coverage-revisions", type=int, choices=range(REPAIR_LIMITS["coverage"] + 1), default=2,
@@ -1656,6 +1665,7 @@ def main(argv: list[str] | None = None) -> int:
         native_provider=args.native_provider,
         structured_transport=args.structured_transport,
         phase_timeout=args.phase_timeout,
+        repair_phase_timeout=args.repair_phase_timeout,
         attempt_timeout=args.attempt_timeout,
         execute=args.execute,
         unattended=args.unattended,

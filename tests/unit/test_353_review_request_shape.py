@@ -96,3 +96,7 @@ async def test_every_divided_review_request_parses_as_one_document_through_run_a
     shared = json.loads(requests[0][1]['content'])['shared']
     assert shared['fixed_ids'] == ['c00-0', 'svc-health', 'svc-start', 'svc-stop']
     assert shared['global_part']['install'] == [{'id': 'install-ruby', 'argv': ['build-ruby', '3.4.2'], 'cwd': '{repo}', 'env': {}}]
+    # Every part sees every criterion's mapping, computed from the whole candidate (Dettmore native-011: the c00 part
+    # reviewer reopened a finding about c01's criteria it could not see mapped).
+    assert shared['criterion_mapping_facts'] == {'criterion_checks': {first.id: ['c00-0'], second.id: ['c01-0']},
+                                                 'unmapped_required_criteria': []}
