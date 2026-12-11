@@ -65,7 +65,9 @@ STANDING_EXCLUDED = frozenset({"manifest_digest", "probe_evidence", "untrusted_e
                                "repaired_commands_note",
                                "untrusted_trial_observations", "daemon_restored_records", "daemon_retired_checks",
                                "daemon_retired_checks_note", "fixed_ids",
-                               "execution_capabilities", "capabilities_digest"})
+                               "execution_capabilities", "capabilities_digest",
+                               # Every part's mappings: a part's standing is its own records (Dettmore native-011).
+                               "criterion_mapping_facts", "criterion_mapping_facts_note"})
 _PROPOSAL_FIELDS = ("runtime_endpoints", "criterion_checks", "requirements", "install", "checks", "activation", "services",
                     "empty_reason", "local_credentials")
 

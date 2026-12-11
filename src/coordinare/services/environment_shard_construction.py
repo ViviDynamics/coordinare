@@ -1307,9 +1307,32 @@ def part_manifest_view(manifest: EnvironmentManifest, group: CheckGroup | None,
             'criteria': [criterion.model_dump(mode='json') for criterion in group.criteria]}
 
 
+CRITERION_MAPPING_FACTS_NOTE = (
+    'criterion_mapping_facts is computed by the daemon from the whole candidate, every part included, not from any '
+    'author: criterion_checks maps each criterion to its checks, and unmapped_required_criteria lists the required '
+    'criteria no required, unscoped check covers. Your part shows only its own criteria; a criterion another part '
+    'owns is mapped there. A statement that a criterion is unmapped or mapped to given checks must agree with these '
+    'fields.')
+
+
+def criterion_mapping_facts(manifest: EnvironmentManifest, required: Iterable[str]) -> dict[str, Any]:
+    """Every criterion's mapped checks in the whole candidate, and the required criteria none usable covers.
+
+    Dettmore native-011: F0001 named six c01 criteria but was routed by its affected ids to the c00 review part, whose
+    view holds only c00's mappings. Its reviewer reported them absent from criterion_checks, reopened the finding the
+    three rounds before had resolved, and a coverage revision went to re-author a part that already mapped them."""
+    usable = {check['id'] for check in manifest.model_dump(mode='json')['checks']
+              if check.get('required', True) and not check.get('scope')}
+    mapping = {criterion: sorted(ids) for criterion, ids in sorted(manifest.criterion_checks.items())}
+    unmapped = sorted(criterion for criterion in required if not usable & set(manifest.criterion_checks.get(criterion, [])))
+    return {'criterion_mapping_facts': {'criterion_checks': mapping, 'unmapped_required_criteria': unmapped},
+            'criterion_mapping_facts_note': CRITERION_MAPPING_FACTS_NOTE}
+
+
 __all__ = [
     'CHECK_AUTHOR_THRESHOLD',
     'CHECK_GROUP_SIZE',
+    'CRITERION_MAPPING_FACTS_NOTE',
     'GLOBAL_AUTHOR_INSTRUCTION',
     'GLOBAL_OWNER',
     'REVIEW_PART_PREAMBLE',
@@ -1322,6 +1345,7 @@ __all__ = [
     'base_prefix',
     'check_groups',
     'combine_review',
+    'criterion_mapping_facts',
     'divided',
     'execution_feedback_by_group',
     'finding_parts',

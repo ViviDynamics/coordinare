@@ -6,8 +6,9 @@ do with the failure.
 
 The rule: a passing install from the previous generation is reused, not run, when its own command record and its whole
 depends_on closure (full record content, transitively) are unchanged, and the execution source tree, the runtime
-(guest base, carrier image and platform), the platform and the activation are the same. A changed or failed install
-runs again, and so does everything that depends on it. Services and checks always run.
+(guest base, carrier image and platform) and the platform are the same, and no activation change can reach it
+(``activation_touches``). A changed or failed install runs again, and so does everything that depends on it. Services
+and checks always run.
 
 Design: the reused installs' output is carried forward, not restored. The previous generation's last installer run
 left its cache directory and, for a private runtime, its guest disk (``CarryReceipt``); the reusing run boots that disk
@@ -22,6 +23,8 @@ the clean full run; a false failure goes to repair as ordinary failure evidence,
 """
 from __future__ import annotations
 
+import json
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -31,6 +34,7 @@ from coordinare.services.environment_delta import dependency_digest
 from coordinare.services.environment_repair_triage import depends_on_closure
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
     from pathlib import Path
 
     from coordinare_service_inference.environment.models import (
@@ -77,7 +81,7 @@ def _same_identity(carried: CarriedInstall, manifest: EnvironmentManifest, *, so
         return False
     if (report.execution_source_digest, report.platform, carried.image_ref) != (source_digest, platform, image_ref):
         return False
-    if previous.source_commit != manifest.source_commit or previous.activation != manifest.activation:
+    if previous.source_commit != manifest.source_commit or previous.activation.path != manifest.activation.path:
         return False
     if previous.runtime != manifest.runtime:
         return False
@@ -95,15 +99,62 @@ def reusable_installs(carried: CarriedInstall, manifest: EnvironmentManifest, *,
             carried, manifest, source_digest=source_digest, platform=platform, image_ref=image_ref):
         return []
     previous = carried.manifest
+    changed = changed_activation_env(previous.activation.env, manifest.activation.env)
     passed = {result.id for result in carried.report.results if result.status == 'pass' and result.exit_code == 0}
     previous_installs = {command.id for command in previous.install}
     reused = []
     for command in manifest.install:
         closure = depends_on_closure(manifest, [command.id])
         if (command.id in previous_installs and set(closure) <= passed & previous_installs
-                and dependency_digest(manifest, [command.id]) == dependency_digest(previous, [command.id])):
+                and dependency_digest(manifest, [command.id]) == dependency_digest(previous, [command.id])
+                and not activation_touches(changed, closure)):
             reused.append(command.id)
     return reused
+
+
+# Installs run under the activation, so an activation change can reach any of them, and a tool may read a variable its
+# command never names (bundler reads BUNDLE_GEMFILE). Dettmore native-011: repair 1 added BUNDLER_AUDIT_DB, which
+# invalidated every install, and the next generation rebuilt an app image (about 42 minutes) that cannot read it.
+# These variables reach every install whatever its command says: process-wide settings, the build toolchain's, proxies
+# and certificates, and the XDG base directories many tools keep their state under.
+EVERY_INSTALL = frozenset({
+    'HOME', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LANGUAGE', 'TZ', 'SHELL', 'USER', 'LOGNAME', 'BASH_ENV', 'ENV', 'CDPATH',
+    'CC', 'CXX', 'CPP', 'CFLAGS', 'CXXFLAGS', 'CPPFLAGS', 'LDFLAGS', 'LIBS', 'MAKE', 'MAKEFLAGS', 'MAKEOPTS',
+    'PKG_CONFIG_PATH', 'PKG_CONFIG_LIBDIR', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'SSL_CERT_FILE',
+    'SSL_CERT_DIR', 'CURL_CA_BUNDLE', 'REQUESTS_CA_BUNDLE', 'NODE_EXTRA_CA_CERTS', 'GIT_SSL_CAINFO',
+})
+EVERY_INSTALL_PREFIXES = ('LC_', 'LD_', 'DYLD_', 'XDG_', 'GIT_', 'DOCKER_', 'BUILDKIT_')
+# A tool prefix shorter than this (GO_, JS_) is too common a word to trust as a name match, so the variable is treated as
+# reaching every install.
+MIN_TOOL_PREFIX = 3
+
+
+def changed_activation_env(previous: Mapping[str, str], current: Mapping[str, str]) -> set[str]:
+    """Activation variables added, removed or changed, with every variable whose value expands one of them."""
+    changed = {key for key in previous.keys() | current.keys() if previous.get(key) != current.get(key)}
+    values = {**previous, **current}
+    while grown := {key for key, value in values.items() if key not in changed
+                    and any(f'${{{name}}}' in value or f'${name}' in value for name in changed)}:
+        changed |= grown
+    return changed
+
+
+def activation_touches(changed: set[str], closure: Mapping[str, Any]) -> bool:
+    """Whether a changed activation variable can reach an install with this depends_on closure.
+
+    Conservative where it cannot know: a variable in EVERY_INSTALL, with an EVERY_INSTALL_PREFIXES prefix, or with a
+    one-word or short tool prefix reaches every install. Any other reaches an install whose closure names the variable
+    or its tool, the text before its first underscore, as a word (BUNDLER_AUDIT_DB reaches `gem install bundler`, not
+    `docker build`). A false pass this lets through is caught by the clean full run every reusing generation needs."""
+    text = json.dumps(closure, sort_keys=True)
+    for name in changed:
+        upper = name.upper()
+        tool = upper.split('_', 1)[0]
+        if upper in EVERY_INSTALL or upper.startswith(EVERY_INSTALL_PREFIXES) or '_' not in upper or len(tool) < MIN_TOOL_PREFIX:
+            return True
+        if re.search(rf'\b{re.escape(name)}\b', text) or re.search(rf'(?i)\b{re.escape(tool)}\b', text):
+            return True
+    return False
 
 
 def reuse_contract(carried: CarriedInstall, manifest: EnvironmentManifest, reused: list[str]) -> dict[str, Any]:

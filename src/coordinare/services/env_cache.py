@@ -11,7 +11,7 @@ import shutil
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -2823,6 +2823,7 @@ class EnvCacheService:
 
         limits, outer_budget = self._discovery_limits()
         budget = begin_attempt(cache_state, limits, outer_seconds=outer_budget)
+        limits = self._repair_phase_limits(limits, budget)
         previous, feedback = repair_context(cache_state)
 
         async def checkpoint() -> None:
@@ -2849,6 +2850,14 @@ class EnvCacheService:
             )
         text = await self._publish_accepted_contract(target, budget, manifest, assessment, capabilities)
         return text, True, True
+
+    def _repair_phase_limits(self, limits: Any, budget: Any) -> Any:
+        """An execution repair's phases get manifest_repair_phase_timeout_seconds when it is set."""
+        cfg = getattr(self._coordinare_config.global_config, "env_cache", None)
+        seconds = getattr(cfg, "manifest_repair_phase_timeout_seconds", None)
+        if not seconds or not getattr(budget, "execution_repairs", 0):
+            return limits
+        return replace(limits, phase_timeout_seconds=seconds)
 
     def _probe_executor(self, cache_state: EnvCacheState, fetch: Callable[[str], Awaitable[str | None]], budget: Any,
                         limits: Any, source_bundle: ExecutionSourceBundle) -> Callable[[ProbePlan], Awaitable[ProbeReport]]:

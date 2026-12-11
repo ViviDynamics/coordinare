@@ -236,6 +236,7 @@ from coordinare.services.environment_shard_construction import (
     admission_feedback_by_group,
     check_groups,
     combine_review,
+    criterion_mapping_facts,
     delta_part_key,
     divided,
     execution_feedback_by_group,
@@ -3365,7 +3366,8 @@ async def _divided_review(build: DividedConstruction, attempt: _Attempt, manifes
     base = compact_scope_identity({key: value for key, value in attempt.identity.items() if key != 'bound_scope_inputs'},
                                   build.scope)
     obligations = manifest_obligation_ids(manifest)
-    identity = coverage_identity(budget, attempt.identity)
+    identity, mapping_facts = coverage_identity(budget, attempt.identity), criterion_mapping_facts(
+        manifest, [criterion.id for criterion in build.scope.definition.criteria if criterion.applicability == 'required'])
 
     async def judge(group: CheckGroup | None) -> tuple[str, _CoverageProposal, dict[str, str]]:
         owner = GLOBAL_OWNER if group is None else group.prefix
@@ -3388,7 +3390,7 @@ async def _divided_review(build: DividedConstruction, attempt: _Attempt, manifes
                   **restored_records(getattr(attempt, "delta", None), budget), **retired_in_place(budget, manifest),
                   **operator_edit_packet(budget.operator_edit, budget.operator_edit_restored),
                   'fixed_ids': sorted(fixed_command_ids(budget.executed_manifests)),
-                  'retirable_check_ids': sorted(budget.retirable_checks)}
+                  'retirable_check_ids': sorted(budget.retirable_checks), **mapping_facts}
         own: dict[str, Any] = {'part': part_manifest_view(manifest, group, groups=groups), 'mandatory_evidence': index, 'assigned_findings': mine,
              'required_decision_ids': owned.get(owner, []), 'findings_capacity': capacities[owner],
              'finding_responses': [r for r in responses if r.get('finding_id') in owned.get(owner, [])]}
