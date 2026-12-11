@@ -335,7 +335,7 @@ def restore_kept(data: Any, *, inherited: Inheritance, fixed: Mapping[str, dict[
     part = data.get('shard_checks') if isinstance(data, dict) else None
     if not isinstance(part, dict) or not isinstance(part.get('checks'), list):
         return []
-    present = {check.get('id') for check in part['checks'] if isinstance(check, dict)}
+    present: set[str] = {check['id'] for check in part['checks'] if isinstance(check, dict) and 'id' in check}
     previous = {check['id']: check for check in (inherited.part or {}).get('checks') or []
                 if isinstance(check, dict) and 'id' in check}
     shown = {check['id']: check for check in shown_fixed(fixed, inherited, retirable)}
