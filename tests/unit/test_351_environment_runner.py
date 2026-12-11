@@ -748,6 +748,28 @@ def _outside_roots():
 
 
 @pytest.mark.asyncio
+async def test_a_failed_command_gets_the_build_log_it_wrote_under_the_commands_tmpdir(tmp_path, monkeypatch):
+    """Dettmore native-010: ruby-build wrote its log under the commands' TMPDIR (/var/tmp/coordinare), which the
+    referenced-log roots left out, so two repairs saw only BUILD FAILED and never "make -j8: command not found"."""
+    import shutil
+
+    from coordinare_service_inference.environment import runner
+
+    commands_tmpdir = _outside_roots()
+    monkeypatch.setattr(runner, 'COMMAND_TMPDIR', str(commands_tmpdir))
+    try:
+        log = commands_tmpdir / 'ruby-build.20261211053651.382.log'
+        log.write_text("-> 'make -j8' -j 8\n" * 50 + "ruby-build: line 168: make -j8: command not found\n"
+                       'external command failed with status 127\n')
+        failing = f'import sys\nprint("BUILD FAILED")\nprint("See the full build log at {log}")\nsys.exit(1)\n'
+        manifest = contract([{'id': 'install-ruby', 'argv': [sys.executable, '-c', failing]}])
+        report = await run_manifest(manifest, cache=tmp_path / 'cache', repo=tmp_path, scratch=tmp_path / 'scratch')
+    finally:
+        shutil.rmtree(commands_tmpdir)
+    assert 'make -j8: command not found' in report.results[0].output
+
+
+@pytest.mark.asyncio
 async def test_a_named_log_outside_the_allowed_roots_is_never_read(tmp_path):
     import shutil
 

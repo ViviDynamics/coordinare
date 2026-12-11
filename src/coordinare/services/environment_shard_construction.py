@@ -12,7 +12,6 @@ import copy
 import hashlib
 import re
 from dataclasses import dataclass, field, replace
-from functools import partial
 from typing import TYPE_CHECKING, Any, Self, cast
 
 from coordinare_service_inference.environment.models import (
@@ -321,6 +320,45 @@ def shown_fixed(fixed: Mapping[str, dict[str, Any]], inherited: Inheritance,
                if isinstance(check, dict) and check.get('id') in retirable and check.get('required') is False}
     return [{**fixed[identifier], 'required': False} if identifier in retired else fixed[identifier]
             for identifier in sorted(inherited.own) if identifier in fixed]
+
+
+def restore_kept(data: Any, *, inherited: Inheritance, fixed: Mapping[str, dict[str, Any]],
+                 retirable: Collection[str], summary: Mapping[str, Any]) -> list[str]:
+    """Put back, unchanged, each check an author was told to keep but left out, and each criterion mapping the
+    reviewed manifest made to a check that is still usable. Returns the restored check ids.
+
+    Dettmore native-008: a c01 author revising its part after review dropped checks it was told to keep, and its two
+    corrections (inherited_check_missing, inherited_mapping_missing) ran out the attempt. Leaving a kept check out is
+    never allowed (revise it in place or retire it), so the daemon restores what a compliant answer would have kept:
+    a fixed check as fixed_checks gives it, any other as previous_part had it. A check the author retired stays retired,
+    and a retired check is never mapped back."""
+    part = data.get('shard_checks') if isinstance(data, dict) else None
+    if not isinstance(part, dict) or not isinstance(part.get('checks'), list):
+        return []
+    present = {check.get('id') for check in part['checks'] if isinstance(check, dict)}
+    previous = {check['id']: check for check in (inherited.part or {}).get('checks') or []
+                if isinstance(check, dict) and 'id' in check}
+    shown = {check['id']: check for check in shown_fixed(fixed, inherited, retirable)}
+    restored: list[str] = []
+    for identifier in sorted((inherited.required | (inherited.own & set(fixed))) - present):
+        if (source := shown.get(identifier) or previous.get(identifier)) is not None:
+            part['checks'].append(copy.deepcopy(source))
+            restored.append(identifier)
+    mapping = part.get('criterion_checks')
+    if isinstance(mapping, dict):
+        checks = {check.get('id'): check for check in part['checks'] if isinstance(check, dict)}
+        usable_global = {item['id'] for item in summary.get('checks', [])
+                         if item.get('id') and item.get('required', True) and not item.get('scope')}
+        for criterion, identifiers in inherited.mapped.items():
+            # Only a criterion the author answered: leaving one out is still criterion_mapping_incomplete.
+            if not isinstance(current := mapping.get(criterion), list):
+                continue
+            for identifier in sorted(identifiers - set(current)):
+                check = checks.get(identifier)
+                if (isinstance(check, dict) and check.get('required', True) is not False and not check.get('scope')) or (
+                        check is None and identifier in usable_global):
+                    current.append(identifier)
+    return restored
 
 
 def naming_kept(exc: ValidationError, fixed: Collection[str]) -> ValidationError | None:
@@ -930,7 +968,11 @@ class DividedConstruction:
             'sibling_check_ids': sorted(inherited.siblings),
             **repeat_pointer(self.feedback.get(group.prefix, self.feedback.get(base_prefix(group.prefix)))),
             'untrusted_feedback': self.feedback.get(group.prefix, self.feedback.get(base_prefix(group.prefix)))}).decode()
-        validate = partial(validate_group, group=group, summary=summary, inherited=inherited, frozen=self.fixed)
+        def validate(reply: dict[str, Any]) -> ShardChecks:
+            restored = copy.deepcopy(reply)
+            restore_kept(restored, inherited=inherited, fixed=self.fixed, retirable=self.retirable, summary=summary)
+            return validate_group(restored, group=group, summary=summary, inherited=inherited, frozen=self.fixed)
+
         key = hashlib.sha256(brief.encode()).hexdigest()
         saved = saved_part(self.context.budget, 'groups', group.prefix, key)
         if saved is not None:

@@ -800,7 +800,9 @@ _LOG_ERROR_LINE = re.compile(rb"(?i)could not be found|not found|no such file|lo
 def _allowed_log(path: str, roots: Mapping[str, str]) -> Path | None:
     if ".." in path.split("/"):
         return None
-    bases = ["/tmp", *(roots[key] for key in ("cache", "scratch") if roots.get(key))]
+    # The commands' own TMPDIR too: Dettmore native-010's ruby-build wrote its log to /var/tmp/coordinare, so two
+    # repairs saw only "BUILD FAILED", never the "make -j8: command not found" that log ended with.
+    bases = ["/tmp", COMMAND_TMPDIR, *(roots[key] for key in ("cache", "scratch") if roots.get(key))]
     if not any(path == base or path.startswith(base.rstrip("/") + "/") for base in bases):
         return None
     candidate = Path(path)

@@ -66,7 +66,11 @@ from coordinare.services.environment_attempt import (
     AttemptBudget,
     EnvironmentDiscoveryError,
 )
-from coordinare.services.environment_failure_class import environment_failures, timed_out_checks
+from coordinare.services.environment_failure_class import (
+    environment_failures,
+    failed_commands,
+    timed_out_checks,
+)
 from coordinare.services.environment_narrow_repair import MAX_REPAIR_ROUNDS
 from coordinare.services.environment_obligations import (
     MAX_REJECTED_EXECUTIONS,
@@ -730,6 +734,7 @@ def _restore_repair(budget: AttemptBudget, journal: RepairJournal) -> None:
     budget.repeated_failures = repeated_failures(journal.rejected)
     budget.environment_failures = environment_failures(journal.rejected)
     budget.timed_out_checks = timed_out_checks(journal.rejected)
+    budget.failed_commands = failed_commands(journal.rejected)
     budget.admission_repair = (json.loads(json.dumps(journal.admission_repair))
                                if journal.admission_repair is not None else None)
     _restore_delta(budget, journal)

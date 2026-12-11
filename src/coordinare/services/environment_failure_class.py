@@ -12,6 +12,7 @@ allowed. Rule hits are evidence the author can answer; the reviewer still judges
 
 from __future__ import annotations
 
+import json
 import re
 import shlex
 from dataclasses import dataclass
@@ -183,3 +184,112 @@ def refuse_dropped_replacement_env(manifest: EnvironmentManifest, previous: Envi
         first = next(iter(dropped))
         raise _graph_error("replacement_env_dropped", "a new check replaces a retired check but leaves out environment "
                            "variables the retired check set; carry them over", first, dropped[first], list(dropped))
+
+
+@dataclass(frozen=True)
+class FailedCommand:
+    """A required install or check that exited non-zero in the latest rejected execution, and its output."""
+
+    command_id: str
+    output: str
+
+
+def failed_commands(rejected: Sequence[Mapping[str, Any]]) -> list[FailedCommand]:
+    """The required install and check commands the latest rejected execution ran that exited non-zero.
+
+    A timed-out or indeterminate result is not one: its repair may change only its timeout or its sample."""
+    if not rejected:
+        return []
+    manifest = rejected[-1].get('manifest') or {}
+    known = {str(command.get('id')) for key in ('install', 'checks') for command in manifest.get(key, [])
+             if isinstance(command, dict)}
+    return [FailedCommand(str(result.get('id')), str(result.get('output') or ''))
+            for result in (rejected[-1].get('report') or {}).get('results', [])
+            if result.get('status') == 'fail' and result.get('required') and str(result.get('id')) in known]
+
+
+_STATEMENT_SEPARATORS = frozenset({";", "&&", "\n"})
+_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.DOTALL)
+_SHELL_OPTION_WORD = re.compile(r"[-+][euxo]+|pipefail|errexit|nounset|xtrace")
+_ROOTED = re.compile(r"\{(?:cache|scratch|repo)\}/(.+)")
+# A heredoc, or an operator character escaped or quoted on its own, is not split reliably: never judged.
+_UNSPLIT = re.compile(r"<<|\\[;&|()]")
+
+
+def _statements(command: Command) -> list[list[str]] | None:
+    shell_script = len(command.argv) == SHELL_ARGV and command.argv[1] == "-c"
+    script = command.argv[2] if shell_script else shlex.join(command.argv)
+    if _UNSPLIT.search(script):
+        return None
+    lexer = shlex.shlex(script, posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace, lexer.whitespace_split = " \t\r", True
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    statements: list[list[str]] = [[]]
+    for token in tokens:
+        if token in _STATEMENT_SEPARATORS:
+            statements.append([])
+        else:
+            statements[-1].append(token)
+    return [statement for statement in statements if statement]
+
+
+def _named(directory: str, output: str) -> bool:
+    """Whether a failed output names the directory a mkdir creates, or an entry directly in it (a file that could not
+    be created there), by its path below {cache}, {scratch} or {repo}. native-007's output named a path two levels
+    below the directory its repair created, which that mkdir could not have fixed."""
+    match = _ROOTED.fullmatch(directory.rstrip("/"))
+    if match is None:
+        return True  # an unrooted mkdir cannot be judged against expanded output paths: it counts
+    return re.search(rf"/{re.escape(match.group(1))}(?:/[^/\s'\":]+)?(?![\w./-])", output) is not None
+
+
+def substance_key(command: Command, output: str) -> str | None:
+    """What a command does, ignoring changes that never change its outcome: shell options (set -e, pipefail), how its
+    variable assignments are split across export statements or prefixes, and mkdir of a directory its failed output
+    does not name. None for a script this cannot split reliably."""
+    statements = _statements(command)
+    if statements is None:
+        return None
+    assigned: dict[str, str] = dict(command.env)
+    runs: list[list[str]] = []
+    for statement in statements:
+        words = statement[1:] if statement[0] == "export" else statement
+        while words and (match := _ASSIGNMENT.fullmatch(words[0])):
+            assigned[match.group(1)] = match.group(2)
+            words = words[1:]
+        if statement[0] == "export" or not words:
+            continue
+        if words[0] == "set" and all(_SHELL_OPTION_WORD.fullmatch(word) for word in words[1:]):
+            continue
+        if words[0] == "mkdir" and not any(_named(word, output) for word in words[1:] if not word.startswith("-")):
+            continue
+        runs.append(words)
+    return json.dumps([command.cwd, sorted(assigned.items()), runs])
+
+
+def refuse_unchanged_repairs(manifest: EnvironmentManifest, previous: EnvironmentManifest,
+                             failed: Sequence[FailedCommand]) -> None:
+    """Refuse an edit to a failed command that changes nothing it does.
+
+    Dettmore native-007: install-advisory-db failed because bundler-audit ignored XDG_DATA_HOME and wrote its database
+    elsewhere. The repair moved the export onto its own statement and added mkdir -p of the variable's directory; the
+    reviewer accepted it, and the next execution failed with the same line. A failed command left as it was is not
+    judged here (the repair may fix an install or service it depends on); only one edited without effect is.
+    """
+    before = {command.id: command for command in [*previous.install, *previous.checks]}
+    current = {command.id: command for command in [*manifest.install, *manifest.checks]}
+    unchanged: list[str] = []
+    for failure in failed:
+        old, new = before.get(failure.command_id), current.get(failure.command_id)
+        if old is None or new is None or not new.required or (old.argv, old.env, old.cwd) == (new.argv, new.env, new.cwd):
+            continue
+        key = substance_key(old, failure.output)
+        if key is not None and key == substance_key(new, failure.output):
+            unchanged.append(failure.command_id)
+    if unchanged:
+        raise _graph_error("failed_command_unchanged", "a failed command was edited without changing what it runs; "
+                           "change what its failure output names, or leave it and repair what it depends on",
+                           unchanged[0], set(), unchanged)
