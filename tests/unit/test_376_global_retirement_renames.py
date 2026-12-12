@@ -78,6 +78,23 @@ def test_the_mapping_correction_names_the_unusable_checks() -> None:
 
 
 
+def test_the_mapping_correction_says_why_each_check_is_unusable() -> None:
+    """dettmore-native-013: the c00 author wrote scope ["],"] on 15 of its 18 checks. The correction listed them as
+    unusable without saying why, and the author remapped the same ids until its corrections ran out."""
+    group = cast('CheckGroup', SimpleNamespace(prefix='c00-', ids={'S1'}))
+    summary = {'checks': [{'id': 'check-replay', 'required': False}], 'readiness_ids': []}
+    part = {'shard_checks': {'checks': [cmd('c00-rspec', ['bin/rspec'], scope=['],']), cmd('c00-lint', ['bin/rubocop'])],
+                             'criterion_checks': {'S1': ['c00-rspec', 'check-replay', 'c00-gone', 'c00-lint']}}}
+    with pytest.raises(_ResponseReferenceError) as refused:
+        validate_group(part, group=group, summary=summary, inherited=Inheritance())
+    [error] = [error for error in refused.value.errors if error['code'] == 'criterion_mapping_invalid']
+    assert error['unusable'] == ['c00-rspec', 'check-replay', 'c00-gone']
+    assert error['unusable_reasons'] == {
+        'c00-rspec': 'scoped: scope is ["],"]; a check every run needs has scope []',
+        'check-replay': 'retired: required is false', 'c00-gone': 'no check has this id'}
+    assert 'scope to []' in error['guidance']
+
+
 @pytest.mark.asyncio
 async def test_a_delta_round_renames_a_retired_global_check_in_carried_and_authored_groups(monkeypatch) -> None:
     from coordinare.services import environment_discovery as discovery_module
