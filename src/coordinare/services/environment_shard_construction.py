@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import hashlib
+import json
 import re
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Self, cast
@@ -459,22 +460,32 @@ def validate_group(data: dict[str, Any], *, group: CheckGroup, summary: Mapping[
                                         [item for ids in unmapped.values() for item in ids], inherited,
                                         'instead of mapping it back, each may be retired'))})
 
-    def usable(identifier: str) -> bool:
+    def unusable_reason(identifier: str) -> str | None:
+        """Why a mapped check cannot carry a criterion, or None when it can."""
         if identifier in inherited.siblings:
-            return identifier in inherited.usable_siblings
-        if identifier in own:
-            return own[identifier].required and not own[identifier].scope
-        item = global_checks.get(identifier)
-        return item is not None and bool(item.get('required', True)) and not item.get('scope')
+            return None if identifier in inherited.usable_siblings else 'another group retired or scoped it'
+        item: Mapping[str, Any] | None = own[identifier].model_dump() if identifier in own else global_checks.get(identifier)
+        if item is None:
+            return 'no check has this id'
+        if not item.get('required', True):
+            return 'retired: required is false'
+        if scope := item.get('scope'):
+            return f'scoped: scope is {json.dumps(scope)[:80]}; a check every run needs has scope []'
+        return None
 
     for criterion, identifiers in part.criterion_checks.items():
-        if not identifiers or (unusable := [identifier for identifier in identifiers if not usable(identifier)]):
+        reasons = {identifier: reason for identifier in identifiers if (reason := unusable_reason(identifier))}
+        if not identifiers or reasons:
             # nare-native-036: the correction named no check, and the author kept a retired one mapped for four rounds.
+            # dettmore-native-013: it named them but not why. The c00 author had written scope ["],"] on 15 checks,
+            # never saw it, and spent its corrections remapping the same ids.
             errors.append({'code': 'criterion_mapping_invalid', 'location': ['shard_checks', 'criterion_checks', criterion],
-                           **({'unusable': unusable[:16]} if identifiers else {}),
+                           **({'unusable': list(reasons)[:16],
+                               'unusable_reasons': dict(list(reasons.items())[:16])} if identifiers else {}),
                            'guidance': 'Map each criterion to one or more required, unscoped checks that exist. The ids in '
-                                       'unusable are not: a check retired (required false) or scoped is never mapped; map '
-                                       'its required replacement instead.'})
+                                       'unusable are not, for the reason unusable_reasons gives: a check retired (required '
+                                       'false) is never mapped, so map its required replacement; a check of yours with a '
+                                       'stray scope is fixed by setting its scope to [].'})
     if errors:
         raise _ResponseReferenceError(errors)
     return part
