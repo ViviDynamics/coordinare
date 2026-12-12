@@ -16,7 +16,7 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, Unpack, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, NotRequired, TypedDict, Unpack, cast
 
 from coordinare_service_inference.environment.cache_links import LINK_GUIDANCE
 from coordinare_service_inference.environment.findings import FindingLedger, FindingResponse
@@ -2785,8 +2785,8 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
         else:
             # A redone group replaces every part authored under it, including earlier split remainders.
             parts = {prefix: entry for prefix, entry in parts.items() if not any(owns(group.prefix, prefix) for group in redo)}
-            parts.update(await build.author_all(summary=global_summary(global_data), probes=budget.probe_reports,
-                                                groups=redo))
+            parts.update(_delta_renamed(attempt, build, global_data, await build.author_all(
+                summary=global_summary(global_data), probes=budget.probe_reports, groups=redo)))
             _note_redo(build, attempt, redo, expanded, merge_round)
         _absorb_group_reads(build, discovery, validate)
         await attempt.construction.observe_sources(discovery.inputs)
@@ -2810,8 +2810,11 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
                 _undo_folds(attempt, before, validate,
                             _unfolded(global_data, [part for _group, part in parts.values()], folded, copies))
             if plan is not None:
-                # A delta is not corrected across parts: the full repair re-derives the manifest from its failed base.
-                raise _delta_merge_rejected(budget, exc) from exc
+                # A delta's own authors correct its merge errors while merge rounds remain; otherwise the full repair
+                # re-derives the manifest from its failed base.
+                redo, expanded = _delta_merge_redo(build, attempt, MergeRefusal(exc, parts, promoted, pinned), merge_round), {}
+                global_data = global_data if redo else None
+                continue
             if (isinstance(exc, EnvironmentDiscoveryError) and not isinstance(exc, FindingValidationError)
                     and exc.code not in MERGE_CORRECTABLE):
                 raise
@@ -2848,6 +2851,67 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
         return merged
     message = 'divided executable proposal could not be merged'
     raise EnvironmentDiscoveryError(message, code='executable_merge_invalid', detail=merge_detail(errors, failure))
+
+
+def _merge_correctable(exc: Exception) -> bool:
+    """A merge refusal its authors may correct: an admission error, or a daemon refusal MERGE_CORRECTABLE names."""
+    return not (isinstance(exc, EnvironmentDiscoveryError) and not isinstance(exc, FindingValidationError)
+                and exc.code not in MERGE_CORRECTABLE)
+
+
+class MergeRefusal(NamedTuple):
+    """One merge round's refusal and the parts it judged: their promoted copies' sources and the checks no author of
+    theirs may change."""
+
+    exc: Exception
+    parts: Mapping[str, tuple[CheckGroup, ShardChecks]]
+    promoted: Mapping[str, Sequence[str]]
+    pinned: Collection[str]
+
+
+def _delta_merge_redo(build: DividedConstruction, attempt: _Attempt, refusal: MergeRefusal,
+                      merge_round: int) -> list[CheckGroup]:
+    """Who corrects a delta's merge error: the touched groups it names, or [] for the global delta author. Raises
+    repair_delta_rejected, so the full repair takes over, on the delta's last merge round, for an error no correction
+    answers, and for one only a part the delta may not change could correct.
+
+    Dettmore native-014: repair 7's global delta declared a local credential (SECRET_KEY_BASE) that no command
+    referenced. The merge refused it, the delta fell back, and the full repair rebuilt every part for the last 2.5
+    hours of the attempt. Each author now sees its own merge errors first, as the full repair's authors do; a part saved
+    before the correction is never replayed as its answer (delta_merge_corrections keys it apart)."""
+    plan, budget, exc = cast('DeltaPlan', attempt.delta), attempt.budget, refusal.exc
+    if merge_round >= MERGE_ROUNDS - 1 or not _merge_correctable(exc):
+        raise _delta_merge_rejected(budget, exc) from exc
+    errors = (_validation_feedback(exc) if isinstance(exc, ValidationError)
+              else [{'location': [], 'code': getattr(exc, 'code', type(exc).__name__), 'guidance': str(exc)}])
+    _name_kept(errors, attempt.obligation_ledger.fixed)
+    named = _attributed(_group_errors(errors, refusal.pinned), exc, refusal.parts, refusal.promoted)
+    redo = [group for group in named if plan.group_touched(group)]
+    if (named and not redo) or (not redo and not plan.global_touched):
+        raise _delta_merge_rejected(budget, exc) from exc
+    budget.validation_codes.extend(str(error.get('code')) for error in errors)
+    corrections = budget.delta_merge_corrections
+    for group in redo:
+        build.feedback[group.prefix] = {**build.feedback.get(group.prefix, {}), 'merge_errors': errors}
+        corrections[group.prefix] = corrections.get(group.prefix, 0) + 1
+    if not redo:
+        returned = getattr(attempt, 'delta_reply', None) or {'manifest_delta': {}, 'finding_responses': []}
+        _repair(attempt.messages, _json(returned), errors, budget, context=CorrectionContext('manifest_delta'))
+        corrections[GLOBAL] = corrections.get(GLOBAL, 0) + 1
+    note_round(budget, _part_universe(build), RepairRound(
+        'delta', f'merge-{merge_round}', part_names(group.prefix for group in redo) if redo else {GLOBAL}))
+    return redo
+
+
+def _delta_renamed(attempt: _Attempt, build: DividedConstruction, global_data: Mapping[str, Any],
+                   authored: dict[str, tuple[CheckGroup, ShardChecks]]) -> dict[str, tuple[CheckGroup, ShardChecks]]:
+    """A delta's corrected groups meet the retirement renames their first parts did (_delta_parts); other parts as
+    authored."""
+    if (plan := attempt.delta) is None:
+        return authored
+    renames = retirement_renames(plan.base_global(build.groups), dict(global_data))
+    return {prefix: (group, ShardChecks.model_validate(renamed_part(part.model_dump(mode='json'), renames)))
+            for prefix, (group, part) in authored.items()}
 
 
 def _absorb_group_reads(build: DividedConstruction, discovery: _Inspection, validate: Callable[[dict[str, Any]], Any]) -> None:
@@ -2891,7 +2955,7 @@ def _expand_redo(build: DividedConstruction, redo: Sequence[CheckGroup]) -> dict
 
 def _note_redo(build: DividedConstruction, attempt: _Attempt, redo: Sequence[CheckGroup],
                expanded: Mapping[str, Expansion], merge_round: int) -> None:
-    if build.narrow is not None:
+    if build.narrow is not None and attempt.delta is None:
         note_round(attempt.budget, _part_universe(build),
                    RepairRound('full', f'merge-{merge_round}', part_names(group.prefix for group in redo), expanded))
 
@@ -3659,7 +3723,7 @@ async def _delta_global_part(attempt: _Attempt, validate: Callable[[dict[str, An
         return admitted
 
     key = delta_part_key(plan.digest, json.loads(attempt.messages[1]['content']).get('carrier_process_policy'),
-                         budget.delta_revisions)
+                         budget.delta_revisions, budget.delta_merge_corrections.get(GLOBAL, 0))
     saved = saved_part(budget, 'delta', 'global', key)
     if saved is not None:
         await discovery.bind_verified(saved['inputs'], phase='construction')
