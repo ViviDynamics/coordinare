@@ -217,5 +217,19 @@ def test_an_invalid_finding_response_is_named_with_what_to_correct():
     assert caught.value.code == 'review_findings_invalid'
     assert 'F0002 has unread sources unread/file.md and affected_ids that are not manifest record ids activation' in message
     assert 'F0001' not in message
+    # Dettmore native-015: only the global author writes finding responses, and a hold names what it refused.
+    from coordinare.services import environment_discovery as discovery_module
+    assert caught.value.global_owned and caught.value.ids == ('F0002', 'activation')
+    assert discovery_module.merge_detail([{'code': 'review_findings_invalid', 'location': []}], caught.value) == (
+        'review_findings_invalid {"ids":["F0002","activation"]}')
+    with_group_id = FindingValidationError(message + ' c00-suite', code='review_findings_invalid', location=(),
+                                           global_owned=True)
+    from coordinare_service_inference.environment.models import ShardChecks
+
+    from coordinare.services.environment_shard_construction import CheckGroup
+    parts = {'c00-': (CheckGroup('c00-', ()), ShardChecks.model_validate({'checks': [], 'criterion_checks': {}}))}
+    assert discovery_module._attributed([], with_group_id, parts) == []
+    assert discovery_module._attributed([], FindingValidationError(str(with_group_id), code='review_findings_invalid',
+                                                                   location=()), parts) == [parts['c00-'][0]]
     corrected = responses[1].model_copy(update={'sources': ['guide'], 'affected_ids': ['suite']})
     validate_finding_responses([responses[0], corrected], ledger=current, inspected=INPUTS, manifest=manifest)
