@@ -47,7 +47,10 @@ def test_docker_failures_report_stage_known_cause_and_fix_without_stderr(
     setup: Path, docker: FakeDocker, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], operation: str, stage: str, error: str, cause: str, fix: str,
 ) -> None:
-    monkeypatch.setattr(docker_setup, "START_TIMEOUT_SECONDS", 0.01)
+    # Every case fails on its first Docker error, so the deadline only has to outlast one `docker run` and one
+    # `docker exec`. At 0.01 s a loaded host spent it on `docker run`, the exec case never probed, and setup reported a
+    # plain timeout instead of the socket cause.
+    monkeypatch.setattr(docker_setup, "START_TIMEOUT_SECONDS", 30.0)
     docker.fail_operation = operation
     docker.error = error + " ghp_private_token https://user:password@example.test"
     assert invoke(monkeypatch, "--answers", str(answers_file(tmp_path, run_mode="docker"))) == 1
