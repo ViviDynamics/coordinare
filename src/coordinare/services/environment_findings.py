@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from coordinare_service_inference.environment.findings import FindingResponse
     from coordinare_service_inference.environment.models import (
@@ -33,8 +33,9 @@ CURRENT_REVIEW_VERSION = 2
 class FindingValidationError(EnvironmentDiscoveryError):
     """Trusted diagnostic for correcting finding structure, never model prose."""
 
-    def __init__(self, message: str, *, code: str, location: tuple[str, ...]) -> None:
-        super().__init__(message, code=code)
+    def __init__(self, message: str, *, code: str, location: tuple[str, ...], global_owned: bool = False,
+                 ids: Iterable[str] = ()) -> None:
+        super().__init__(message, code=code, global_owned=global_owned, ids=ids)
         self.location = location
 
 
@@ -104,9 +105,17 @@ def validate_finding_responses(responses: list[FindingResponse], *, ledger: Find
         # Named, since Dettmore e2e-37's global author was told only that its responses were invalid: one listed
         # 'activation' in affected_ids, and three merge rounds passed without it learning which value to drop.
         named = '; '.join(problem for problem in problems if problem)[:1500]
-        refuse_finding('finding responses must address every open objection with read evidence; correct: ' + named
-                       + '. affected_ids name requirement, check, install or service command ids only (activation, '
-                       'env and paths are not ids); sources name only files you read.', code='review_findings_invalid')
+        # Dettmore native-015 held executable_merge_invalid with error_detail review_findings_invalid alone. Only the
+        # global author writes finding responses, so no check group is ever sent this (global_owned), and the hold names
+        # the findings and the ids that are not records.
+        flagged = [response for response, problem in zip(responses, problems, strict=True) if problem]
+        ids = [response.finding_id for response in flagged] + [
+            identifier for response in flagged for identifier in response.affected_ids if identifier not in known]
+        raise FindingValidationError(
+            'finding responses must address every open objection with read evidence; correct: ' + named
+            + '. affected_ids name requirement, check, install or service command ids only (activation, env and paths '
+            'are not ids); sources name only files you read.', code='review_findings_invalid', location=(),
+            global_owned=True, ids=[identifier for identifier in ids if _SAFE_NAME.fullmatch(identifier)]) from None
 
 
 DUPLICATE_RETAINED_GUIDANCE = ('A new finding never repeats a retained one: decide that finding in decisions instead, '
