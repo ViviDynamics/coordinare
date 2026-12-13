@@ -637,19 +637,23 @@ def presentation_key(command: Command) -> str:
 
 
 def near_duplicate_pairs(checks: Sequence[Command], new: Collection[str]) -> list[tuple[str, str]]:
-    """Each new required check whose presentation-free content matches another required check's, paired with it.
+    """Each new required check whose presentation-free content matches an existing required check's, as (existing,
+    new) pairs.
 
     Only required checks are standing obligations: a retired check (required false) may be replaced by its own
     corrected command. An exact copy is left to duplicate_command_content, and two checks that both ran already are
-    left as they stand."""
+    left as they stand. So are two new checks: the rule stops a cosmetic stand-in for a check that ran (resume-012v),
+    and in a first build nothing has run. Dettmore native-021: two check groups each mapped their own criterion to the
+    same rspec sample, written with different output flags; neither group sees the other's part, so the correction
+    could not be answered and the first build held."""
     first: dict[str, Command] = {}
     pairs: list[tuple[str, str]] = []
     for command in (check for check in checks if check.required):
         key = presentation_key(command)
         if (earlier := first.get(key)) is None:
             first[key] = command
-        elif (command.id in new or earlier.id in new) and json.dumps(earlier.argv) != json.dumps(command.argv):
-            pairs.append((earlier.id, command.id))
+        elif (command.id in new) != (earlier.id in new) and json.dumps(earlier.argv) != json.dumps(command.argv):
+            pairs.append((earlier.id, command.id) if command.id in new else (command.id, earlier.id))
     return pairs
 
 

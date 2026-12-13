@@ -52,3 +52,14 @@ def test_a_retired_check_may_be_replaced_by_its_own_corrected_command():
     retired = Command(id="version", argv=["zog", "--version"], required=False)
     assert near_duplicate_pairs([retired, Command(id="version-r1", argv=["zog", "--version", "--quiet"])],
                                 {"version-r1"}) == []
+
+
+def test_two_new_checks_are_left_as_they_stand():
+    """Dettmore native-021: in a first build two check groups each wrote this sample for their own criterion; neither
+    could see or answer the other's, and the build held. Nothing ran, so neither is a stand-in."""
+    assert near_duplicate_pairs([EXISTING, REPLACEMENT], {"c00-rubycritic-spec", "c01-rubycritic-r2"}) == []
+
+
+def test_a_new_check_listed_first_is_still_named_as_the_new_one():
+    assert near_duplicate_pairs([REPLACEMENT, EXISTING], {"c01-rubycritic-r2"}) == [
+        ("c00-rubycritic-spec", "c01-rubycritic-r2")]
