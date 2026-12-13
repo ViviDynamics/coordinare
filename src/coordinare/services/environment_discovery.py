@@ -440,6 +440,11 @@ EXECUTABLE_REVIEW_CRITERIA = (
     'review to release it. ' + REMOTE_STATE_RULE + RUNTIME_NETWORK_RULE + DEPLOYMENT_IMAGE_RULE +
     'No new privileges, host sockets or verification network are available. '
     'A version or presence check alone cannot prove service usability or establish a declared usability constraint. '
+    # Dettmore native-016: a finding asked for "one compose service such as the db or billing-stub"; the author chose the
+    # service built from the repository's Dockerfile, and that build timed out in the emulated guest.
+    'When a container tooling or compose obligation needs a running sample, a service that runs a pulled image proves '
+    'it; never require one built from the repository\'s own Dockerfile unless the obligation needs that image itself, '
+    'since that build is slow in the emulated guest. '
     'The daemon independently fetched and verified every manifest input; mandatory_evidence indexes them '
     '(path, digest, size and the criteria citing each). Read the inputs you need to judge each cited requirement '
     'and its checks, inspect additional relevant files for omissions, and identify conflicting source constraints. '
