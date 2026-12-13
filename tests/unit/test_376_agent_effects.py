@@ -182,3 +182,26 @@ async def test_native_trial_failure_retains_uncertain_external_reservation() -> 
     with pytest.raises(OSError):
         await run({'checks': [{'id': 'check', 'argv': ['true']}]})
     assert effects.receipts()[0].status == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_a_settled_trial_that_could_not_run_is_an_answer_not_a_pending_action() -> None:
+    """Dettmore native-017: the trial runtime refused to start, the executor confirmed cleanup and raised, the
+    reservation stayed pending, and the phase held. A settled TrialUnavailable completes the receipt as an answer."""
+    from coordinare.services.agent_runtime.effects import EffectJournal
+    from coordinare.services.environment_attempt import AttemptBudget
+    from coordinare.services.environment_repair_trial import TrialUnavailable, trial_handler
+
+    effects = EffectJournal()
+    async def persist() -> None:
+        pass
+    effects.persist = persist
+    async def unavailable(request: Any) -> Any:
+        raise TrialUnavailable('the runtime refused it (private runtime cache ceiling exhausted)')
+    run = trial_handler(unavailable, AttemptBudget(execution_repairs=1), effect_journal=lambda: effects)
+    answer = await run({'checks': [{'id': 'check', 'argv': ['true']}]})
+    assert answer['unavailable'] == ('the trial could not run: the runtime refused it '
+                                     '(private runtime cache ceiling exhausted)')
+    assert answer['trials_left'] == 2
+    assert effects.receipts()[0].status == 'completed'
+    await effects.ensure_settled()

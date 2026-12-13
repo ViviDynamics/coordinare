@@ -80,6 +80,7 @@ from coordinare.services.environment_repair import (
     remaining_seconds,
     resumable_attempt,
 )
+from coordinare.services.environment_repair_trial import TrialUnavailable
 from coordinare.services.environment_resume_review import review_rebound_manifest
 from coordinare.services.environment_runtime import (
     admit_installer_runtime,
@@ -638,6 +639,7 @@ async def run_repair_trial(snapshot: Snapshot, kept: KeptGeneration, image: str,
     name = "coordinare-env-trial-" + uuid.uuid4().hex[:12]
     process = None
     started = time.monotonic()
+    output, timed_out = b"", False
     try:
         await _clone_pinned(snapshot, root / "source", time_left)
         options = [*runtime_verifier_options(kept.manifest), "--network", "none",
@@ -653,7 +655,10 @@ async def run_repair_trial(snapshot: Snapshot, kept: KeptGeneration, image: str,
         )
         payload = {"base": kept.manifest.model_dump(mode="json"), "request": request.model_dump(mode="json"),
                    "execution_source": kept.execution_source, "trial": kept.receipt.model_dump(mode="json")}
-        output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), time_left())
+        try:
+            output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), time_left())
+        except TimeoutError:
+            timed_out = True
     finally:
         removed = await _remove_container(name)
         if process is not None and process.returncode is None:
@@ -665,14 +670,26 @@ async def run_repair_trial(snapshot: Snapshot, kept: KeptGeneration, image: str,
     (root / "trial-output.json").write_bytes(_redact_report_detail(output))
     _event(repository=snapshot.name, stage="repair_trial", trial=kept.trials,
            seconds=round(time.monotonic() - started, 1))
+    # Cleanup is confirmed past this point, so a trial without a report is settled: TrialUnavailable answers the
+    # author instead of leaving its reservation pending (dettmore-native-017).
+    if timed_out:
+        raise TrialUnavailable("it ran out of time")
     lines = [line for line in output.decode(errors="replace").splitlines() if line.strip()]
     try:
         data = json.loads(lines[-1])
         data.pop("passed", None)  # recomputed, never trusted
         return VerificationReport.model_validate(data)
     except (IndexError, ValueError, TypeError, AttributeError):
-        message = "repair trial produced no report"
-        raise RuntimeError(message) from None
+        raise TrialUnavailable(trial_failure_reason(lines)) from None
+
+
+def trial_failure_reason(lines: list[str]) -> str:
+    """The runtime's own refusal, when the trial process ended on one; never project output."""
+    for line in reversed(lines[-8:]):
+        if match := re.fullmatch(r"(?:RuntimeError|ValueError|TimeoutError): (private runtime [a-z0-9 ;:()_-]{1,120})",
+                                 line.strip()):
+            return "the runtime refused it (" + match.group(1) + ")"
+    return "it produced no report"
 
 
 def _keep_for_trials(snapshot: Snapshot, service: EnvCacheService, cache: EnvCacheState, target: Path, image: str,

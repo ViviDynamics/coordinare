@@ -652,3 +652,30 @@ def test_a_debug_resume_reuses_installs_and_a_reviewed_resume_never_does(tmp_pat
     assert reuse_allowed(profile(resume_from=tmp_path, resume_mode='debug'))
     assert not reuse_allowed(profile(resume_from=tmp_path, resume_mode='reviewed'))
     assert not reuse_allowed(profile(install_reuse=False))
+
+
+def test_a_trial_credits_the_leftover_carried_base_and_nothing_else(tmp_path) -> None:
+    """Dettmore native-017: a reusing installer sealed trial.qcow2 beside the carry-base.qcow2 it booted; the trial
+    counted both against its cache ceiling and refused to start. Only a trial credits the leftover base."""
+    from coordinare_service_inference.environment.runtime import CARRY_BASE, TRIAL_DISK
+    from coordinare_service_inference.environment.runtime_supervisor import carried_allocation
+
+    assert carried_allocation(tmp_path, 'trial', None) == 0
+    (tmp_path / CARRY_BASE).write_bytes(b'b' * 65536)
+    (tmp_path / TRIAL_DISK).write_bytes(b't' * 65536)
+    base = (tmp_path / CARRY_BASE).stat().st_blocks * 512
+    assert base > 0
+    assert carried_allocation(tmp_path, 'trial', None) == base
+    assert carried_allocation(tmp_path, 'consumer', None) == 0
+    assert carried_allocation(tmp_path, 'installer', None) == 0
+    assert carried_allocation(tmp_path, 'installer', CARRY_BASE) == base
+
+
+def test_a_trial_without_a_report_names_only_the_runtime_refusal() -> None:
+    from scripts.validate_environment_repositories import trial_failure_reason
+
+    lines = ['Traceback (most recent call last):', '  File "/x.py", line 1', 'RuntimeError: private runtime cache '
+             'ceiling exhausted']
+    assert trial_failure_reason(lines) == 'the runtime refused it (private runtime cache ceiling exhausted)'
+    assert trial_failure_reason(['RuntimeError: secret project text']) == 'it produced no report'
+    assert trial_failure_reason([]) == 'it produced no report'
