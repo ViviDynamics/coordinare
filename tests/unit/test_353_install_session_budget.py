@@ -48,3 +48,15 @@ def test_authors_see_the_session_budget_and_the_prebuilt_preference():
     policy = carrier_process_policy(SimpleNamespace(runtime=runtime))
     assert policy['session_budget'] == {'seconds': 7200, 'container_cpus': 8, 'guest_cpus': 4}
     assert 'prebuilt' in policy['installation_guidance']
+
+
+def test_a_compose_sample_runs_a_pulled_image_rather_than_the_repository_build():
+    """Dettmore native-016: proving compose tooling with the service built from the repository's Dockerfile cost an
+    hour in the emulated guest; authors and reviewers both learn that a pulled-image service proves it."""
+    from coordinare.services.environment_discovery import EXECUTABLE_REVIEW_CRITERIA
+
+    runtime = SimpleNamespace(resources=SimpleNamespace(cpus=8, memory_mib=4096, max_seconds=7200))
+    guidance = carrier_process_policy(SimpleNamespace(runtime=runtime))['installation_guidance']
+    assert 'start a service that runs a pulled image' in guidance
+    assert 'only when a required obligation needs that image itself' in guidance
+    assert "never require one built from the repository's own Dockerfile" in EXECUTABLE_REVIEW_CRITERIA

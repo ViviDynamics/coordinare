@@ -55,6 +55,13 @@ GUEST_IMAGE_GUIDANCE = (
     "Pull every image a service or check runs in an install step (docker pull IMAGE, at a pinned tag or digest): clean "
     "verification has no network, and a service start that must pull its image can outrun its health check."
 )
+GUEST_IMAGE_BUILD_GUIDANCE = (
+    "Building the repository's own application image from its Dockerfile repeats its whole dependency install under "
+    "that emulation and can take over an hour. So when a check only needs to show that container tooling or a compose "
+    "stack works, start a service that runs a pulled image (a database or another third-party service from the same "
+    "compose file) rather than one built from the repository's Dockerfile. Build the repository's own image only when "
+    "a required obligation needs that image itself."
+)
 
 
 class EnvironmentCapabilityError(ValueError):
@@ -195,6 +202,10 @@ def carrier_process_policy(capabilities: ExecutionCapabilities) -> dict[str, Any
                 "CPU, so container image builds are slow. Prefer an official prebuilt release archive or an extracted "
                 "distribution package over compiling a language runtime, database or other large tool from source; "
                 "compile only what has no pinned prebuilt. "
+                # Dettmore native-016: a check proved the compose tooling by starting a service built from the
+                # repository's own Dockerfile; that image's install ran its whole dependency install in the guest and
+                # timed out after an hour, while the same stack's database service runs a pulled image.
+                + GUEST_IMAGE_BUILD_GUIDANCE + " "
                 # Dettmore e2e-75: five installs copied a language runtime out of its official container image; each
                 # failed differently (a newer C library, a missing interpreter, a broken move) and no repair left it.
                 "Never copy a runtime, compiler or other tool out of a container image (docker cp, docker create "
