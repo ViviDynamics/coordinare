@@ -304,7 +304,14 @@ def legacy_discovery_system() -> str:
         'Return {"manifest":...,"finding_responses":[]} matching this schema: ' + json.dumps(_MANIFEST_ENVELOPE.model_json_schema()))
 
 
-def native_discovery_system(*, delta: bool, preflight: bool, trial: bool, global_part: bool = False) -> str:
+# Dettmore native-022: the probe batches were spent before a redo author started, yet it was told to probe and offered
+# the tool; it sent 350 refused probes over 35 minutes. Earlier probe results reach it as probe_evidence.
+NO_PROBES_LEFT_INSTRUCTION = ('No probe batch remains in this attempt, so there is no probe tool: build on the probe '
+                              'results in probe_evidence and return the final envelope. ')
+
+
+def native_discovery_system(*, delta: bool, preflight: bool, trial: bool, global_part: bool = False,
+                            probes_spent: bool = False) -> str:
     envelope = 'manifest_delta' if delta else 'manifest'
     return (NATIVE_SOURCE_INSTRUCTIONS + CAPABILITY_CRITERIA + ('' if global_part else _WHOLE_MANIFEST_MAPPING) + _MANIFEST_RULES +
         f'Return the complete {envelope} envelope and finding_responses. ' +
@@ -318,7 +325,8 @@ def native_discovery_system(*, delta: bool, preflight: bool, trial: bool, global
          'Discover command names available through PATH as well as testing uncertain operational capabilities. '
          'The private_service execution context requires an explicit runtime policy; each command receives a fresh '
          'platform-only guest, and startup and teardown share the probe deadline. '
-         'Read all observation pages before declaring a manifest. ' if preflight else '') +
+         'Read all observation pages before declaring a manifest. ' if preflight and not probes_spent else '') +
+        (NO_PROBES_LEFT_INSTRUCTION if probes_spent else '') +
         ('Use the native trial tool only for allowed replacement services and checks. Read-only failed-generation '
          'cache, unchanged activation, no network and fresh local credentials apply. Trials never install artifacts '
          'or replace independent review, fresh execution and clean consumer verification. ' if trial else ''))
