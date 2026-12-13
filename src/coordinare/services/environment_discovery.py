@@ -36,7 +36,7 @@ from coordinare_service_inference.environment.models import (
     CoverageAssessmentProposal as _CoverageProposal,
 )
 from coordinare_service_inference.environment.static_rules import validate_static_rules
-from nare import Tool
+from nare import Tool, ToolError
 from pydantic import TypeAdapter, ValidationError
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
@@ -69,6 +69,7 @@ from coordinare.services.environment_agent_pool import ShardOverflowError, run_p
 from coordinare.services.environment_attempt import (
     MAX_ATTEMPT_SECONDS,
     MAX_PHASE_SECONDS,
+    MAX_PROBE_BATCHES,
     MAX_SHARDED_ATTEMPT_SECONDS,
     REPAIR_LIMITS,
     AttemptBudget,
@@ -101,6 +102,7 @@ from coordinare.services.environment_discovery_prompts import (
     EXECUTION_RULES,
     LOCAL_CREDENTIAL_REVIEW,
     NATIVE_SOURCE_INSTRUCTIONS,
+    NO_PROBES_LEFT_INSTRUCTION,
     SOURCE_TOOLS,
     DiscoveryPrompts,
     assessment_envelope_schema,
@@ -762,6 +764,9 @@ PROBE_TOOL_DESCRIPTION = (
     'carrier with no network: {cache} is empty and read-only, never an earlier install\'s cache, so installed tools '
     'are not there. TMPDIR is the same container-local directory manifest commands get.')
 
+# Probe refusals an author may receive in one session before the phase holds with probe_limit_ignored.
+MAX_REFUSED_PROBES = 3
+
 
 # The declaration refusals _declaration_feedback turns into a correction rather than a hold.
 CORRECTABLE_DECLARATION_CODES = frozenset({*REPAIR_CORRECTABLE, "obligation_removed", "review_citations_invalid",
@@ -928,6 +933,37 @@ async def _phase(
     raise EnvironmentDiscoveryError(message, code="phase_call_limit")
 
 
+def native_probe_tool(inspection: _Inspection, budget: AttemptBudget, effects: EffectJournal,
+                      observations: ObservationTools) -> Tool | None:
+    """The author's probe tool, offered only while a probe batch remains (or a required preflight has none yet).
+
+    Dettmore native-022: the batches were spent before a redo author started, yet it was offered the tool and sent 350
+    refused probes over 35 minutes. A refusal mid-session tells the author no batch remains, and one it keeps
+    retrying holds the phase when the model is next asked (before_send) rather than looping to the call budget."""
+    spent = budget.probe_batches >= MAX_PROBE_BATCHES + budget.execution_repairs
+    if not inspection.probe_enabled or (spent and not (inspection.require_preflight and not budget.probe_reports)):
+        return None
+    refused = 0
+
+    async def probe(arguments: dict[str, Any]) -> str:
+        nonlocal refused
+        if inspection.probe is None:
+            refuse_agent('Probe executor is unavailable.', code='probe_executor_unavailable')
+        try:
+            report = await inspection.probe(settle_probe_arguments(arguments))
+        except EnvironmentDiscoveryError as exc:
+            if exc.code != 'attempt_probe_limit':
+                raise
+            refused += 1
+            if refused > MAX_REFUSED_PROBES:
+                effects.failure = 'probe_limit_ignored'
+            raise ToolError(NO_PROBES_LEFT_INSTRUCTION, code='attempt_probe_limit') from None
+        return await observations.add({'probe_result': report.model_dump(mode='json'),
+                                       'authority': 'untrusted observation, never readiness'})
+
+    return Tool(name='probe', description=PROBE_TOOL_DESCRIPTION, input_schema=native_tool_schema(probe_tool_schema()),
+                call=probe)
+
 async def _native_author_phase(inspection: _Inspection, messages: list[dict[str, str]], budget: AttemptBudget,
                                validate: Callable[[dict[str, Any]], Any]) -> tuple[dict[str, Any], dict[str, str]]:
     native = budget.agent_context
@@ -941,22 +977,14 @@ async def _native_author_phase(inspection: _Inspection, messages: list[dict[str,
     observations = ObservationTools()
     tools = []
 
-    async def probe(arguments: dict[str, Any]) -> str:
-        if inspection.probe is None:
-            refuse_agent('Probe executor is unavailable.', code='probe_executor_unavailable')
-        report = await inspection.probe(settle_probe_arguments(arguments))
-        return await observations.add({'probe_result': report.model_dump(mode='json'),
-                                       'authority': 'untrusted observation, never readiness'})
-
     async def trial(arguments: dict[str, Any]) -> str:
         if inspection.trial is None:
             refuse_agent('Trial executor is unavailable.', code='trial_executor_unavailable')
         return await observations.add({'trial_result': await inspection.trial(arguments),
                                        'authority': 'untrusted observation, never readiness'})
 
-    if inspection.probe_enabled:
-        tools.append(Tool(name='probe', description=PROBE_TOOL_DESCRIPTION,
-                          input_schema=native_tool_schema(probe_tool_schema()), call=probe))
+    if (probe := native_probe_tool(inspection, budget, effects, observations)) is not None:
+        tools.append(probe)
     if inspection.trial is not None:
         tools.append(Tool(name='trial', description='Try allowed replacement services/checks on the sealed failed-generation disk.',
                           input_schema=native_tool_schema(TrialRequest.model_json_schema()), call=trial))
@@ -984,7 +1012,8 @@ async def _native_author_phase(inspection: _Inspection, messages: list[dict[str,
         domain_digests=(('inventory', inspection.inventory_digest), ('ledger', ledger.digest())),
         model_config_digest=native.model_config_digest,
         instructions=native_discovery_system(delta=inspection.delta, preflight=inspection.require_preflight,
-                                             trial=inspection.trial is not None, global_part=inspection.global_part)
+                                             trial=inspection.trial is not None, global_part=inspection.global_part,
+                                             probes_spent=inspection.probe_enabled and probe is None)
             + (GLOBAL_AUTHOR_INSTRUCTION if inspection.global_part else ''),
         packet={'context': messages[1:]}, sources=tuple(EvidenceSource(path, text, inspection.inputs[path])
             for path, text in sorted(inspection.source_files.items())), required=required,
