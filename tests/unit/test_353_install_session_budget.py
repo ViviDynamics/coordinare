@@ -60,3 +60,16 @@ def test_a_compose_sample_runs_a_pulled_image_rather_than_the_repository_build()
     assert 'start a service that runs a pulled image' in guidance
     assert 'only when a required obligation needs that image itself' in guidance
     assert "never require one built from the repository's own Dockerfile" in EXECUTABLE_REVIEW_CRITERIA
+
+
+def test_a_repository_image_is_built_only_when_something_runs_it():
+    """Dettmore native-017 and native-018 built the application image only for a presence check, an hour each time,
+    under guidance that said to build every image the repository defines."""
+    from coordinare.services.environment_discovery import EXECUTABLE_REVIEW_CRITERIA
+
+    runtime = SimpleNamespace(resources=SimpleNamespace(cpus=8, memory_mib=4096, max_seconds=7200))
+    guidance = carrier_process_policy(SimpleNamespace(runtime=runtime))['installation_guidance']
+    assert 'when a service or check runs such an image, build it during install' in guidance
+    assert 'build them during install' not in guidance
+    assert 'never build one only to check that it exists' in guidance
+    assert 'never require one built only to show it exists' in EXECUTABLE_REVIEW_CRITERIA
