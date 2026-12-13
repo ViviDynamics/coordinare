@@ -417,6 +417,20 @@ def runtime_work_parent(scratch: Path) -> Path:
     return scratch.parent if os.access(scratch.parent, os.W_OK | os.X_OK) else RUNTIME_WORK_FALLBACK
 
 
+def carried_allocation(cache: Path, purpose: RuntimePurpose, carried_path: str | None) -> int:
+    """Bytes of a verified carried disk in ``cache`` that this run did not write, so its cache ceiling skips them.
+
+    An installer booting a carried disk credits that disk (issue 376). Dettmore native-017: a reusing installer sealed
+    its trial disk beside the CARRY_BASE it booted. A sealed disk has no backing file, so a trial never reads that
+    leftover base, and its read-only cache cannot grow, yet the trial counted the base and refused to start."""
+    if carried_path is not None:
+        return (cache / carried_path).stat().st_blocks * 512
+    leftover = cache / CARRY_BASE
+    if purpose == 'trial' and not leftover.is_symlink() and leftover.is_file():
+        return leftover.stat().st_blocks * 512
+    return 0
+
+
 async def open_runtime(spec: RuntimeSpec, *, artifacts: RuntimeArtifactReceipt | None,
                        repo: Path, cache: Path, scratch: Path, install: bool, deadline: float,
                        manifest_digest: str | None = None, source_digest: str | None = None,
@@ -454,7 +468,7 @@ async def open_runtime(spec: RuntimeSpec, *, artifacts: RuntimeArtifactReceipt |
                 or await run_io(partial(_digest, path), deadline=deadline) != artifact.sha256):
             raise ValueError('private runtime artifact identity differs')
         initial[path] = artifact.sha256
-    carried = (cache / booted.path).stat().st_blocks * 512 if carry is not None and booted is not None else 0
+    carried = carried_allocation(cache, purpose, booted.path if carry is not None and booted is not None else None)
     work = Path(tempfile.mkdtemp(prefix='coordinare-runtime-', dir=runtime_work_parent(scratch)))
     lease = RuntimeLease(spec, bundle, uuid.uuid4().hex, work, cache, scratch,
                          deadline, install,

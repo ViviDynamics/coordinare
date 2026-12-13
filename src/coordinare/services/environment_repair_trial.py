@@ -29,6 +29,14 @@ if TYPE_CHECKING:
     from coordinare.services.environment_attempt import AttemptBudget
 
 MAX_TRIALS_PER_REPAIR = 3
+
+
+class TrialUnavailable(RuntimeError):  # noqa: N818 - an answer, not a fault: the trial could not run
+    """The executor confirmed nothing of the trial is left running, yet it has no report. The trial is settled: its
+    answer says it could not run, and no action is left for a resume to reconcile.
+
+    Dettmore native-017: a trial's runtime refused to start (its cache ceiling counted a reused disk), the executor
+    raised after confirming cleanup, the reservation stayed pending, and the phase held with 4h15m of the run left."""
 MAX_TRIAL_OUTPUT_BYTES = 1500
 MAX_TRIAL_RESULTS = 24
 
@@ -109,6 +117,8 @@ def trial_handler(executor: Callable[[TrialRequest], Awaitable[VerificationRepor
             await budget.flush()
             try:
                 report = await executor(request)
+            except TrialUnavailable as exc:
+                return {'unavailable': f'the trial could not run: {exc}', 'trials_left': trials_left(budget)}
             except (ValueError, OSError, RuntimeError, TimeoutError) as exc:
                 if effects is not None:
                     raise  # No execution receipt: native resume must reconcile the pending action.
