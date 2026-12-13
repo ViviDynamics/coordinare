@@ -73,3 +73,27 @@ def test_a_repository_image_is_built_only_when_something_runs_it():
     assert 'build them during install' not in guidance
     assert 'never build one only to check that it exists' in guidance
     assert 'never require one built only to show it exists' in EXECUTABLE_REVIEW_CRITERIA
+
+
+def test_an_install_may_take_two_hours_but_a_service_command_only_one():
+    """Maintainer ruling 2026-12-13: Dettmore's required QA image build ran past an hour under load, so an install may
+    take up to the two-hour session budget; services keep the hour and checks their own ceiling."""
+    from coordinare_service_inference.environment.models import Command, Service
+
+    assert Command(id='install-app-image', argv=['true'], timeout_seconds=5400).timeout_seconds == 5400
+    assert Command(id='install-app-image', argv=['true'], timeout_seconds=7200).timeout_seconds == 7200
+    with pytest.raises(ValidationError):
+        Command(id='install-app-image', argv=['true'], timeout_seconds=7201)
+    quick = Command(id='db-health', argv=['true'], timeout_seconds=3600)
+    Service(id='db', start=quick, health=quick, stop=quick)
+    with pytest.raises(ValidationError):
+        Service(id='db', start=quick, health=Command(id='db-health', argv=['true'], timeout_seconds=3601), stop=quick)
+
+
+def test_authors_give_the_repository_image_build_its_own_long_install():
+    from coordinare.services.environment_discovery_prompts import TIMEOUT_CEILINGS
+
+    runtime = SimpleNamespace(resources=SimpleNamespace(cpus=8, memory_mib=4096, max_seconds=7200))
+    guidance = carrier_process_policy(SimpleNamespace(runtime=runtime))['installation_guidance']
+    assert 'install step of its own with timeout_seconds 5400' in guidance
+    assert '7200 for an install' in TIMEOUT_CEILINGS

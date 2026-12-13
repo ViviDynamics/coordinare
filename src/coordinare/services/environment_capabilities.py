@@ -61,7 +61,9 @@ GUEST_IMAGE_BUILD_GUIDANCE = (
     "stack works, start a service that runs a pulled image (a database or another third-party service from the same "
     "compose file) rather than one built from the repository's Dockerfile. Build the repository's own image only when "
     "a required obligation needs that image itself and a service or check runs it; never build one only to check that "
-    "it exists, since an image nothing runs proves nothing about the environment."
+    "it exists, since an image nothing runs proves nothing about the environment. When one is needed, build it in an "
+    "install step of its own with timeout_seconds 5400 (an install may take up to 7200): under load that build has run "
+    "past an hour, and a build stopped at its ceiling costs the whole execution."
 )
 
 

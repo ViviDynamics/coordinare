@@ -124,6 +124,10 @@ class ExecutionCapabilities(StrictModel):
         return hashlib.sha256(json.dumps(self.model_dump(), sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+MAX_COMMAND_SECONDS = 7200
+MAX_SERVICE_COMMAND_SECONDS = 3600
+
+
 class Command(StrictModel):
     id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_.:-]+$")
     argv: list[str] = Field(min_length=1)
@@ -131,7 +135,10 @@ class Command(StrictModel):
                      json_schema_extra={"pattern": EXECUTION_PATH_PATTERN})
     env: dict[str, str] = Field(default_factory=dict)
     depends_on: list[str] = Field(default_factory=list)
-    timeout_seconds: float = Field(default=180.0, gt=0, le=3600)
+    # Maintainer ruling 2026-12-13: Dettmore's required QA image build ran past an hour in the emulated guest under load
+    # (native-018, native-019), so an install may take up to the two-hour session budget. Checks keep their own, much
+    # lower ceiling (static_rules.CHECK_TIMEOUT_CEILING), enforced at admission.
+    timeout_seconds: float = Field(default=180.0, gt=0, le=MAX_COMMAND_SECONDS)
     required: bool = True
     scope: list[str] = Field(default_factory=list)
 
@@ -221,6 +228,14 @@ class Service(StrictModel):
     stop: Command
     init: Command | None = None
     required: bool = True
+
+    @model_validator(mode="after")
+    def lifecycle_within_an_hour(self) -> Self:
+        """Only an install may run past the hour (MAX_COMMAND_SECONDS); a service's lifecycle commands keep it."""
+        if any(item is not None and item.timeout_seconds > MAX_SERVICE_COMMAND_SECONDS
+               for item in (self.init, self.start, self.health, self.stop)):
+            raise ValueError(f"a service command's timeout_seconds is at most {MAX_SERVICE_COMMAND_SECONDS}")
+        return self
 
 
 RESERVED_CREDENTIAL_NAMES = frozenset({"BASH_ENV", "ENV", "PATH", "COORDINARE_REPO_DIR", "COORDINARE_SCRATCH_DIR"})
