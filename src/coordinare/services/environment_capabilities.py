@@ -60,7 +60,8 @@ GUEST_IMAGE_BUILD_GUIDANCE = (
     "that emulation and can take over an hour. So when a check only needs to show that container tooling or a compose "
     "stack works, start a service that runs a pulled image (a database or another third-party service from the same "
     "compose file) rather than one built from the repository's Dockerfile. Build the repository's own image only when "
-    "a required obligation needs that image itself."
+    "a required obligation needs that image itself and a service or check runs it; never build one only to check that "
+    "it exists, since an image nothing runs proves nothing about the environment."
 )
 
 
@@ -168,8 +169,9 @@ def carrier_process_policy(capabilities: ExecutionCapabilities) -> dict[str, Any
                 "what a check needs under {cache}. They also run without network, as the clean consumer does, so an install "
                 "must fetch everything a check or service needs (databases, indexes, images) into {cache} or the "
                 "guest; a check must never download or pull an image. That includes images the repository builds "
-                "itself from its own container or compose definitions: build them during install (pulling their base "
-                "images then), so a check reuses the built image instead of building one without network. "
+                "itself from its own container or compose definitions: when a service or check runs such an image, "
+                "build it during install (pulling its base images then), so the check reuses the built image instead "
+                "of building one without network. "
                 "Containers a check starts in the guest have no network "
                 "beyond the guest's own bridges either. Unprivileged user "
                 "namespaces are available, so sandbox tools such as bubblewrap work without privileges. "
@@ -204,7 +206,9 @@ def carrier_process_policy(capabilities: ExecutionCapabilities) -> dict[str, Any
                 "compile only what has no pinned prebuilt. "
                 # Dettmore native-016: a check proved the compose tooling by starting a service built from the
                 # repository's own Dockerfile; that image's install ran its whole dependency install in the guest and
-                # timed out after an hour, while the same stack's database service runs a pulled image.
+                # timed out after an hour, while the same stack's database service runs a pulled image. native-017 and
+                # native-018 then built that image only for a presence check, an hour each time, under the sentence
+                # above that said to build every image the repository defines.
                 + GUEST_IMAGE_BUILD_GUIDANCE + " "
                 # Dettmore e2e-75: five installs copied a language runtime out of its official container image; each
                 # failed differently (a newer C library, a missing interpreter, a broken move) and no repair left it.

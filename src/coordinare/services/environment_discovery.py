@@ -444,7 +444,7 @@ EXECUTABLE_REVIEW_CRITERIA = (
     # service built from the repository's Dockerfile, and that build timed out in the emulated guest.
     'When a container tooling or compose obligation needs a running sample, a service that runs a pulled image proves '
     'it; never require one built from the repository\'s own Dockerfile unless the obligation needs that image itself, '
-    'since that build is slow in the emulated guest. '
+    'since that build is slow in the emulated guest, and never require one built only to show it exists. '
     'The daemon independently fetched and verified every manifest input; mandatory_evidence indexes them '
     '(path, digest, size and the criteria citing each). Read the inputs you need to judge each cited requirement '
     'and its checks, inspect additional relevant files for omissions, and identify conflicting source constraints. '

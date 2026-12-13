@@ -323,4 +323,5 @@ def test_the_guidance_says_repository_built_images_are_built_at_install():
     from coordinare.services import environment_capabilities
 
     guidance = " ".join(__import__("inspect").getsource(environment_capabilities).split())
-    assert "images the repository builds" in guidance and "build them during install" in guidance
+    assert "images the repository builds" in guidance
+    assert "when a service or check runs such an image," in guidance and "build it during install" in guidance
