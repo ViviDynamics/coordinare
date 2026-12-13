@@ -97,3 +97,12 @@ def test_authors_give_the_repository_image_build_its_own_long_install():
     guidance = carrier_process_policy(SimpleNamespace(runtime=runtime))['installation_guidance']
     assert 'install step of its own with timeout_seconds 5400' in guidance
     assert '7200 for an install' in TIMEOUT_CEILINGS
+
+
+def test_reviewers_never_release_a_criterion_that_names_the_repository_image():
+    """Dettmore native-020: a reviewer raised deployment_image against the QA image criterion scope review had kept
+    (maintainer ruling 2026-12-13: it stays required), and the build phase went to reviewing the scope again."""
+    from coordinare.services.environment_discovery import EXECUTABLE_REVIEW_CRITERIA
+
+    assert ('Never raise deployment_image for a criterion whose own description, usability or runtime_needs name the '
+            "repository's image") in EXECUTABLE_REVIEW_CRITERIA
