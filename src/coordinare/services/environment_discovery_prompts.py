@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 from coordinare_service_inference.environment.cache_links import LINK_GUIDANCE
 from coordinare_service_inference.environment.findings import FindingResponse
 from coordinare_service_inference.environment.models import (
+    MAX_COMMAND_SECONDS,
     CoverageAssessmentProposal,
     EnvironmentManifestProposal,
 )
@@ -146,7 +147,8 @@ ARCHIVE_MODES = (
 # before any execution. A ceiling is not a plan: the session deadline still ends the whole run. The per-check limit is
 # enforced by check_timeout_ceiling; it is stated so authors avoid the refusal.
 TIMEOUT_CEILINGS = (
-    f"Each command's timeout_seconds is its own ceiling, at most {int(CHECK_TIMEOUT_CEILING)} for a check: set it to "
+    f"Each command's timeout_seconds is its own ceiling, at most {int(CHECK_TIMEOUT_CEILING)} for a check and "
+    f"{MAX_COMMAND_SECONDS} for an install: set it to "
     "what that work needs on this carrier, with margin. The ceilings of all commands may add up to more than the "
     "session_budget, because they are not run times and the session deadline still ends the whole run. Never shorten "
     "a ceiling below what its work needs to make a total fit; object to one only when that single command could not "
