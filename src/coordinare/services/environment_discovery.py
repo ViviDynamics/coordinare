@@ -437,7 +437,13 @@ EXECUTABLE_REVIEW_CRITERIA = (
     'A false-positive or out-of-scope explanation needs independently cited reasoning and cannot weaken required obligations. '
     'The one exception: a required obligation that a release rule below covers is not repaired. Raise a finding with '
     'category remote_state, runtime_network or deployment_image naming its checks; the daemon reopens independent scope '
-    'review to release it. ' + REMOTE_STATE_RULE + RUNTIME_NETWORK_RULE + DEPLOYMENT_IMAGE_RULE +
+    'review to release it. '
+    # Dettmore native-020 (maintainer ruling 2026-12-13: the QA image build stays required): a reviewer raised
+    # deployment_image against a criterion whose own runtime_needs name the repository image, which scope review had
+    # already kept, and the run spent its build phase reviewing the scope again.
+    'Never raise deployment_image for a criterion whose own description, usability or runtime_needs name the '
+    "repository's image: scope review already decided it is required, and its checks build and run that image. "
+    + REMOTE_STATE_RULE + RUNTIME_NETWORK_RULE + DEPLOYMENT_IMAGE_RULE +
     'No new privileges, host sockets or verification network are available. '
     'A version or presence check alone cannot prove service usability or establish a declared usability constraint. '
     # Dettmore native-016: a finding asked for "one compose service such as the db or billing-stub"; the author chose the
