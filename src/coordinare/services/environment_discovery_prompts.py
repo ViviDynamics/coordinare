@@ -359,6 +359,10 @@ EXECUTION_RULES = (
     "its own subdirectory (such as {scratch}/<its id>) and never assumes a path there is new. A file copied from the "
     "read-only {cache} keeps its read-only mode, so a later copy onto the same path fails with Permission denied: copy "
     "into the command's own subdirectory instead. "
+    # Dettmore native-023: install-npm-deps set cwd {cache}/npm and ran mkdir -p {cache}/npm itself; the directory did
+    # not exist when the command was started, so it failed before its first line ran.
+    "A command's cwd must exist before the command starts: one that creates its own directory runs from {repo} (or "
+    "an existing directory) and changes into the new one itself, or passes it as a flag such as npm --prefix. "
     "A check uses the environment the installs built directly (its interpreter, binaries, or a run command that does "
     "not sync) and verifies installed state without installer-only prerequisites; it never resolves, downloads or "
     "re-syncs dependencies, not even offline, since a re-sync must write a cache, lock or environment. "

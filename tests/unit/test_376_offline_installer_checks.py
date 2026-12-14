@@ -325,3 +325,10 @@ def test_the_guidance_says_repository_built_images_are_built_at_install():
     guidance = " ".join(__import__("inspect").getsource(environment_capabilities).split())
     assert "images the repository builds" in guidance
     assert "when a service or check runs such an image," in guidance and "build it during install" in guidance
+
+
+def test_authors_are_told_a_cwd_must_exist_before_the_command_starts() -> None:
+    """Dettmore native-023: install-npm-deps ran in {cache}/npm, a directory only its own mkdir created."""
+    from coordinare.services.environment_discovery_prompts import EXECUTION_RULES
+
+    assert "A command's cwd must exist before the command starts" in EXECUTION_RULES
