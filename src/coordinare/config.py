@@ -440,8 +440,8 @@ class ConductingConfig(BaseModel):
     # extended thinking isn't enabled.  Default low because the conducting brain
     # runs short one-shot prompts where extra reasoning budget is mostly waste.
     effort: Literal["low", "medium", "high"] | None = "low"
-    # Environment bootstrap's native route raises a low or medium effort to high for a repair author once an execution
-    # has failed. First drafts, reviewers and scope phases keep `effort` (reviewers: ruling 2026-12-09, more invalid
+    # Environment bootstrap's native route raises a low effort to medium for a repair author once an execution has
+    # failed (medium, not high: ruling 2026-12-14). First drafts, reviewers and scope phases keep `effort` (reviewers: ruling 2026-12-09, more invalid
     # reviews at high effort in the reviewer bake-off).
     # Issue 376 (research item 5, ruling 2026-12-09): laddering beat a uniform effort in the only study measuring it.
     effort_ladder: bool = True

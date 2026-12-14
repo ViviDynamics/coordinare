@@ -29,12 +29,12 @@ class AgentModelConfig:
     effort_ladder: bool = False
 
     def for_phase(self, phase: str, *, role: str | None = None, repair: bool = False) -> AgentModelConfig:
-        """This model for one phase: at high effort where the ladder raises it (laddered), and otherwise with
+        """This model for one phase: at LADDER_EFFORT where the ladder raises it (laddered), and otherwise with
         max_tokens lowered to the phase's output cap, the one the chat route applies, at an effort the caps were
         measured at. A capped reply that reaches the limit stops with max_tokens, the same cutoff path the configured
         maximum takes."""
         if laddered(self, phase, role=role, repair=repair):
-            return replace(self, effort='high')
+            return replace(self, effort=LADDER_EFFORT)
         cap = phase_output_cap(phase)
         if cap is None or cap >= self.max_tokens or self.effort not in CAPPED_EFFORTS:
             return self
@@ -62,15 +62,21 @@ class AgentModelConfig:
                               request_timeout=self.request_timeout)
 
 
+# Maintainer ruling 2026-12-14: medium, not high. Dettmore native-023's second repair spent 109 minutes on seven
+# high-effort calls of up to 25,350 output tokens and nine more hit the 30-minute request timeout, so the three-hour
+# repair phase ran out; its low-effort first drafts never exceeded 6,891.
+LADDER_EFFORT: Literal['medium'] = 'medium'
+
+
 def laddered(config: AgentModelConfig, phase: str, *, role: str | None, repair: bool) -> bool:
-    """The effort ladder (issue 376, research item 5): low for first drafts, high for a repair author once an execution
-    has failed. Verification actions rose with effort for every model in the study that measured it, and laddering beat
+    """The effort ladder (issue 376, research item 5): low for first drafts, LADDER_EFFORT for a repair author once an
+    execution has failed. Verification actions rose with effort for every model in the study that measured it, and laddering beat
     a uniform effort; no study shows higher effort reduces shortcuts.
 
     Reviewers keep the configured effort (ruling 2026-12-09): in the reviewer bake-off glm-5.3-flash at high effort gave
     8 invalid reviews against 3 at low, with no clear gain in judgement."""
     del phase  # every author phase of a repair is raised alike
-    if not config.effort_ladder or config.effort not in {'low', 'medium'}:
+    if not config.effort_ladder or config.effort != 'low':
         return False
     return role == 'author' and repair
 
