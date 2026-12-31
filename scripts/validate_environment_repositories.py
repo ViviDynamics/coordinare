@@ -122,6 +122,8 @@ class Profile:
     request_timeout: float | None = None
     # A second model at the same gateway for the independent review seats; None seats `model` everywhere.
     reviewer_model: str | None = None
+    # The review phases it seats; empty seats every review.
+    reviewer_phases: tuple[str, ...] = ()
     # The native agent runtime's transport: openai (Chat Completions at base_url) or anthropic (the Messages API at
     # the same gateway's root). The chat route is OpenAI-compatible either way.
     native_provider: str = "openai"
@@ -205,11 +207,13 @@ def native_conducting(profile: Profile) -> ConductingConfig:
         return ConductingConfig(backend="anthropic_api", model=profile.model,
             base_url=profile.base_url.rstrip("/").removesuffix("/v1"), api_key_env=profile.api_key_env,
             max_tokens=profile.max_tokens, effort=None, request_timeout=profile.request_timeout,
-            structured_transport="tool_call", reviewer_model=profile.reviewer_model)
+            structured_transport="tool_call", reviewer_model=profile.reviewer_model,
+            reviewer_phases=profile.reviewer_phases)
     return ConductingConfig(backend='openai_api',
         model=profile.model, base_url=profile.base_url, api_key_env=profile.api_key_env,
         max_tokens=profile.max_tokens, effort=profile.effort, request_timeout=profile.request_timeout,
-        structured_transport=profile.structured_transport, reviewer_model=profile.reviewer_model)
+        structured_transport=profile.structured_transport, reviewer_model=profile.reviewer_model,
+        reviewer_phases=profile.reviewer_phases)
 
 
 def load_runtime_policy(path: Path) -> dict[str, Any]:
@@ -1491,6 +1495,8 @@ async def validate_repository(
             result['agent_runtime'] = 'nare'
             if profile.reviewer_model:
                 result['reviewer_model'] = profile.reviewer_model
+                if profile.reviewer_phases:
+                    result['reviewer_phases'] = list(profile.reviewer_phases)
             _write(output / 'agent-activity.json', state['activity_log'].snapshot())
         with contextlib.suppress(RuntimeError):  # an unconfirmed removal already holds the result
             await _release_kept(service, snapshot.name, kept, image, result)
@@ -1613,6 +1619,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", required=True)
     parser.add_argument("--reviewer-model", default=None,
                         help="model at the same --base-url for every independent review; authors keep --model")
+    parser.add_argument("--reviewer-phases", default=None,
+                        help="comma-separated review phases --reviewer-model seats (review is the manifest review); "
+                             "default every review")
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
     parser.add_argument("--max-tokens", type=int, default=32768)
@@ -1705,6 +1714,7 @@ def main(argv: list[str] | None = None) -> int:
         effort=args.effort,
         request_timeout=args.request_timeout,
         reviewer_model=args.reviewer_model,
+        reviewer_phases=tuple(phase for phase in (args.reviewer_phases or '').split(',') if phase),
         native_provider=args.native_provider,
         structured_transport=args.structured_transport,
         phase_timeout=args.phase_timeout,

@@ -76,6 +76,19 @@ def test_a_reviewer_model_seats_only_the_independent_reviews():
     assert config.for_phase('review').model == 'author-model'  # a phase with no declared role is never re-seated
 
 
+def test_named_reviewer_phases_leave_the_other_reviews_on_the_conducting_model():
+    """Run 054: a stricter scope reviewer met harness rules built for a lenient one. Naming phases seats the second
+    model on the manifest review alone."""
+    from coordinare.services.agent_runtime.configuration import resolve_conducting
+
+    config = resolve_conducting(ConductingConfig(backend='openai_api', model='author-model', reviewer_model='judge-model',
+                                                 reviewer_phases=('review',)), environ={'OPENAI_API_KEY': 'key'})
+    assert config.for_phase('review', role='reviewer').model == 'judge-model'
+    for phase in ('scope_triage', 'scope_shard_review', 'scope_merge_review', 'scope_review'):
+        assert config.for_phase(phase, role='reviewer').model == 'author-model'
+    assert config.for_phase('review', role='author').model == 'author-model'
+
+
 def test_without_a_reviewer_model_one_model_fills_every_seat():
     from coordinare.services.agent_runtime.configuration import resolve_conducting
 

@@ -29,13 +29,16 @@ class AgentModelConfig:
     effort_ladder: bool = False
     # A second model, at the same endpoint and credential, for the independent review seats. None seats `model`.
     reviewer_model: str | None = None
+    # The review phases that model seats; empty seats every review.
+    reviewer_phases: tuple[str, ...] = ()
 
     def for_phase(self, phase: str, *, role: str | None = None, repair: bool = False) -> AgentModelConfig:
         """This model for one phase: at LADDER_EFFORT where the ladder raises it (laddered), and otherwise with
         max_tokens lowered to the phase's output cap, the one the chat route applies, at an effort the caps were
         measured at. A capped reply that reaches the limit stops with max_tokens, the same cutoff path the configured
-        maximum takes. A reviewer is seated on reviewer_model when one is configured."""
-        if role == REVIEWER and self.reviewer_model:
+        maximum takes. A reviewer is seated on reviewer_model when one is configured, in reviewer_phases when any
+        are named."""
+        if role == REVIEWER and self.reviewer_model and (not self.reviewer_phases or phase in self.reviewer_phases):
             return replace(self, model=self.reviewer_model, reviewer_model=None).for_phase(phase, role=role, repair=repair)
         if laddered(self, phase, role=role, repair=repair):
             return replace(self, effort=LADDER_EFFORT)
@@ -122,4 +125,5 @@ def resolve_conducting(config: ConductingConfig, *, environ: Mapping[str, str]) 
         request_timeout=config.request_timeout,
         effort_ladder=config.effort_ladder and not anthropic,
         reviewer_model=config.reviewer_model,
+        reviewer_phases=config.reviewer_phases,
     )
