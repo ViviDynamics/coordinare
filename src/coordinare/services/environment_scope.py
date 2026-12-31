@@ -89,6 +89,7 @@ from coordinare.services.environment_scope_investigation import (
     validate_investigation_responses,
 )
 from coordinare.services.environment_scope_reopening import (
+    criterion_amendments,
     current_source_conflicts,
     source_conflict_reopenings,
 )
@@ -129,6 +130,63 @@ def uninspected_sources_errors(sources: Sequence[str], inputs: Mapping[str, str]
              'guidance': source_tool_guidance(budget, 'Sources may list only files you hold: those in inspected_files, or files you read with '
                          'read_files before answering. Each source at invalid_source_indices is uninspected: remove it, '
                          'or read it first. Keep the rest of your reply unchanged.' + packet_citation_note(sources, invalid))}]
+
+
+# dettmore-native-054: an author's read of one file outside the accepted scope reopened scope review twice. Each time
+# the reviewer judged the unchanged criteria afresh and raised objections it had not raised when it accepted them
+# (one contradicting an earlier one), and five scope revisions went on a scope nothing had changed.
+ACCEPTED_SCOPE_NOTE = (
+    ' accepted_scope_review is present because an independent review already accepted this scope in this attempt, '
+    'and it is reviewed again only because sources were read or criteria changed since. That acceptance stands for '
+    'everything it read. Raise a new finding only when it cites a source in sources_read_since_acceptance or a file '
+    'outside the scope\'s inputs that you read now, or when its affected_ids name a criterion in '
+    'criteria_changed_since_acceptance or release_requests. Decide retained '
+    'findings as usual. If nothing new grounds an objection, accept. ')
+
+
+def note_scope_accepted(budget: AttemptBudget, definition: ScopeDefinition, inputs: Mapping[str, str]) -> None:
+    """Remember what an accepting review covered: the criteria and every source it read, at its digest."""
+    loop_state(budget, 'scope', scope_identity(budget, definition))['accepted'] = {
+        'criteria': sorted(criterion.id for criterion in definition.criteria), 'inputs': dict(sorted(inputs.items()))}
+
+
+def accepted_scope_review(budget: AttemptBudget | None, definition: ScopeDefinition) -> dict[str, Any] | None:
+    """What a review after an acceptance in this attempt may raise new findings about; None before any acceptance."""
+    if budget is None or not isinstance(budget.review_memory, dict):
+        return None
+    accepted = loop_state(budget, 'scope', scope_identity(budget, definition)).get('accepted')
+    if not isinstance(accepted, dict):
+        return None
+    inputs = {**definition.inputs, **budget.scope_inputs}
+    return {'sources_read_since_acceptance': sorted(path for path, digest in inputs.items()
+                                                     if accepted['inputs'].get(path) != digest),
+            'criteria_changed_since_acceptance': sorted(criterion.id for criterion in definition.criteria
+                                                        if criterion.id not in accepted['criteria']),
+            'release_requests': sorted(budget.release_requests)}
+
+
+def ungrounded_finding_errors(assessment: ScopeAssessmentProposal, *, budget: AttemptBudget | None,
+                              definition: ScopeDefinition, inputs: Mapping[str, str]) -> list[dict[str, Any]]:
+    """After an acceptance, a new finding needs new grounds: a source the accepting review never read, a criterion
+    changed since, or a release request. Model text is never echoed; findings are named by position."""
+    focus = accepted_scope_review(budget, definition)
+    if focus is None or budget is None:
+        return []
+    read = loop_state(budget, 'scope')['accepted']['inputs']
+    open_criteria = {*focus['criteria_changed_since_acceptance'], *focus['release_requests']}
+    ungrounded = [str(index) for index, finding in enumerate(assessment.findings)
+                  if not open_criteria.intersection(finding.affected_ids)
+                  and all(read.get(path) == inputs.get(path) for path in finding.sources)]
+    if not ungrounded:
+        return []
+    return [{'code': 'review_finding_ungrounded', 'location': ['scope_assessment', 'findings', ungrounded[0]],
+             'ungrounded_finding_indices': ungrounded, **focus,
+             'guidance': 'An independent review already accepted this scope, and that acceptance stands for every '
+                         'source it read. Each finding at ungrounded_finding_indices cites only sources that review '
+                         'read and names no criterion changed since. Withdraw it, or ground it: cite a source in '
+                         'sources_read_since_acceptance or one you read now that the accepting review never read, or '
+                         'name a criterion in criteria_changed_since_acceptance or release_requests. With no '
+                         'grounded finding and no source_gap decision, the verdict is accept.'}]
 
 
 def unknown_applicability_errors(assessment: ScopeAssessmentProposal,
@@ -372,7 +430,8 @@ def _validate_review(data: dict[str, Any], *, reviewer: SourceInspection, defini
     errors = [*unknown_applicability_errors(assessment, definition.criteria),
               *uninspected_sources_errors(assessment.sources, reviewer.inputs, budget=reviewer.budget),
               *_decision_reference_errors(assessment, definition=definition),
-              *_request_rule_errors(assessment, reviewer=reviewer)]
+              *_request_rule_errors(assessment, reviewer=reviewer),
+              *ungrounded_finding_errors(assessment, budget=reviewer.budget, definition=definition, inputs=reviewer.inputs)]
     if errors:
         raise _ResponseReferenceError(errors)
     # The ledger merges duplicate findings (same category and affected ids), so the assessment the inspection requests
@@ -478,6 +537,13 @@ REVIEW_INSTRUCTIONS = (
     'gap_kind is missing_obligation, unread_source, source_conflict, unknown_applicability, '
     'incomplete_runtime_needs or incomplete_success_condition. Pending installation, probes, execution or '
     'scope acceptance is never a source gap. '
+    # dettmore-native-054: an objection to a criterion's own wording came back at five reviews, because nothing told
+    # the reviewer which findings let the author change a required criterion.
+    'A required criterion is frozen for the author unless your finding or source_gap decision names it in '
+    'affected_ids with one of these kinds: source_conflict (the sources contradict it; it may be corrected or made '
+    'not_applicable), or incomplete_success_condition or incomplete_runtime_needs (its own success condition or '
+    'runtime needs are wrong or incomplete; it is corrected and stays required). When a criterion\'s own text must '
+    'change, name that criterion with the fitting kind; missing_obligation only adds criteria and leaves it standing. '
     'Reassess previously resolved findings against the current scope too. '
     'When required_decision_ids is empty, decisions MUST be []; the daemon assigns IDs to new findings only after this review. '
     'new findings do not replace decisions on retained findings. Use only the decisions array, never alternate decision fields. '
@@ -530,12 +596,18 @@ REVISION_INSTRUCTIONS = (
     'Use the exact retained scope_base_digest as base_digest. Submit at most 16 combined add/reassess operations. '
     'add contains complete criterion proposals without IDs. To reassess, supply the retained criterion_id and a '
     'complete criterion proposal once per target, even if several findings name it. You may reassess unknown and '
-    'not_applicable criteria. Never delete a criterion. Required criteria have two exceptions. '
+    'not_applicable criteria. Never delete a criterion. Required criteria have three exceptions. '
     'releasable_criterion_ids permits an in-place change to not_applicable for remote_state, runtime_network or '
     'deployment_image. To retain a separate offline obligation, add it as a new required criterion. '
     'reopened_criterion_ids lists required criteria the current independent source reviewer explicitly authorized '
     'for source-conflict correction; only those IDs may also be reassessed as corrected required or not_applicable '
-    'criteria. Their findings remain open until fresh independent review; all other required criteria stay frozen. '
+    'criteria. '
+    'amendable_criterion_ids lists required criteria whose own success condition or runtime needs the current '
+    'independent source reviewer found incomplete or wrong; only those IDs may also be reassessed as a corrected '
+    'criterion that stays required. Correct the named defect in that criterion; never leave it standing and add a '
+    'parallel criterion beside it. '
+    'Findings on reopened and amendable criteria remain open until fresh independent review; all other required '
+    'criteria stay frozen. '
     'current_source_conflicts contains the current typed conflict evidence and targets; use it rather than '
     'superseded finding proposals when preparing corrections. '
     'Empty arrays may defend an existing definition; respond to every open daemon finding ID. '
@@ -576,8 +648,9 @@ def _messages(inspection: SourceInspection, *, review: bool, definition: ScopeDe
     if not review and definition is not None:
         instructions = REVISION_INSTRUCTIONS
     navigation = NATIVE_SOURCE_INSTRUCTIONS if inspection.budget and inspection.budget.agent_context else SOURCE_NAVIGATION
+    focus = accepted_scope_review(inspection.budget, definition) if review and definition is not None else None
     return [{'role': 'system', 'content': navigation+instructions+
-             source_tool_guidance(inspection.budget, PHASE_CONTRACT)},
+             source_tool_guidance(inspection.budget, PHASE_CONTRACT) + (ACCEPTED_SCOPE_NOTE if focus else '')},
             {'role': 'user', 'content': canonical({'requested_scope': 'whole_documented_development_test_environment',
                 'phase_contract': {'subject': 'source_obligations',
                     'runtime_evidence': 'required_after_scope_acceptance', 'readiness_authority': False},
@@ -587,10 +660,12 @@ def _messages(inspection: SourceInspection, *, review: bool, definition: ScopeDe
                 **({'releasable_criterion_ids': sorted(released_criteria(ledger).intersection(
                         c.id for c in definition.criteria if c.applicability == 'required')),
                     'reopened_criterion_ids': sorted(source_conflict_reopenings(inspection.budget, definition)),
+                    'amendable_criterion_ids': sorted(criterion_amendments(inspection.budget, definition)),
                     'current_source_conflicts': {identifier: conflict.model_dump(mode='json') for identifier, conflict
                         in current_source_conflicts(inspection.budget, definition).items()}}
                    if not review and definition is not None and inspection.budget is not None
                    and inspection.budget.scope_phase in {'investigation', 'revision'} else {}),
+                **({'accepted_scope_review': focus} if focus else {}),
                 'mandatory_evidence': source_evidence_refs(inspection, evidence), 'finding_ledger': ledger.model_dump(mode='json'),
                 **({'required_decision_ids': [record.id for record in ledger.records],
                     'review_resolution': {'unread_available_source': 'inspect',
@@ -738,7 +813,8 @@ def _validate_responses(responses: list[FindingResponse], *, ledger: FindingLedg
 
 
 def _reassessment_target_errors(base: ScopeDefinition, revision: ScopeRevision, *,
-                                reassessable: Collection[str] = (), releasable: Collection[str] = ()) -> list[dict[str, Any]]:
+                                reassessable: Collection[str] = (), releasable: Collection[str] = (),
+                                amendable: Collection[str] = ()) -> list[dict[str, Any]]:
     """Explain the authoritative merge rejection using only retained IDs and indices."""
     retained = {criterion.id: criterion for criterion in base.criteria}
     seen: set[str] = set()
@@ -748,6 +824,7 @@ def _reassessment_target_errors(base: ScopeDefinition, revision: ScopeRevision, 
         'required': 'An already-required criterion cannot be reassessed. Keep it unchanged and add a criterion for additional obligations.',
         'release_only': 'Reassess this criterion as not_applicable or leave it unchanged. A release cannot rewrite a required obligation.',
         'correction_only': 'A reopened source conflict must be corrected as required or not_applicable.',
+        'amend_only': 'This criterion is amendable only: correct its success condition or runtime needs and keep it required.',
         'duplicate': 'Use one complete reassessment per target criterion; repeated targets are invalid.',
     }
     for index, change in enumerate(revision.reassess):
@@ -758,12 +835,15 @@ def _reassessment_target_errors(base: ScopeDefinition, revision: ScopeRevision, 
         elif change.criterion_id in seen:
             reason = 'duplicate'
         elif target.applicability == 'required':
-            if target.id not in releasable and target.id not in reassessable:
+            if target.id not in releasable and target.id not in reassessable and target.id not in amendable:
                 reason = 'required'
-            elif change.criterion.applicability == 'required' and target.id not in reassessable:
+            elif change.criterion.applicability == 'required' and target.id not in reassessable and target.id not in amendable:
                 reason = 'release_only'
             elif change.criterion.applicability == 'unknown' and target.id not in releasable:
-                reason = 'correction_only'
+                reason = 'amend_only' if target.id not in reassessable else 'correction_only'
+            elif (change.criterion.applicability == 'not_applicable' and target.id not in releasable
+                  and target.id not in reassessable):
+                reason = 'amend_only'
         seen.add(change.criterion_id)
         if reason is not None:
             errors.append({'code': 'scope_revision_target',
@@ -771,7 +851,8 @@ def _reassessment_target_errors(base: ScopeDefinition, revision: ScopeRevision, 
                 'guidance': guidance[reason]+' Preserve valid add/reassess operations while correcting every invalid target.'})
     if errors:
         errors[0]['allowed_reassessment_ids'] = sorted(c.id for c in base.criteria
-                                                     if c.applicability != 'required' or c.id in reassessable or c.id in releasable)
+                                                     if c.applicability != 'required' or c.id in reassessable or c.id in releasable
+                                                     or c.id in amendable)
     return errors
 
 
@@ -793,18 +874,19 @@ def _validate_revision(data: dict[str, Any], *, author: SourceInspection, commit
             errors.extend(_criterion_citation_errors(criterion.sources, author.inputs, (*location, 'sources'), budget=author.budget))
     if errors:
         raise _ResponseReferenceError(errors)
-    reopenings = source_conflict_reopenings(budget, base)
+    reopenings, amendments = source_conflict_reopenings(budget, base), criterion_amendments(budget, base)
     try:
         definition = apply_scope_revision(base, envelope.scope_revision, inspected_inputs=dict(author.inputs),
-                                          releasable=released_criteria(ledger), reassessable=reopenings)
+                                          releasable=released_criteria(ledger), reassessable=reopenings,
+                                          amendable=amendments)
     except PydanticCustomError as exc:
         if exc.type == 'scope_revision_target':
             errors = _reassessment_target_errors(base, envelope.scope_revision, reassessable=reopenings,
-                                                 releasable=released_criteria(ledger))
+                                                 releasable=released_criteria(ledger), amendable=amendments)
             if errors:
                 raise _ResponseReferenceError(errors) from None
         raise
-    preserve_scope(base, definition, released=released_criteria(ledger) | reopenings)
+    preserve_scope(base, definition, released=released_criteria(ledger) | reopenings | amendments)
     try:
         responses = _validate_responses(envelope.finding_responses, ledger=ledger,
             inputs=author.inputs, definition=definition)
@@ -858,6 +940,7 @@ async def _accept_scope(budget: AttemptBudget, *, definition: ScopeDefinition, r
         raise
     budget.scope_contract = contract
     budget.scope_phase = 'accepted'
+    note_scope_accepted(budget, definition, reviewer.inputs)
     budget.release_requests = []
     await budget.flush()
     return contract

@@ -86,6 +86,7 @@ def loop_state(budget: AttemptBudget, loop: ReviewLoop, identity: str | None = N
         if state['identity'] is not None:
             state['identity_changes'] = int(state.get('identity_changes', 0)) + 1
         state.update(identity=identity, resolved={}, pending={'carried': {}, 'refused': []})
+        state.pop('accepted', None)
     memory[loop] = state
     budget.review_memory = memory
     return state

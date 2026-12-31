@@ -62,7 +62,7 @@ def _invalid(code: str) -> NoReturn:
 
 def apply_scope_revision(base: ScopeDefinition, revision: ScopeRevision, *,
                          inspected_inputs: dict[str, str], releasable: Collection[str] = (),
-                         reassessable: Collection[str] = ()) -> ScopeDefinition:
+                         reassessable: Collection[str] = (), amendable: Collection[str] = ()) -> ScopeDefinition:
     """Build an independent complete definition, publishing nothing on failure."""
     if revision.base_digest != base.digest():
         _invalid('scope_revision_base')
@@ -73,11 +73,14 @@ def apply_scope_revision(base: ScopeDefinition, revision: ScopeRevision, *,
     for change in revision.reassess:
         retained = previous.get(change.criterion_id)
         # Source conflicts can correct the named requirement. Existing network/state releases
-        # still permit only leaving the required set. Every other requirement stays frozen.
+        # still permit only leaving the required set. A requirement whose own success condition or
+        # runtime needs the reviewer found wrong can be corrected and stays required. Every other
+        # requirement stays frozen.
         released = change.criterion_id in releasable and change.criterion.applicability != 'required'
         correction = change.criterion_id in reassessable and change.criterion.applicability in {'required', 'not_applicable'}
+        amended = change.criterion_id in amendable and change.criterion.applicability == 'required'
         if (retained is None or (retained.applicability == 'required' and not released
-                                and not correction)
+                                and not correction and not amended)
                 or change.criterion_id in replacements):
             _invalid('scope_revision_target')
         replacements[change.criterion_id] = ScopeCriterion(**change.criterion.model_dump(), id=criterion_id(change.criterion))

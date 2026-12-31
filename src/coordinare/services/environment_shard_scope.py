@@ -88,6 +88,7 @@ from coordinare.services.environment_review_memory import (
     reopen_refused,
 )
 from coordinare.services.environment_scope import (
+    ACCEPTED_SCOPE_NOTE,
     GRANULARITY_GUIDANCE,
     PHASE_CONTRACT,
     REVIEW_INSTRUCTIONS,
@@ -102,6 +103,7 @@ from coordinare.services.environment_scope import (
     _ResponseReferenceError,
     _validate_responses,
     _validate_review,
+    accepted_scope_review,
     conclude_review,
     discover_scope,
     preserve_scope,
@@ -109,6 +111,7 @@ from coordinare.services.environment_scope import (
     run_scope,
     scope_identity,
     scope_view,
+    ungrounded_finding_errors,
     uninspected_sources_errors,
     unknown_applicability_errors,
 )
@@ -119,6 +122,8 @@ from coordinare.services.environment_scope_investigation import (
     validate_investigation_responses,
 )
 from coordinare.services.environment_scope_reopening import (
+    correctable_criteria,
+    criterion_amendments,
     current_source_conflicts,
     source_conflict_reopenings,
 )
@@ -1133,10 +1138,11 @@ class ShardedScope:
         cited = sorted({path for c in criteria for path in c.sources}
                        | {path for record in records for path in record['proposal']['sources']})
         resolved = resolved_elsewhere(ledger, owned, {*cited, *material.paths})
+        focus = accepted_scope_review(self.budget, definition)
         return [{'role': 'system', 'content': source_navigation(inspection.budget)
                  + source_tool_guidance(inspection.budget, preamble) + REVIEW_INSTRUCTIONS
                  + source_tool_guidance(inspection.budget, PHASE_CONTRACT)
-                 + SHARED_CONTEXT_NOTE + (RESOLVED_ELSEWHERE if resolved else '')
+                 + SHARED_CONTEXT_NOTE + (RESOLVED_ELSEWHERE if resolved else '') + (ACCEPTED_SCOPE_NOTE if focus else '')
                  + ((DECLARED_REVIEW_NOTE if preamble == MERGE_REVIEW_PREAMBLE else SHARD_DECLARED_NOTE)
                     if definition.operations else '')},
                 {'role': 'user', 'content': agent_context(
@@ -1152,6 +1158,7 @@ class ShardedScope:
                     'mandatory_evidence': source_evidence_refs(inspection, evidence), 'assigned_findings': records,
                     'cited_files': cited,
                     **({'resolved_findings': resolved} if resolved else {}),
+                    **({'accepted_scope_review': focus} if focus else {}),
                     'required_decision_ids': list(owned), 'finding_responses': responses, 'findings_capacity': capacity,
                     'release_requests': released,
                     **({'exclusions': [item.model_dump(mode='json') for item in definition.exclusions],
@@ -1185,6 +1192,8 @@ class ShardedScope:
                     location=('scope_assessment', field_name, str(index), 'sources'), budget=inspection.budget))
         errors.extend(_decision_reference_errors(assessment, definition=definition))
         errors.extend(_request_rule_errors(assessment, reviewer=self.view(name='scope_review')))
+        errors.extend(ungrounded_finding_errors(assessment, budget=self.budget, definition=definition,
+                                                inputs=inspection.inputs))
         gaps = any(decision.disposition == 'source_gap' for decision in assessment.decisions)
         if (assessment.verdict == 'accept' and (assessment.findings or gaps)) or (
                 assessment.verdict == 'revise' and not assessment.findings and not gaps):
@@ -1385,7 +1394,7 @@ class ShardedScope:
 
     def revision_batches(self, base: ScopeDefinition, ledger: FindingLedger) -> list[RevisionBatch]:
         open_ids = set(ledger.open_ids())
-        editable = released_criteria(ledger, finding_ids=open_ids) | source_conflict_reopenings(self.budget, base)
+        editable = released_criteria(ledger, finding_ids=open_ids) | correctable_criteria(self.budget, base)
         owners = {c.id: criterion_owner(c, self.work) for c in base.criteria
                   if c.applicability != 'required' or c.id in editable}
         records = {r.id: r for r in ledger.records if r.id in open_ids}
@@ -1438,6 +1447,7 @@ class ShardedScope:
                         'scope_criteria': [c.model_dump(mode='json') for c in concerned],
                         'releasable_criterion_ids': sorted(c.id for c in concerned if c.applicability == 'required' and c.id in releases),
                         'reopened_criterion_ids': sorted(source_conflict_reopenings(budget, base, finding_ids=ids)),
+                        'amendable_criterion_ids': sorted(criterion_amendments(budget, base, finding_ids=ids)),
                         'current_source_conflicts': {identifier: conflict.model_dump(mode='json')
                                                      for identifier, conflict in conflicts.items()},
                         'mandatory_evidence': source_evidence_refs(inspection, evidence),
@@ -1461,13 +1471,14 @@ class ShardedScope:
         if errors:
             raise _ResponseReferenceError(errors)
         reopenings = source_conflict_reopenings(self.budget, base, finding_ids=ids)
+        amendments = criterion_amendments(self.budget, base, finding_ids=ids)
         releases = released_criteria(self.budget.scope_findings, finding_ids=ids)
         try:
             definition = apply_scope_revision(base, revision, inspected_inputs=dict(self.budget.scope_inputs),
-                                              releasable=releases, reassessable=reopenings)
+                                              releasable=releases, reassessable=reopenings, amendable=amendments)
         except PydanticCustomError as exc:
             if exc.type == 'scope_revision_target' and (target_errors := _reassessment_target_errors(
-                    base, revision, reassessable=reopenings, releasable=releases)):
+                    base, revision, reassessable=reopenings, releasable=releases, amendable=amendments)):
                 raise _ResponseReferenceError(target_errors) from None
             raise
         errors.extend(_release_not_applied(revision, base=base, definition=definition, ledger=self.budget.scope_findings,
@@ -1535,13 +1546,13 @@ class ShardedScope:
         if budget.scope_phase == 'investigation':
             budget.scope_phase = 'revision'
             await budget.flush()
-        reopenings = source_conflict_reopenings(budget, base)
+        reopenings, amendments = source_conflict_reopenings(budget, base), criterion_amendments(budget, base)
         work = self.revision_batches(base, ledger)
         results = await run_pool(work, partial(self.revise_group, base=base, investigator=investigator),
                                  budget=budget, split=RevisionBatch.split, concurrency=self.concurrency)
         definition, responses = combine_revisions(base, results, inputs=budget.scope_inputs,
                                                   releasable=released_criteria(budget.scope_findings),
-                                                  reassessable=reopenings)
+                                                  reassessable=reopenings, amendable=amendments)
         if definition.consolidated:
             # A folded criterion replaced by a revision no longer has a consolidation record.
             live = {criterion.id for criterion in definition.criteria}
@@ -1552,7 +1563,7 @@ class ShardedScope:
             definition = ScopeDefinition.model_validate({**definition.model_dump(mode='json'),
                 'exclusions': [item.model_dump(mode='json') for item in excluded_areas],
                 'unread_unsure': [item.model_dump(mode='json') for item in unsure_areas]})
-        preserve_scope(base, definition, released=released_criteria(budget.scope_findings) | reopenings)
+        preserve_scope(base, definition, released=released_criteria(budget.scope_findings) | reopenings | amendments)
         try:
             budget.scope_responses = _validate_responses(responses, ledger=ledger, inputs=dict(budget.scope_inputs),
                                                          definition=definition)
@@ -1722,7 +1733,8 @@ def apply_consolidation(criteria: Sequence[ScopeCriterionProposal], groups: Sequ
 
 def combine_revisions(base: ScopeDefinition, results: Sequence[tuple[ScopeRevision, list[FindingResponse]]], *,
                       inputs: Mapping[str, str], releasable: Collection[str] = (),
-                      reassessable: Collection[str] = ()) -> tuple[ScopeDefinition, list[FindingResponse]]:
+                      reassessable: Collection[str] = (),
+                      amendable: Collection[str] = ()) -> tuple[ScopeDefinition, list[FindingResponse]]:
     """Apply every group's revision in order. Identical additions collapse; a response naming a criterion another
     group reassessed follows it to its replacement. Genuinely conflicting reassessments hold."""
     definition, responses, replaced = base, [], {}
@@ -1737,7 +1749,7 @@ def combine_revisions(base: ScopeDefinition, results: Sequence[tuple[ScopeRevisi
         change = revision.model_copy(update={'base_digest': definition.digest(), 'add': additions, 'reassess': reassess})
         try:
             definition = apply_scope_revision(definition, change, inspected_inputs=dict(inputs),
-                                              releasable=releasable, reassessable=reassessable)
+                                              releasable=releasable, reassessable=reassessable, amendable=amendable)
         except (PydanticCustomError, ValidationError):
             _fail('scope_revision_conflict')
         replaced.update({item.criterion_id: criterion_id(item.criterion) for item in revision.reassess})

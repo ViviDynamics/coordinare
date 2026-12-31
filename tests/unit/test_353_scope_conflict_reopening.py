@@ -525,3 +525,77 @@ def test_scope_overflow_keeps_transitively_linked_targets_in_one_revision():
     linked, other = batch.split(ShardOverflowError(None))
     assert linked.units == (units[0],) and other.units == tuple(units[1:])
     assert linked.split(ShardOverflowError(None)) == [linked]
+
+
+@pytest.mark.parametrize('kind', ['incomplete_success_condition', 'incomplete_runtime_needs'])
+@pytest.mark.parametrize('retained', [False, True])
+def test_a_finding_on_a_criterions_own_wording_lets_the_author_correct_it_and_it_stays_required(kind, retained):
+    """dettmore-native-054: the reviewer objected five times to one required criterion's success condition. It was
+    frozen, so the author added parallel criteria and the objection returned until the scope revisions ran out."""
+    from coordinare.services.environment_scope_reopening import (
+        correctable_criteria,
+        criterion_amendments,
+        source_conflict_reopenings,
+    )
+
+    budget, base, target, protected, author = fixture(kind=kind, retained=retained)
+    assert criterion_amendments(budget, base) == {target.id} == correctable_criteria(budget, base)
+    assert source_conflict_reopenings(budget, base) == set()
+    corrected = _validate_revision(revision(base, target, 'required'), author=author, commit=COMMIT, budget=budget)
+    assert corrected.criteria[0].applicability == 'required' and corrected.criteria[0].id != target.id
+    assert corrected.replacements == {target.id: corrected.criteria[0].id} and corrected.criteria[1] == protected
+    assert budget.scope_findings.open_ids() == ['F0001']  # open until a fresh independent review decides it
+    with pytest.raises(EnvironmentDiscoveryError):
+        _validate_revision(revision(base, protected, 'required'), author=author, commit=COMMIT, budget=budget)
+
+
+@pytest.mark.parametrize('applicability', ['not_applicable', 'unknown'])
+def test_an_amendable_criterion_cannot_leave_the_required_set(applicability):
+    from pydantic_core import PydanticCustomError
+
+    budget, base, target, _, author = fixture(kind='incomplete_success_condition')
+    with pytest.raises((EnvironmentDiscoveryError, PydanticCustomError)) as caught:
+        _validate_revision(revision(base, target, applicability), author=author, commit=COMMIT, budget=budget)
+    errors = getattr(caught.value, 'errors', None)
+    if isinstance(errors, list):
+        assert [error['reason'] for error in errors] == ['amend_only']
+        assert errors[0]['allowed_reassessment_ids'] == [target.id]
+    assert budget.scope_definition == base
+
+
+@pytest.mark.asyncio
+async def test_a_sharded_revision_is_told_which_criteria_it_may_amend(tmp_path):
+    from coordinare.models.env_cache import EnvCacheState
+    from coordinare.services.environment_repair import begin_attempt, save_attempt
+    from coordinare.services.environment_shard_scope import ShardedScope, ShardPlan, build_plan
+    from coordinare.services.environment_shards import Shard
+
+    cache = EnvCacheState(symphony_name='fixture', sanitised_name='fixture', cache_dir=tmp_path/'cache',
+                          bootstrap_commit_sha=COMMIT)
+    budget = begin_attempt(cache, DiscoveryLimits(), outer_seconds=600)
+    budget, base, target, protected, _ = fixture(kind='incomplete_runtime_needs', budget=budget)
+    save_attempt(cache, budget)
+
+    async def checkpoint():
+        save_attempt(cache, budget)
+    budget.checkpoint = checkpoint
+
+    async def chat(messages, *, response_schema):
+        data = json.loads(messages[1]['content'])
+        assert data['amendable_criterion_ids'] == [target.id] and data['reopened_criterion_ids'] == []
+        assert any(c['id'] == target.id for c in data['scope_criteria'])
+        return json.dumps(revision(base, target, 'required'))
+
+    plan = build_plan(ENTRIES, context_tokens=4096, max_file_bytes=4096)
+    scope = ShardedScope(_Request(list(FILES), fetch, chat, COMMIT, DiscoveryLimits(), budget, entries=ENTRIES),
+                         ENTRIES, plan, 2)
+    scope._work = ShardPlan((Shard('first', ('nested/operations',), 64, 0),
+                            Shard('second', ('nested/retirement', 'other/operations'), 128, 0)), (), 8192,
+                           {'nested/operations': 'first', 'nested/retirement': 'second', 'other/operations': 'second'})
+    corrected = await scope.revision_round(base)
+    assert corrected.criteria[0].applicability == 'required' and corrected.criteria[0].id != target.id
+    assert corrected.criteria[1] == protected and budget.scope_phase == 'review'
+    # The journal accepts the replaced required criterion when the attempt is saved and resumed.
+    save_attempt(cache, budget)
+    resumed = begin_attempt(cache, DiscoveryLimits(), outer_seconds=600)
+    assert resumed.scope_definition == corrected
