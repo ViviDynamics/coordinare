@@ -24,7 +24,6 @@ from coordinare.services.conductor_calls import (
     split_messages,
 )
 from coordinare.services.environment_attempt import DiscoveryChatReply
-from coordinare.services.environment_discovery import DiscoveryLimits, discovery_output_tokens
 from coordinare.services.environment_evidence import check_evidence_context
 from coordinare.services.environment_function_wire import (
     INSTRUCTION,
@@ -32,6 +31,7 @@ from coordinare.services.environment_function_wire import (
     functions,
     load_unique,
 )
+from coordinare.services.environment_limits import DiscoveryLimits, discovery_output_tokens
 from coordinare.services.environment_proposal_patch import text_schema
 from coordinare.services.model_output_cap import (
     REPETITION_FINISH,

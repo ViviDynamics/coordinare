@@ -66,11 +66,7 @@ from coordinare.services.environment_agent import (
 )
 from coordinare.services.environment_agent_pool import ShardOverflowError, run_pool
 from coordinare.services.environment_attempt import (
-    MAX_ATTEMPT_SECONDS,
-    MAX_PHASE_SECONDS,
     MAX_PROBE_BATCHES,
-    MAX_SHARDED_ATTEMPT_SECONDS,
-    REPAIR_LIMITS,
     AttemptBudget,
     DiscoveryChatReply,
     EnvironmentDiscoveryError,
@@ -131,6 +127,7 @@ from coordinare.services.environment_findings import (
 )
 from coordinare.services.environment_image_builds import refuse_unused_image_builds
 from coordinare.services.environment_inspection import SourceInspection
+from coordinare.services.environment_limits import DiscoveryLimits, discovery_output_tokens
 from coordinare.services.environment_narrow_repair import (
     Expansion,
     RepairRound,
@@ -271,14 +268,10 @@ from coordinare.services.environment_stale_findings import (
 )
 from coordinare.services.environment_url_check import require_missing_urls_named, url_check_evidence
 from coordinare.services.kubernetes_verifier import check_project_files
-from coordinare.services.model_output_cap import DISCOVERY_OUTPUT_TOKEN_CAP
 
 Fetch = Callable[[str], Awaitable[str | None]]
 ChatJson = Callable[[list[dict[str, str]]], Awaitable[str | DiscoveryChatReply]]
-__all__ = ["DiscoveryLimits", "EnvironmentDiscoveryError", "discover_and_review"]
-# 416: JSON runs about four bytes a token.
-_OUTPUT_BYTES_PER_TOKEN = 4
-_OUTPUT_TOKEN_CAP = DISCOVERY_OUTPUT_TOKEN_CAP
+__all__ = ["DiscoveryLimits", "EnvironmentDiscoveryError", "discover_and_review", "discovery_output_tokens"]
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -286,52 +279,6 @@ if TYPE_CHECKING:
     from coordinare_service_inference.environment.findings import FindingRecord
     from coordinare_service_inference.environment.inventory import InventoryEntry
     from coordinare_service_inference.environment.scope import ScopeContract
-
-
-
-@dataclass(frozen=True)
-class DiscoveryLimits:
-    """Per-phase admission limits; exhaustion never yields partial acceptance."""
-
-    max_reads: int = 256
-    max_file_bytes: int = 256 * 1024
-    max_source_bytes: int = 4 * 1024 * 1024
-    max_inventory_entries: int = 100_000
-    max_model_calls: int = 128
-    max_total_reads: int = 512
-    max_schema_repairs: int = 2
-    max_coverage_revisions: int = 2
-    max_scope_revisions: int = 8
-    max_execution_repairs: int = REPAIR_LIMITS["execution"]
-    attempt_timeout_seconds: float = 600
-    max_review_context_bytes: int = 1024 * 1024
-    max_output_bytes: int = 256 * 1024
-    phase_timeout_seconds: float = 120
-    # Sharded discovery is used when set and the readable repository exceeds one agent's share.
-    shard_context_tokens: int | None = None
-    agent_concurrency: int = 12
-    # Delta repair authors only the failure closure; False restores the full repair on every execution repair.
-    delta_repair: bool = True
-
-    def __post_init__(self) -> None:
-        repair_limits = {"schema": self.max_schema_repairs, "coverage": self.max_coverage_revisions,
-                         "scope": self.max_scope_revisions, "execution": self.max_execution_repairs}
-        if (any(value <= 0 for name, value in self.__dict__.items()
-                if name not in {"max_schema_repairs", "max_coverage_revisions", "max_scope_revisions",
-                                "max_execution_repairs", "delta_repair"}
-                and value is not None)
-                or any(not 0 <= value <= REPAIR_LIMITS[kind] for kind, value in repair_limits.items())
-                or self.attempt_timeout_seconds > (MAX_SHARDED_ATTEMPT_SECONDS if self.shard_context_tokens else MAX_ATTEMPT_SECONDS)
-                or self.phase_timeout_seconds > MAX_PHASE_SECONDS
-                or self.max_review_context_bytes > 16 * 1024 * 1024):
-            message = "discovery limits must be positive"
-            raise ValueError(message)
-
-
-
-
-
-
 
 
 EVIDENCE_ON_DEMAND = (
@@ -527,17 +474,8 @@ def scope_citations(scope: Any) -> dict[str, list[str]]:
     return cited
 
 
-def discovery_output_tokens(limits: DiscoveryLimits) -> int:
-    """The output token budget a reply of ``limits.max_output_bytes`` needs, within the model cap (416)."""
-    return min(-(-limits.max_output_bytes // _OUTPUT_BYTES_PER_TOKEN), _OUTPUT_TOKEN_CAP)
-
-
-
-
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
-
-
 
 
 class _Inspection(SourceInspection):
@@ -562,10 +500,6 @@ class _Inspection(SourceInspection):
         self.native_effects: EffectJournal | None = None
         self.probe_enabled = False
         self.global_part = False
-
-
-
-
 
 
 async def _probe_reply(data: dict[str, Any], raw: str, messages: list[dict[str, str]], inspection: _Inspection,
@@ -1146,10 +1080,6 @@ class _DiscoveryOptions:
     url_checker: UrlChecker | None = None
 
 
-
-
-
-
 def _validated_assessment(
     data: dict[str, Any], reviewer_reads: dict[str, str], manifest: EnvironmentManifest, *, require_accept: bool = True,
     ledger: FindingLedger | None = None,
@@ -1272,7 +1202,6 @@ class _ObligationLedger:
             if service.get("required", True) is True:
                 self.lifecycle.setdefault(service_id, {}).update(current)
         raise_obligations(problems)
-
 
 
 def _without_criterion_ids(data: dict[str, Any], construction: ReviewedConstruction) -> dict[str, Any]:
