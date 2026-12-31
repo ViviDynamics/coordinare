@@ -14,6 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError as PydanticValidationError
 
 from coordinare.config import UnknownPersonaRoleError
+from coordinare.dashboard.bootstrap_reset import reset_bootstrap_budget_response
 from coordinare.dashboard.guards import _version_headers, _version_refusal
 from coordinare.dashboard.routers.personas import _session_actor
 from coordinare.dashboard.secret_overrides import (
@@ -23,8 +24,6 @@ from coordinare.dashboard.secret_overrides import (
 )
 from coordinare.services.config_documents import symphony_documents
 from coordinare.services.config_write_service import _validate_candidate, atomic_write_yaml
-from coordinare.services.env_bootstrap_control import request_env_bootstrap_reset
-from coordinare.services.environment_attempt import EnvironmentDiscoveryError
 from coordinare.services.environment_findings import coverage_summary
 
 if TYPE_CHECKING:
@@ -642,23 +641,6 @@ def _register_delete_symphony(app: FastAPI, ctx: DashboardContext) -> None:
             return JSONResponse({"deleted": name}, headers=_version_headers(config_path))
 
 
-async def _reset_bootstrap_budget_response(
-    state: Any, name: str, cache_state: Any, actor: str, activity_log: Any,
-) -> JSONResponse | None:
-    """Translate reset refusal and cooldown into the existing endpoint responses."""
-    try:
-        next_reset = await request_env_bootstrap_reset(state, name, cache_state, actor, activity_log)
-    except EnvironmentDiscoveryError as exc:
-        return JSONResponse({"error": str(exc), "status": exc.code}, status_code=409)
-    if next_reset is not None:
-        allowed_at = next_reset.isoformat()
-        return JSONResponse({
-            "error": f"Manual bootstrap reset cooldown; next reset is allowed at {allowed_at}",
-            "status": "bootstrap_reset_cooldown", "next_reset_at": allowed_at,
-        }, status_code=429)
-    return None
-
-
 def _register_trigger_env_bootstrap(app: FastAPI, ctx: DashboardContext) -> None:
         daemon = ctx.daemon
 
@@ -736,7 +718,7 @@ def _register_trigger_env_bootstrap(app: FastAPI, ctx: DashboardContext) -> None
                     status_code=409,
                 )
 
-            refusal = await _reset_bootstrap_budget_response(
+            refusal = await reset_bootstrap_budget_response(
                 daemon.state, name, cache_state, _session_actor(request), ctx.store.activity_log,
             )
             if refusal is not None:
