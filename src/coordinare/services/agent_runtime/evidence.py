@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields
 from typing import Any, NoReturn
 
 from nare import Tool
@@ -49,17 +49,15 @@ def _digest(content: str) -> str:
     return hashlib.sha256(content.encode('utf-8')).hexdigest()
 
 
-def _envelope(pages: tuple[EvidencePage, ...], remaining: set[int], page_count: int) -> str:
-    return _encoded_envelope(tuple(_encode_page(page) for page in pages), remaining, page_count)
-
-
 def _encode_page(page: EvidencePage) -> str:
-    return json.dumps(asdict(page), ensure_ascii=False, separators=(',', ':'))
+    # Every field is a scalar, so the fields are read as they are: asdict copied each page before encoding it.
+    return json.dumps({field.name: getattr(page, field.name) for field in fields(page)},
+                      ensure_ascii=False, separators=(',', ':'))
 
 
-def _encoded_envelope(pages: tuple[str, ...], remaining: set[int], page_count: int) -> str:
-    cursor = str(min(remaining)) if remaining else 'null'
-    return ('{"pages":[' + ','.join(pages) + '],"unread_count":' + str(len(remaining))
+def _encoded_envelope(pages: tuple[str, ...], unread: int, next_unread: int | None, page_count: int) -> str:
+    cursor = 'null' if next_unread is None else str(next_unread)
+    return ('{"pages":[' + ','.join(pages) + '],"unread_count":' + str(unread)
             + ',"next_unread":' + cursor + ',"page_count":' + str(page_count) + '}')
 
 
@@ -85,18 +83,20 @@ class EvidenceStore:
             raise EnvironmentDiscoveryError(message, code='agent_evidence_catalog')
         self._cap = output_cap
         pages: list[EvidencePage] = []
+        encoded: list[str] = []
         required_ids: set[int] = set()
         for source in sources:
             if _digest(source.content) != source.sha256:
                 message = 'Evidence differs from its pinned source hash.'
                 raise EnvironmentDiscoveryError(message, code='agent_evidence_changed')
-            for page in self._paginate(source, len(pages)):
+            for page, wire in self._paginate(source, len(pages)):
                 pages.append(page)
+                encoded.append(wire)
                 if source.key in required:
                     required_ids.add(page.id)
         self._pages = tuple(pages)
         self._sources = sources
-        self._encoded_pages = tuple(_encode_page(page) for page in pages)
+        self._encoded_pages = tuple(encoded)
         self._required = frozenset(required_ids)
         self._delivered: set[int] = set()
         binding = [(page.id, page.source, page.source_sha256, page.offset, page.end, page.sha256)
@@ -104,8 +104,9 @@ class EvidenceStore:
         self._catalog_digest = _digest(json.dumps({'pages': binding, 'required': sorted(self._required)},
                                                 ensure_ascii=False, separators=(',', ':')))
 
-    def _paginate(self, source: EvidenceSource, first: int) -> list[EvidencePage]:
-        pages: list[EvidencePage] = []
+    def _paginate(self, source: EvidenceSource, first: int) -> list[tuple[EvidencePage, str]]:
+        """Each page of ``source`` with its wire encoding, which sized it and is what a read delivers."""
+        pages: list[tuple[EvidencePage, str]] = []
         offset = 0
         while offset < len(source.content) or not pages:
             size = min(4096, len(source.content) - offset)
@@ -113,14 +114,15 @@ class EvidenceStore:
                 content = source.content[offset:offset + size]
                 page = EvidencePage(first + len(pages), source.key, source.sha256, offset,
                                     offset + size, _digest(content), content)
+                wire = _encode_page(page)
                 # Leave room for the changing cursor/count even for a large catalog.
-                if len(_envelope((page,), set(), first + len(pages) + 1)) + 64 <= self._cap:
+                if len(_encoded_envelope((wire,), 0, None, first + len(pages) + 1)) + 64 <= self._cap:
                     break
                 if size <= 1:
                     message = 'Evidence identity cannot fit a complete runtime response.'
                     raise EnvironmentDiscoveryError(message, code='agent_evidence_too_large')
                 size //= 2
-            pages.append(page)
+            pages.append((page, wire))
             offset += size
             if not source.content:
                 break
@@ -145,28 +147,36 @@ class EvidenceStore:
         return len(self._required - self._delivered)
 
     async def read(self, request: EvidenceRead) -> EvidencePageBatch:
-        ids = request.pages or tuple(sorted(self._required - self._delivered)[:8])
+        # The unread required pages are sorted once per read. Each candidate page then only adjusts the count and the
+        # cursor: recomputing the set for every candidate made a large packet's reads quadratic in its page count.
+        unread = sorted(self._required - self._delivered)
+        ids = request.pages or tuple(unread[:8])
         if any(type(index) is not int or not 0 <= index < self.page_count for index in ids):
             message = 'Requested evidence page is outside the pinned catalog.'
             raise EnvironmentDiscoveryError(message, code='agent_evidence_page')
+
+        def cursor(taken: set[int]) -> int | None:
+            return next((index for index in unread if index not in taken), None)
+
         selected: tuple[EvidencePage, ...] = ()
         selected_encoded: tuple[str, ...] = ()
-        delivered = set(self._delivered)
-        serialized = _envelope(selected, set(self._required - delivered), self.page_count)
+        added: list[int] = []
+        taken: set[int] = set()  # the unread required pages among those selected
+        serialized = _encoded_envelope((), len(unread), cursor(taken), self.page_count)
         for index in dict.fromkeys(ids):
-            candidate = (*selected, self._pages[index])
-            after = delivered | {index}
+            newly = index in self._required and index not in self._delivered
+            after = taken | {index} if newly else taken
             candidate_encoded = (*selected_encoded, self._encoded_pages[index])
-            encoded = _encoded_envelope(candidate_encoded, set(self._required - after), self.page_count)
+            encoded = _encoded_envelope(candidate_encoded, len(unread) - len(after), cursor(after), self.page_count)
             if len(encoded) > self._cap:
                 break
-            selected, delivered, serialized = candidate, after, encoded
+            selected, taken, serialized = (*selected, self._pages[index]), after, encoded
             selected_encoded = candidate_encoded
+            added.append(index)
         # Only the returned whole pages count. No await separates this update
         # from returning the exact string the caller-tool transport will deliver.
-        self._delivered = delivered
-        remaining = self._required - delivered
-        return EvidencePageBatch(selected, min(remaining) if remaining else None, len(remaining), serialized)
+        self._delivered.update(added)
+        return EvidencePageBatch(selected, cursor(taken), len(unread) - len(taken), serialized)
 
     def receipt(self) -> EvidenceReceipt:
         return EvidenceReceipt(catalog_digest=self._catalog_digest, delivered=tuple(sorted(self._delivered)))
