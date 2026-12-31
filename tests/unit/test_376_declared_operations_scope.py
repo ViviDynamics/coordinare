@@ -208,6 +208,25 @@ def test_entry_points_are_named_files_and_listed_by_file():
     assert entry_point_files(readable, sides=sides) == ['ci/a.yml']
 
 
+def test_a_file_one_pass_calls_an_entry_point_is_not_one_when_the_other_judged_it_unrelated():
+    """dettmore-native-053: 272 of 321 entry points were tooling scripts the other pass judged unrelated by directory."""
+    def judged(path, verdict):
+        return TriageVerdict(path=path, verdict=verdict, rationale='r')
+
+    scripts = [f'tools/agent/script-{index}.sh' for index in range(6)]
+    keen = {path: judged(path, 'entry_point') for path in ['ci/a.yml', 'bin/setup', 'config/app.yml', *scripts]}
+    sober = {'ci/a.yml': judged('ci/a.yml', 'entry_point'), 'bin': judged('bin', 'unsure'),
+             'config/app.yml': judged('config/app.yml', 'environment'), 'tools': judged('tools', 'unrelated')}
+    readable = ['ci/a.yml', 'bin/setup', 'config/app.yml', *scripts]
+    for sides in ([keen, sober], [sober, keen]):
+        assert entry_point_files(readable, sides=sides) == ['bin/setup', 'ci/a.yml', 'config/app.yml']
+        # The vetoed scripts are still named files, so an operation that references one has it read.
+        assert set(scripts) <= named_files(readable, spine=[], sides=sides)
+    # A pass whose reply was unusable names every file environment, which vetoes nothing.
+    unusable = {path: judged(path, 'environment') for path in readable}
+    assert entry_point_files(readable, sides=[keen, unusable]) == sorted(readable)
+
+
 def test_operation_files_follow_in_scope_references_only():
     def declared(name: str, decision: str, references: list[str]) -> DeclaredOperation:
         proposal = DeclaredOperationProposal(name=name, location=name, runs='r', decision=decision, rationale='r',

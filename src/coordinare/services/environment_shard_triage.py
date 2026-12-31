@@ -267,9 +267,22 @@ def operation_files(named: Collection[str], *, entry_points: Mapping[str, Sequen
 
 
 def entry_point_files(readable_paths: Collection[str], *, sides: Sequence[Mapping[str, TriageVerdict]]) -> list[str]:
-    """Files either side judged an entry point, by name (an entry point is never a directory verdict)."""
-    return sorted(path for path in readable_paths
-                  if any((verdict := side.get(path)) is not None and verdict.verdict == 'entry_point' for side in sides))
+    """Files a side judged an entry point, by name (an entry point is never a directory verdict), unless another side
+    judged the file or its directory unrelated.
+
+    Each entry point costs one inventory agent. dettmore-native-053: one triage pass named 321 entry points, 272 of
+    them agent tooling scripts under two directories the other pass judged unrelated as a whole, and the inventory
+    alone needed over five of the attempt's eight hours (native-029 held the same way on 197). The 43 files both
+    passes named were the real ones. A vetoed file stays a named file: it is read when an in-scope operation
+    references it, and otherwise listed to reviewers as unread, who may require it read.
+    """
+    def named(path: str) -> bool:
+        return any((verdict := side.get(path)) is not None and verdict.verdict == 'entry_point' for side in sides)
+
+    def vetoed(path: str) -> bool:
+        return any((verdict := covering(path, side)) is not None and verdict.verdict == 'unrelated' for side in sides)
+
+    return sorted(path for path in readable_paths if named(path) and not vetoed(path))
 
 
 def unread_unsure(readable_paths: Collection[str], *, read: Collection[str], excluded: Collection[str],
