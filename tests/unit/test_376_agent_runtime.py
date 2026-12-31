@@ -119,7 +119,7 @@ async def test_configured_request_reaches_native_transport_unchanged(monkeypatch
         return []
 
     config = resolve_conducting(ConductingConfig(backend='openai_api', model='fixture/native',
-        base_url='https://model.example/v1', max_tokens=16384, temperature=0.2, effort='high'),
+        base_url='https://model.example/v1', discovery_max_tokens=16384, temperature=0.2, effort='high'),
         environ={'OPENAI_API_KEY': 'fixture-key'})
     try:
         result = await NareRuntime(config=config).run(request(admit))

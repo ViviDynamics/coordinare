@@ -15,11 +15,33 @@ def test_unsupported_endpoint_fails_before_request() -> None:
     assert caught.value.code == 'agent_transport_unsupported'
 
 
+def test_bootstrap_takes_the_discovery_budget_and_never_the_short_prompt_one() -> None:
+    """416 on the native route: an unset budget is the discovery cap, and max_tokens (4096 by default) is not read."""
+    from nare.transport.anthropic import nonstreaming_ceiling
+
+    from coordinare.services.agent_runtime.configuration import resolve_conducting
+    from coordinare.services.model_output_cap import DISCOVERY_OUTPUT_TOKEN_CAP
+
+    environ = {'OPENAI_API_KEY': 'fixture-secret', 'ANTHROPIC_API_KEY': 'fixture-secret'}
+    unset = resolve_conducting(ConductingConfig(backend='openai_api', model='custom/model'), environ=environ)
+    assert unset.max_tokens == DISCOVERY_OUTPUT_TOKEN_CAP
+    short = resolve_conducting(ConductingConfig(backend='openai_api', model='custom/model', max_tokens=512),
+                               environ=environ)
+    assert short.max_tokens == DISCOVERY_OUTPUT_TOKEN_CAP
+    chosen = resolve_conducting(ConductingConfig(backend='openai_api', model='custom/model',
+        discovery_max_tokens=20000), environ=environ)
+    assert chosen.max_tokens == 20000
+    # An unset budget on the Anthropic route stays within what that route takes without streaming.
+    anthropic = resolve_conducting(ConductingConfig(backend='anthropic_api', model='claude-fixture', effort=None),
+                                   environ=environ)
+    assert anthropic.max_tokens == min(DISCOVERY_OUTPUT_TOKEN_CAP, nonstreaming_ceiling('claude-fixture'))
+
+
 def test_selected_model_parameters_are_preserved() -> None:
     from coordinare.services.agent_runtime.configuration import resolve_conducting
 
     bound = resolve_conducting(ConductingConfig(backend='openai_api', model='custom/model',
-        base_url='https://model.example/v1', api_key_env='SELECTED_KEY', max_tokens=32768,
+        base_url='https://model.example/v1', api_key_env='SELECTED_KEY', discovery_max_tokens=32768,
         temperature=0.3, effort='high'), environ={'SELECTED_KEY': 'fixture-secret', 'OPENAI_API_KEY': 'wrong-key'})
     assert bound.provider == 'openai'
     assert bound.model == 'custom/model'

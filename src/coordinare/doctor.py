@@ -20,6 +20,7 @@ import os
 import re
 from base64 import b64encode
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from typing import TYPE_CHECKING
 
 import httpx
@@ -28,14 +29,21 @@ from coordinare.doctor_status import Status
 from coordinare.lib.transcript_redaction import redact_text
 from coordinare.metrics import _coordinare_version
 from coordinare.network_probe import error_status, probe_http
+from coordinare.services.stage_jobs import (
+    SANDBOX_KUBERNETES_ISSUE,
+    SANDBOX_RUNTIME,
+    docker_runtimes,
+)
+from coordinare.transport.base import TransportError
 
 __all__ = [
     "PROBE_TIMEOUT_SECONDS", "CheckResult", "DoctorReport", "Status", "check_dashboard_binding",
-    "check_endpoints", "check_kubernetes_egress_enforcement", "check_models", "run_checks",
+    "check_endpoints", "check_kubernetes_egress_enforcement", "check_models", "check_stage_providers", "run_checks",
 ]
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from coordinare.config import Endpoint, ProjectConfiguration
+    from coordinare.stage_provider_config import QAreProviderConfig
 
 #: How long to wait for an endpoint before calling it unreachable. Short on
 #: purpose: this is a setup gate, and an operator waiting 30 seconds per endpoint
@@ -447,3 +455,281 @@ def check_kubernetes_egress_enforcement(config: ProjectConfiguration) -> list[Ch
             ),
         ),
     ]
+
+
+async def check_stage_providers(config: ProjectConfiguration) -> list[CheckResult]:
+    """402: each stage provider a role uses answers, and accepts its token."""
+    from coordinare.lifecycle import ROLE_TO_STAGE
+    from coordinare.services.stage_providers import build_provider, provider_fix, role_provider
+    from coordinare.stage_provider_config import QAreProviderConfig, ScrutareProviderConfig
+
+    used = {
+        name: role
+        for role, stage in ROLE_TO_STAGE.items()
+        if (name := role_provider(config, stage)) is not None
+    }
+    results: list[CheckResult] = []
+    for name, role in sorted(used.items()):
+        provider_config = config.stage_providers.get(name)
+        if provider_config is None:
+            continue  # config validation already names the missing entry
+        if isinstance(provider_config, QAreProviderConfig):
+            results.extend(await _check_qare(name, role, provider_config, config))
+            continue
+        if isinstance(provider_config, ScrutareProviderConfig):
+            # A setup gate answers quickly: the probe timeout, not the review request timeout.
+            provider_config = provider_config.model_copy(update={
+                "request_timeout_seconds": min(provider_config.request_timeout_seconds, PROBE_TIMEOUT_SECONDS),
+            })
+        provider = build_provider(name, provider_config, config)
+        label = f"stage provider '{name}' ({provider_config.kind}, {role})"
+        try:
+            ok, detail = await provider.health()
+        except TransportError as exc:  # unreachable, or the token is not set
+            ok, detail = False, str(exc)
+        where = getattr(provider_config, "url", None)
+        results.append(CheckResult(
+            name=label,
+            status=Status.OK if ok else Status.FAIL,
+            detail=f"{where}: {detail}" if where else detail,
+            fix=None if ok else provider_fix(name, provider_config),
+        ))
+    return results
+
+
+async def _check_qare(
+    name: str, role: str, provider_config: QAreProviderConfig, config: ProjectConfiguration,
+) -> list[CheckResult]:
+    """404: QAre runs at the pinned version, its work_dir is writable, the repo has a profile."""
+    from coordinare.services.stage_providers import build_provider, provider_fix
+
+    label = f"stage provider '{name}' (qare, {role})"
+    provider = build_provider(name, provider_config, config)
+    ok, detail = await provider.health()
+    results = [CheckResult(
+        name=label,
+        status=Status.OK if ok else Status.FAIL,
+        detail=detail,
+        fix=None if ok else provider_fix(name, provider_config),
+    )]
+    if provider_config.sandbox == "sysbox":
+        results.append(await _check_qare_sandbox(name, config))
+    # 465: the profile check also says, without a sandbox, whether the profile starts an app.
+    boot: list[CheckResult] = []
+    results.append(await _check_qare_profile(name, provider_config, config, boot))
+    results.extend(boot)
+    return results
+
+
+async def _check_qare_sandbox(name: str, config: ProjectConfiguration) -> CheckResult:
+    """435: the host can run the QAre sandbox: ``docker info`` lists the Sysbox runtime."""
+    label = f"stage provider '{name}' Docker sandbox (sysbox)"
+    fix = (
+        f"Install Sysbox on this Linux Docker host and register {SANDBOX_RUNTIME} with Docker (see "
+        "docs/stage-providers.md, \"Docker sandbox\"), or remove "
+        f"stage_providers.{name}.sandbox. macOS Docker Desktop lacks it unless Enhanced Container "
+        "Isolation provides it."
+    )
+    if config.agent_transport == "kubernetes":
+        return CheckResult(
+            label, Status.FAIL,
+            f"the QAre sandbox is not supported under the Kubernetes transport yet ({SANDBOX_KUBERNETES_ISSUE}).",
+            f"Remove stage_providers.{name}.sandbox, or run coordinare with the Docker transport on a "
+            "Linux host with Sysbox.",
+        )
+    try:
+        runtimes = await docker_runtimes(within=30.0)
+    except TransportError as exc:
+        return CheckResult(label, Status.FAIL, str(exc), "Start Docker where coordinare runs, then rerun doctor.")
+    if SANDBOX_RUNTIME in runtimes:
+        return CheckResult(label, Status.OK, f"docker info lists {SANDBOX_RUNTIME}.", None)
+    listed = ", ".join(sorted(runtimes)) or "none"
+    return CheckResult(
+        label, Status.FAIL,
+        f"docker info does not list {SANDBOX_RUNTIME} (it lists {listed}), so the provider is unavailable.",
+        fix,
+    )
+
+
+async def _check_qare_profile(
+    name: str, provider_config: QAreProviderConfig, config: ProjectConfiguration,
+    boot: list[CheckResult] | None = None,
+) -> CheckResult:
+    """The configured repository has QAre's profile on its default branch.
+
+    465: with no sandbox, and ``boot`` given, it also reads the profile's ``config.yml`` and
+    adds to ``boot`` a warning when the profile starts an app, or when it cannot tell.
+    """
+    label = f"stage provider '{name}' QA profile"
+    watch_boot = boot is not None and provider_config.sandbox is None
+
+    def boot_unknown(why: str) -> None:
+        if watch_boot and boot is not None:
+            boot.append(_qare_boot_unknown(name, provider_config, config, why))
+
+    repo_name = str(getattr(config, "github_repo", "") or config.project_name or "")
+    repository = f"{config.github_org}/{repo_name}" if repo_name else ""
+    if not repository:
+        boot_unknown("github_repo is not set")
+        return CheckResult(label, Status.WARN, "github_repo is not set, so no repository to check.",
+                           f"Make sure each repository QA runs on has a {provider_config.profile}/ profile.")
+    try:
+        from coordinare.auth import build_auth
+
+        token = await build_auth(config).get_token()
+    except Exception as exc:  # the GitHub check names credential problems
+        boot_unknown(f"could not get a GitHub credential ({type(exc).__name__})")
+        return CheckResult(label, Status.WARN, f"could not get a GitHub credential ({type(exc).__name__}).", None)
+    api = str(config.github_graphql_url or "https://api.github.com/graphql").rstrip("/")
+    api = api[: -len("/graphql")] if api.lower().endswith("/graphql") else api
+    api = f"{api}/v3" if api.lower().endswith("/api") else api
+    url = f"{api}/repos/{repository}/contents/{provider_config.profile}"
+    try:
+        async with httpx.AsyncClient(timeout=PROBE_TIMEOUT_SECONDS) as client:
+            response = await client.get(url, headers={
+                "Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json",
+            })
+    except httpx.HTTPError as exc:
+        boot_unknown(f"GitHub unreachable ({type(exc).__name__})")
+        return CheckResult(label, Status.WARN, f"GitHub unreachable ({type(exc).__name__}).", None)
+    try:
+        listing = response.json()
+    except ValueError:
+        listing = None
+    if response.status_code == HTTPStatus.OK and isinstance(listing, list):
+        if watch_boot and boot is not None and _lists_config_file(listing):
+            profile, why = await _read_qare_profile_config(provider_config, f"{url}/{_QARE_PROFILE_CONFIG}", token)
+            boot.extend(_check_qare_boot(name, provider_config, config, repository, (profile, why)))
+        return CheckResult(label, Status.OK, f"{repository} has {provider_config.profile}/", None)
+    if response.status_code == HTTPStatus.NOT_FOUND:
+        return CheckResult(
+            label, Status.FAIL, f"{repository} has no {provider_config.profile}/ profile on its default branch.",
+            "Run `qare init` in the repository and commit the profile it writes; until then every QA "
+            "run on it is held for a person.",
+        )
+    if response.status_code == HTTPStatus.OK:
+        boot_unknown(f"{provider_config.profile} is not a directory")
+    else:
+        boot_unknown(f"GitHub answered {response.status_code}")
+    return CheckResult(label, Status.WARN, f"GitHub answered {response.status_code} for {provider_config.profile}/.", None)
+
+
+#: 465: the file in a QAre profile directory that says what the run boots (QAre's
+#: ``loadProfile`` reads ``<profile>/config.yml``; ``qare run --profile`` names the directory).
+_QARE_PROFILE_CONFIG = "config.yml"
+
+
+def _lists_config_file(listing: list[object]) -> bool:
+    """Whether a contents listing of the profile directory has its ``config.yml`` file.
+
+    A profile without one is refused by QAre itself, with its own message; there is no boot
+    to judge, so the boot check adds nothing. A symlink counts: GitHub answers with its
+    target's content, and QAre reads it through the checkout.
+    """
+    return any(
+        isinstance(entry, dict) and entry.get("name") == _QARE_PROFILE_CONFIG
+        and entry.get("type") in {"file", "symlink"}
+        for entry in listing
+    )
+
+
+def _qare_boot_label(name: str) -> str:
+    return f"stage provider '{name}' app boot"
+
+
+def _qare_boot_fix(name: str, config: ProjectConfiguration, advice: str) -> str:
+    """The boot warning's fix: ``advice``, unless the transport runs no QAre job at all.
+
+    Under Kubernetes ``stage_jobs_for`` makes every QAre provider unavailable, sandboxed or
+    not, so neither a target nor the sandbox would make a run start there.
+    """
+    del name
+    if config.agent_transport == "kubernetes":
+        return (
+            "QAre stage jobs do not run under the Kubernetes transport yet, whatever the profile: "
+            "they need Docker performer containers (the provider check above says so). On the "
+            "Docker transport a profile that starts an app needs the sandbox, whose Kubernetes "
+            f"support is tracked in {SANDBOX_KUBERNETES_ISSUE}."
+        )
+    return advice
+
+
+def _qare_boot_unknown(
+    name: str, provider_config: QAreProviderConfig, config: ProjectConfiguration, why: str,
+) -> CheckResult:
+    """465: the profile could not be read, so whether it needs the sandbox is unknown."""
+    return CheckResult(
+        _qare_boot_label(name), Status.WARN,
+        f"could not read {provider_config.profile}/{_QARE_PROFILE_CONFIG} on the default branch ({why}), "
+        "so doctor cannot tell whether the profile starts an app. Without a sandbox, QAre runs only "
+        "profiles that start nothing (a target, an app already running); a profile with app.boot "
+        "is held for a person.",
+        _qare_boot_fix(
+            name, config,
+            f"If the profile starts the app, set stage_providers.{name}.sandbox: sysbox and use the "
+            "sandbox image (docs/stage-providers.md, \"Running QAre in the performer\").",
+        ),
+    )
+
+
+async def _read_qare_profile_config(
+    provider_config: QAreProviderConfig, url: str, token: str,
+) -> tuple[dict[str, object] | None, str | None]:
+    """465: the profile's ``config.yml`` from GitHub as a mapping, else why it could not be read."""
+    import yaml
+
+    where = f"{provider_config.profile}/{_QARE_PROFILE_CONFIG}"
+    try:
+        async with httpx.AsyncClient(timeout=PROBE_TIMEOUT_SECONDS) as client:
+            response = await client.get(url, headers={
+                "Authorization": f"Bearer {token}", "Accept": "application/vnd.github.raw+json",
+            })
+    except httpx.HTTPError as exc:
+        return None, f"GitHub unreachable ({type(exc).__name__})"
+    if response.status_code != HTTPStatus.OK:
+        return None, f"GitHub answered {response.status_code} for {where}"
+    try:
+        profile = yaml.safe_load(response.text)
+    except yaml.YAMLError:
+        return None, f"{where} is not valid YAML"
+    if not isinstance(profile, dict):
+        return None, f"{where} is not a YAML mapping"
+    return profile, None
+
+
+def _check_qare_boot(
+    name: str, provider_config: QAreProviderConfig, config: ProjectConfiguration,
+    repository: str, read: tuple[dict[str, object] | None, str | None],
+) -> list[CheckResult]:
+    """465: warn when the default branch's profile starts an app and the provider has no sandbox.
+
+    QAre starts every ``app.boot`` profile with ``docker compose``: a compose boot runs the
+    repository's compose file, and a command boot is written into a one-service compose
+    project (QAre's SPEC, "Booting by command"). The performer image has no container
+    runtime, so only the sandbox can run it. A ``target`` or ``client`` profile boots nothing.
+    A warning, not a failure: a pull request whose base has another profile runs that one.
+    ``read`` is what :func:`_read_qare_profile_config` returned.
+    """
+    profile, why = read
+    if profile is None:
+        return [_qare_boot_unknown(name, provider_config, config, why or "no reason given")]
+    where = f"{provider_config.profile}/{_QARE_PROFILE_CONFIG}"
+    app = profile.get("app")
+    boot = app.get("boot") if isinstance(app, dict) else None
+    if boot is None:
+        return []
+    form = "command" if isinstance(boot, dict) and "command" in boot else "compose"
+    return [CheckResult(
+        _qare_boot_label(name), Status.WARN,
+        f"{repository}'s {where} on the default branch starts the app (app.boot, by {form}), and QAre "
+        "starts every app.boot with docker compose. The performer image has no container runtime, "
+        f"so without stage_providers.{name}.sandbox the run is blocked and the card held for a "
+        "person. Without a sandbox, only a profile that starts nothing (a target, an app already "
+        "running) runs.",
+        _qare_boot_fix(
+            name, config,
+            f"Set stage_providers.{name}.sandbox: sysbox and use the sandbox image (docs/stage-providers.md, "
+            "\"Docker sandbox\"), or point the profile at a running app with target. A warning, not a "
+            "failure: a pull request whose base branch has another profile runs that one.",
+        ),
+    )]

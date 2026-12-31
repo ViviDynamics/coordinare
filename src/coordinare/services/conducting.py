@@ -4,9 +4,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import httpx
@@ -14,11 +15,16 @@ import structlog
 
 from coordinare.services.conductor_calls import (
     NULL_CALL_LOG,
+    TRUNCATED_FINISH_REASONS,
     ConductorCallLog,
+    ModelOutputTruncatedError,
     ModelReply,
     ModelRequest,
+    ModelRequestFailedError,
     split_messages,
 )
+from coordinare.services.environment_attempt import DiscoveryChatReply
+from coordinare.services.environment_discovery import DiscoveryLimits, discovery_output_tokens
 from coordinare.services.environment_evidence import check_evidence_context
 from coordinare.services.environment_function_wire import (
     INSTRUCTION,
@@ -36,13 +42,16 @@ from coordinare.services.model_output_cap import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
-    from coordinare.config import ProjectConfiguration
+    from coordinare.config import ConductingConfig, ProjectConfiguration
     from coordinare.services.claude import ClaudeService
-    from coordinare.services.environment_attempt import DiscoveryChatReply
 
 log = structlog.get_logger(__name__)
+
+#: The output budget of environment discovery and review when ``conducting.discovery_max_tokens``
+#: is unset: sized for the largest reply discovery admits (416).
+DISCOVERY_OUTPUT_TOKENS = discovery_output_tokens(DiscoveryLimits())
 
 def _build_assess_prompt(card: dict[str, Any]) -> str:
     """Build a context-aware assessment prompt from card data.
@@ -324,6 +333,33 @@ async def _collect_stream(resp: Any, *, idle: float | None = None) -> dict[str, 
     return {"model": model, "usage": usage, "choices": [{"message": {"content": text}, "finish_reason": finish}]}
 
 
+async def _marked_unusable(pending: Awaitable[ModelReply], max_tokens: int) -> ModelReply:
+    """The reply, with ``error`` set when it holds no usable whole text (416)."""
+    reply = await pending
+    problem = _unusable(reply, max_tokens)
+    return replace(reply, error=problem) if problem is not None else reply
+
+
+def _unusable(reply: ModelReply, max_tokens: int) -> str | None:
+    """Why a reply holds no usable whole text, or None (416). A send error stays as it is."""
+    if reply.error is not None:
+        return reply.error
+    if reply.finish_reason in TRUNCATED_FINISH_REASONS:
+        return f"finish_reason {reply.finish_reason}: output truncated at {max_tokens} tokens"
+    if reply.finish_reason == "content_filter":
+        return "finish_reason content_filter"
+    if not reply.text.strip():
+        return "empty reply"
+    return None
+
+
+def _http_error_name(exc: Exception) -> str:
+    """How a failed send is recorded: ``http_<status>`` for a refused request (416), else the error's type."""
+    response = getattr(exc, "response", None) if type(exc).__name__ == "HTTPStatusError" else None
+    status = getattr(response, "status_code", None)
+    return f"http_{status}" if isinstance(status, int) else type(exc).__name__
+
+
 @runtime_checkable
 class ConductingBackend(Protocol):
     async def assess(self, card: dict[str, Any]) -> dict[str, Any]: ...
@@ -465,11 +501,23 @@ class OpenAiApiBackend:
         return True
 
     async def _chat(self, messages: list[dict[str, str]], json_mode: bool) -> str:
-        return (await self._chat_reply(messages, json_mode)).text
+        """The reply text of one chat call ('' on any failure), recorded on the open call (131)."""
+        return (await self._reply(messages, json_mode)).text
 
     async def _chat_reply(self, messages: list[dict[str, str]], json_mode: bool, *, response_schema: dict[str, Any] | None = None,
                           transport: str | None = None) -> ModelReply:
-        """The reply text of one chat call ('' on any failure), recorded on the open call (131)."""
+        """One structured chat call with its whole reply, recorded on the open call (131)."""
+        return await self._reply(messages, json_mode, response_schema=response_schema, transport=transport)
+
+    async def _reply(
+        self, messages: list[dict[str, str]], json_mode: bool, *, whole: bool = False,
+        response_schema: dict[str, Any] | None = None, transport: str | None = None,
+    ) -> ModelReply:
+        """One chat call, recorded on the open call (131).
+
+        ``whole``: a reply with no usable whole text (cut off, filtered, empty) comes back with
+        ``error`` set, so the call record says it failed and keeps the text and usage (416).
+        """
         system, user = split_messages(messages)
         parameters = self._request_parameters(json_mode)
         if response_schema is not None:
@@ -485,6 +533,10 @@ class OpenAiApiBackend:
         if response_schema is not None:
             return await self.calls.invoke(request, lambda: self._post_chat(messages, json_mode, response_schema=response_schema,
                                                                             transport=transport))
+        if whole:
+            return await self.calls.invoke(
+                request, lambda: _marked_unusable(self._post_chat(messages, json_mode), self._max_tokens),
+            )
         return await self.calls.invoke(request, lambda: self._post_chat(messages, json_mode))
 
     def _request_parameters(self, json_mode: bool) -> dict[str, Any]:
@@ -604,23 +656,25 @@ class OpenAiApiBackend:
                 # Non-retryable (e.g. 4xx after raise_for_status).
                 log.error("openai_api_http_error", error=str(exc), body=_error_body(getattr(exc, "response", None)))
                 limited = response_schema is not None and _schema_limit_rejection(exc)
-                return ModelReply(error=SCHEMA_LIMIT_ERROR if limited else type(exc).__name__)
+                return ModelReply(error=SCHEMA_LIMIT_ERROR if limited else _http_error_name(exc))
 
         if data is None:
             log.error("openai_api_http_error", error=last_error or "retries_exhausted")
             return ModelReply(error=last_error or "retries_exhausted")
         try:
-            message = data["choices"][0]["message"]
+            choice = data["choices"][0]
+            message = choice["message"]
             text = json.dumps(message) if response_schema is not None and (transport or self._structured_transport) == "tool_call" else str(message["content"] or "")
         except (KeyError, IndexError, TypeError):
             log.warning("openai_api_unexpected_response", keys=list(data.keys()) if isinstance(data, dict) else None)
             return ModelReply(error="unexpected response")
         model = data.get("model") if isinstance(data, dict) else None
+        finish_reason = choice.get("finish_reason") if isinstance(choice, dict) else None
         return ModelReply(
             text=text,
             model=model if isinstance(model, str) else None,
             usage=_openai_usage(data),
-            finish_reason=data["choices"][0].get("finish_reason") if isinstance(data["choices"][0].get("finish_reason"), str) else None,
+            finish_reason=finish_reason if isinstance(finish_reason, str) else None,
         )
 
     async def chat_json(self, messages: list[dict[str, str]]) -> str:
@@ -631,8 +685,6 @@ class OpenAiApiBackend:
     async def chat_json_with_metadata(self, messages: list[dict[str, str]], *, response_schema: dict[str, Any] | None = None,
                                       max_context_bytes: int | None = None, context_phase: str = "discovery") -> DiscoveryChatReply:
         """Keep diagnostics tied to this request without changing string-only callers."""
-        from coordinare.services.environment_attempt import DiscoveryChatReply
-
         reply, text, error_code = await self._structured_chat(messages, response_schema, self._structured_transport,
                                                               max_context_bytes, context_phase)
         fallback = None
@@ -645,7 +697,8 @@ class OpenAiApiBackend:
             reply, text, error_code = await self._structured_chat(messages, response_schema, fallback,
                                                                   max_context_bytes, context_phase)
         return DiscoveryChatReply(text=text, usage=reply.usage, finish_reason=reply.finish_reason, error_code=error_code,
-            wire_text=reply.text if response_schema is not None else None, transport_fallback=fallback)
+            wire_text=reply.text if response_schema is not None else None, transport_fallback=fallback,
+            error=reply.error, max_tokens=capped(self._max_tokens))
 
     async def _structured_chat(self, messages: list[dict[str, str]], canonical_schema: dict[str, Any] | None, transport: str,
                                max_context_bytes: int | None, context_phase: str) -> tuple[ModelReply, str, str | None]:
@@ -681,6 +734,21 @@ class OpenAiApiBackend:
             except (ValueError, TypeError, RecursionError, KeyError):
                 text, error_code = "", "provider_response_invalid"
         return reply, text, error_code
+
+    async def chat_json_checked(self, messages: list[dict[str, str]]) -> str:
+        """JSON-mode chat for a caller that needs the whole reply, such as environment discovery (416).
+
+        Raises ``ModelOutputTruncatedError`` when the output budget cut the reply off, and
+        ``ModelRequestFailedError`` when the request returned no usable reply (an error, a
+        content filter, empty text), so none of them is read as malformed JSON.
+        """
+        reply = await self._reply(messages, json_mode=True, whole=True)
+        # A cut-off reply also carries an error (for its call record), so this check comes first.
+        if reply.finish_reason in TRUNCATED_FINISH_REASONS:
+            raise ModelOutputTruncatedError(self._max_tokens)
+        if reply.error is not None:
+            raise ModelRequestFailedError(reply.error, max_tokens=self._max_tokens)
+        return reply.text
 
     async def assess(self, card: dict[str, Any]) -> dict[str, Any]:
         prompt = _build_assess_prompt(card)
@@ -927,8 +995,6 @@ def build_conducting_backend(
     into each backend where the underlying API supports them; subprocess
     backends use ``executable`` overrides when provided.
     """
-    import os
-
     a = config.conducting
     match a.backend:
         case "anthropic_api":
@@ -989,8 +1055,6 @@ def build_model_endpoint_backend(
     Returns None when the name is absent from the catalogs — callers treat that
     as "no observer", never as a failure (425 fail-safe).
     """
-    import os
-
     if not name or config is None:
         return None
     me = config.resolve_model_endpoint(name)
@@ -1018,3 +1082,28 @@ def build_model_endpoint_backend(
         calls=calls,
         endpoint_name=name,
     )
+
+
+def discovery_chat(
+    cc: ConductingConfig, *, api_key: str | None, calls: ConductorCallLog | None = None,
+) -> Callable[..., Awaitable[DiscoveryChatReply]] | None:
+    """The JSON chat environment discovery and coverage review use, built from ``conducting`` (416).
+
+    Only the ``openai_api`` backend has the JSON-chat seam; any other backend gives None, which
+    holds discovery. The output budget is ``conducting.discovery_max_tokens`` when set, else one
+    sized for the largest reply discovery admits, never the short-prompt ``max_tokens``: a reply
+    cut off at that default was reported as malformed JSON. The other conducting prompts keep
+    ``max_tokens``. The reply carries its finish reason, so the phase corrects a cut-off reply.
+    """
+    if cc.backend != "openai_api":
+        return None
+    return OpenAiApiBackend(
+        api_key=api_key,
+        model=cc.model or "gpt-4o-mini",
+        max_tokens=cc.discovery_max_tokens or DISCOVERY_OUTPUT_TOKENS,
+        temperature=cc.temperature,
+        base_url=cc.base_url,
+        effort=cc.effort,
+        structured_transport=cc.structured_transport,
+        calls=calls,
+    ).chat_json_with_metadata

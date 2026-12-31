@@ -35,7 +35,8 @@ class RuntimeMonitor:
         finally:
             self.owner = None
         if self.failed:
-            raise ValueError('private runtime resource monitor failed')
+            message = 'private runtime resource monitor failed'
+            raise ValueError(message)
 
 
 def start_runtime_monitor(lease: RuntimeLease) -> RuntimeMonitor:

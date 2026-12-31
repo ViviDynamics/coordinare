@@ -64,7 +64,7 @@ function attentionCauseText(code) {
 
 function attentionDetail(text, unclaimed) {
   if (!unclaimed) return text;
-  var note = "not on any symphony's GitHub Project";
+  var note = "not a work item of any symphony";
   return text ? text + ' · ' + note : note;
 }
 
@@ -84,7 +84,7 @@ function attentionItems(s) {
       kind: 'question',
         key: 'question:' + (cardId || 'card') + ':' + String(obj.text || ''),
       card_id: cardId || null,
-      title: attentionCardLabel(obj.card_number, obj.card_title, 'Card'),
+      title: attentionCardLabel(obj.card_number, obj.card_title, 'Work item'),
       detail: attentionDetail(String(obj.text || ''), obj.unclaimed),
       unclaimed: !!obj.unclaimed,
       href: attentionExternalUrl(obj.issue_url) || attentionRunHref(stage) || '/',
@@ -103,7 +103,7 @@ function attentionItems(s) {
       kind: 'needs_human',
       key: 'needs_human:' + (cardId || 'card'),
       card_id: cardId || null,
-      title: attentionCardLabel(sess.issue_number, sess.card_title, 'Card'),
+      title: attentionCardLabel(sess.issue_number, sess.card_title, 'Work item'),
       detail: attentionDetail(attentionCauseText(sess.block_cause), sess.unclaimed),
       unclaimed: !!sess.unclaimed,
       href: attentionExternalUrl(sess.issue_url) || attentionRunHref(stage) || '/',
@@ -146,7 +146,7 @@ function attentionCountText(n) {
 function attentionSignature(items) {
   return (items || []).map(function(it) {
     var since = it.kind === 'subsystem_down' ? '' : (it.since || '');
-    // 139: an item's "not on any symphony's GitHub Project" label comes and goes with the scope.
+    // 139: an item's "not a work item of any symphony" label comes and goes with the scope.
     return it.kind + '|' + it.key + '|' + since + (it.unclaimed ? '|unclaimed' : '');
   }).sort().join('\n');
 }

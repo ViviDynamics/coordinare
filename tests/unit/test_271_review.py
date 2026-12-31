@@ -189,14 +189,15 @@ async def test_stats_failure_after_commit_never_retries_insert(tmp_path: Path) -
 
 
 def legacy_database(path: Path, count: int) -> None:
+    # Migration fixtures must stay within retention so pruning measures duplicate cleanup.
+    timestamp = datetime.now(UTC).isoformat()
     with sqlite3.connect(path) as db:
         create_schema(db)
         db.execute("DROP INDEX events_performer_seq")
         db.execute("PRAGMA user_version=2")
         db.executemany(
             "INSERT INTO events (ts,source,run_id,data) VALUES (?,?,?,?)",
-            # Exercise duplicate migration independently of retention expiry.
-            [(datetime.now(UTC).isoformat(), "performer", "run", '{"transcript_seq":1}')] * count,
+            [(timestamp, "performer", "run", '{"transcript_seq":1}')] * count,
         )
 
 

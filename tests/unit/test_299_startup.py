@@ -302,18 +302,24 @@ async def test_event_store_shutdown_is_bounded(monkeypatch) -> None:
     monkeypatch.setattr(app_main, "EventStore", MagicMock(return_value=store))
     monkeypatch.setattr(app_main, "_run_with_events", AsyncMock())
     monkeypatch.setattr(app_main, "load_unexpanded_config", MagicMock(return_value={}))
-    monkeypatch.setattr(app_main, "EVENT_STORE_SHUTDOWN_SECONDS", 0.01, raising=False)
-    task = asyncio.create_task(app_main._run(config))
-    try:
-        await asyncio.wait_for(entered.wait(), WAIT_SECONDS)
-        # Bound shutdown itself; cold startup work is not part of this limit.
-        await asyncio.wait_for(task, 0.1)
-        await asyncio.wait_for(cancelled.wait(), WAIT_SECONDS)
-    finally:
-        for owned in [task, *close_tasks]:
-            if not owned.done():
-                owned.cancel()
-        await asyncio.gather(task, *close_tasks, return_exceptions=True)
+    monkeypatch.setattr(app_main, "validate_start_time", lambda *args, **kwargs: None)
+    monkeypatch.setattr(app_main, "EVENT_STORE_SHUTDOWN_SECONDS", 0.01)
+    # 427: time the close itself, not startup, so a slow coverage-traced runner cannot fail it.
+    finish = app_main._finish_tasks
+    bounds: list[float] = []
+    elapsed: list[float] = []
+
+    async def timed_finish(tasks, *, within):
+        bounds.append(within)
+        started = asyncio.get_running_loop().time()
+        await finish(tasks, within=within)
+        elapsed.append(asyncio.get_running_loop().time() - started)
+
+    monkeypatch.setattr(app_main, "_finish_tasks", timed_finish)
+    await asyncio.wait_for(app_main._run(config), WAIT_SECONDS)
+    await asyncio.wait_for(cancelled.wait(), WAIT_SECONDS)
+    assert bounds == [0.01]
+    assert elapsed[0] < 0.5
 
 
 @pytest.mark.asyncio

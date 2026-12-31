@@ -82,7 +82,7 @@ def test_read_only_stats_fit_mobile_in_both_themes(
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     expect(content.locator('a[href="/cards/alpha/card"]').first).to_be_visible()
     expect(content.locator('a[href="/runs/alpha/card/run"]')).to_be_visible()
-    expect(content.locator('a[href="/history?h.symphony=alpha"]')).to_be_visible()
+    expect(content.locator('a[href="/activity/history?h.symphony=alpha"]')).to_be_visible()
     page.locator("#sym-stats-window").select_option("24h")
     expect(content.locator('[title*="Window: 24h"]').first).to_be_visible()
 
@@ -98,7 +98,7 @@ def test_list_and_detail_headlines_agree_and_now_matches_board(
     row.locator('a[href="/symphonies/alpha"]').click()
     content = page.locator(CONTENT)
     expect(content).to_contain_text("Throughput", timeout=_WAIT_LIVE)
-    expect(content.locator('.sym-stat').filter(has_text="Cards completed").locator("strong")).to_have_text("1")
+    expect(content.locator('.sym-stat').filter(has_text="Work items completed").locator("strong")).to_have_text("1")
     expect(content.locator('.sym-stat').filter(has_text="Cost").first.locator("strong")).to_have_text(spend)
     expect(content.locator('.sym-stat').filter(has_text="To Do").locator("strong")).to_have_text("1")
 
@@ -117,4 +117,4 @@ def test_partial_usage_and_disabled_state_are_explained(
     content = page.locator(CONTENT)
     expect(content).to_contain_text("Disabled", timeout=_WAIT_LIVE)
     expect(content.locator('.sym-stat').filter(has_text="Tokens").locator("strong")).to_have_text("partial")
-    expect(content.locator('.sym-stat').filter(has_text="Board check success rate").locator("strong")).to_have_text("Not recorded")
+    expect(content.locator('.sym-stat').filter(has_text="Check success rate").locator("strong")).to_have_text("Not recorded")

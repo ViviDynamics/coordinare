@@ -11,7 +11,9 @@ from coordinare_service_inference.environment.findings import (
     FindingProposal,
     FindingRecord,
     FindingReview,
+    finding_summary,
 )
+from coordinare_service_inference.environment.models import CoverageAssessment
 from pydantic import ValidationError
 
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
@@ -320,9 +322,6 @@ def apply_evidence_review(ledger: FindingLedger, *, subject: ReviewSubject, prop
 
 def coverage_summary(value: object) -> dict[str, object] | None:
     """Public projections must never expose raw findings, inputs or model prose."""
-    from coordinare_service_inference.environment.findings import finding_summary
-    from coordinare_service_inference.environment.models import CoverageAssessment
-
     try:
         assessment = CoverageAssessment.model_validate(value)
     except (ValueError, TypeError):

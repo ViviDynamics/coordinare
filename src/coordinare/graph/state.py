@@ -480,8 +480,8 @@ class CoordinareState(TypedDict, total=False):
     todo_capacity: dict[str, int] | None
     # 055: Issue comment idempotency fields.
     pipeline_admitted: bool
-    last_issue_comment_id: int | None
-    processed_issue_comment_ids: set[int]
+    last_issue_comment_id: int | str | None  # 398: the provider's opaque comment id
+    processed_issue_comment_ids: set[int | str]
     # 056: Containerized performer endpoint registry — id → PerformerEndpointState.
     # Typed as Any because LangGraph's get_type_hints() resolves annotations at
     # runtime; a TYPE_CHECKING import would NameError. Reset on coordinare restart.
@@ -517,12 +517,16 @@ class CoordinareState(TypedDict, total=False):
     snapshot_save_fn: Any
     # Performer service registry, keyed by performer id — same reason as above.
     performer_services_by_id: dict[str, Any]
+    # 402: GitHub services by lower-case owner, read by stage providers for PR heads.
+    stage_provider_github: dict[str, Any]
     # 141: AttemptLog singleton.  Typed Any so LangGraph's runtime annotation
     # resolver never imports attempt_log at graph-build time.
     attempt_log: Any
     # 147: the card lifecycle log behind the pipeline timeline (services/card_lifecycle).
     # Typed Any for the same reason as attempt_log; it is persisted with the snapshot.
     card_lifecycle: Any
+    # 365: each symphony's durable work item provider state, persisted with the snapshot.
+    work_item_provider_state: dict[str, dict[str, Any]]
     # 129: the run-transcript collector (None when transcripts are not wired).
     transcript_collector: Any
     # 131: the conductor's own model calls, transcribed through this log.

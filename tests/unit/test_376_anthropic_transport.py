@@ -135,10 +135,11 @@ def test_default_route_is_built_exactly_as_before() -> None:
     profile = Profile(model='gateway/fixture', base_url='https://gateway.example/v1', api_key_env='FIXTURE_GATEWAY_KEY',
                       max_tokens=32768, effort='low', request_timeout=900)
     assert profile.native_provider == 'openai'
-    # The construction the harness used before --native-provider existed, field for field.
+    # The construction the harness used before --native-provider existed, plus the discovery budget the native
+    # route now reads its output limit from.
     assert native_conducting(profile) == ConductingConfig(backend='openai_api', model='gateway/fixture',
-        base_url='https://gateway.example/v1', api_key_env='FIXTURE_GATEWAY_KEY', max_tokens=32768, effort='low',
-        request_timeout=900)
+        base_url='https://gateway.example/v1', api_key_env='FIXTURE_GATEWAY_KEY', max_tokens=32768,
+        discovery_max_tokens=32768, effort='low', request_timeout=900)
     bound = _bind(profile)
     assert (bound.provider, bound.base_url, bound.effort, bound.structured_transport) == (
         'openai', 'https://gateway.example/v1', 'low', 'json_schema')

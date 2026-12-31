@@ -1,6 +1,7 @@
 """Trusted environment attempt failures, shared resource budgets and safe diagnostics."""
 from __future__ import annotations
 
+import re
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -8,7 +9,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from coordinare_service_inference.environment.findings import finding_summary
 
-from coordinare.services.model_output_cap import REPETITION_FINISH
+from coordinare.services.conductor_calls import TRUNCATED_FINISH_REASONS
+from coordinare.services.model_output_cap import REPETITION_FINISH, phase_output_cap
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterable, Mapping
@@ -97,6 +99,38 @@ class DiscoveryChatReply:
     error_code: str | None = None
     wire_text: str | None = None
     transport_fallback: str | None = None
+    # Why the request returned no usable reply (a bounded name such as http_400 or ReadTimeout) and the output budget
+    # it asked for, so a refused budget is reported as one (416).
+    error: str | None = None
+    max_tokens: int | None = None
+
+
+_ERROR_NAME = re.compile(r'[A-Za-z0-9_]{1,64}')
+
+
+def truncation_message(name: str, max_tokens: int) -> str:
+    """A reply the output budget cut off is reported as that, never as malformed JSON (416).
+
+    A phase with an output cap of its own was cut off there, so the configured budget is not the one to raise.
+    """
+    message = f"{name} output was truncated at {max_tokens} tokens"
+    if phase_output_cap(name) == max_tokens:
+        return message + ", the output cap of that phase"
+    return message + "; raise conducting.discovery_max_tokens if the model allows more"
+
+
+def request_failure_detail(error: str | None, max_tokens: int | None) -> str:
+    """What to add to a failed request's message: its bounded name and, for a refused request, the budget (416).
+
+    Only a name made of letters, digits and underscores is repeated, so no provider text reaches the message.
+    """
+    if error is None or _ERROR_NAME.fullmatch(error) is None:
+        return ""
+    detail = f": {error}"
+    if error == "http_400" and max_tokens is not None:
+        detail += (f"; a model whose output cap or context window is below the {max_tokens}-token "
+                   "budget refuses it, so set conducting.discovery_max_tokens within them")
+    return detail
 
 
 def failure_detail(exc: BaseException) -> str:
@@ -386,7 +420,11 @@ class AttemptBudget:
             raise EnvironmentDiscoveryError(message, code="model_reply_invalid")
         self.transport_fallbacks += reply.transport_fallback is not None
         if reply.error_code is not None:
-            message = "environment model provider rejected or failed the request"
+            message = ("environment model provider rejected or failed the request"
+                       + request_failure_detail(reply.error, reply.max_tokens))
+            if reply.finish_reason in TRUNCATED_FINISH_REASONS and reply.max_tokens is not None:
+                # A cut-off reply cannot be decoded either, and is reported as cut off (416).
+                message = truncation_message(phase or "discovery", reply.max_tokens)
             raise EnvironmentDiscoveryError(message, code="provider_request_failed")
         self.metadata_available |= reply.usage is not None or reply.finish_reason is not None
         for key, value in (reply.usage or {}).items():

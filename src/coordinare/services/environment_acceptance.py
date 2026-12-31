@@ -5,6 +5,7 @@ import json
 import re
 from typing import TYPE_CHECKING, Any, Literal
 
+from coordinare_service_inference.environment.execution_source import ExecutionSourceIdentity
 from coordinare_service_inference.environment.models import (
     CoverageAssessment,
     EnvironmentManifest,
@@ -168,8 +169,6 @@ def _bound_execution_report(text: str, cache: EnvCacheState, *, publish: bool,
     if target.digest() != manifest.capabilities_digest or report.platform != target.platform:
         message = 'required execution runtime target differs from accepted capabilities'
         raise ValueError(message)
-    from coordinare_service_inference.environment.execution_source import ExecutionSourceIdentity
-
     try:
         source = ExecutionSourceIdentity.model_validate(cache.environment_execution_source)
     except ValueError as exc:
@@ -187,7 +186,8 @@ def _bound_execution_report(text: str, cache: EnvCacheState, *, publish: bool,
 
     if failed_installer:
         if not any(result.required and (result.status == 'fail' or stopped_at_limit(result)) for result in report.results):
-            raise ValueError('failed installer evidence requires an actual required failure')
+            message = 'failed installer evidence requires an actual required failure'
+            raise ValueError(message)
         validate_failed_installer_runtime(report, manifest, cache)
     else:
         validate_runtime_evidence(report, manifest, cache, phase=runtime_phase)

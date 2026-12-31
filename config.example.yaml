@@ -166,17 +166,19 @@ agent_executable: "bin/run-performer"  # portable wrapper (sources .env, runs vi
 #     #                                  # codex and claude backends only. Run one
 #     #                                  # endpoint with this on and an otherwise-identical
 #     #                                  # peer with it off to A/B token savings.
-#     # egress_allowlist:                # opt-in egress baseline (default: unrestricted).
-#     #   - api.github.com               # When set, coordinare adds --cap-add=NET_ADMIN and
-#     #   - objects.githubusercontent.com # the container resolves each host at startup (v4
-#     #   - codeload.github.com          # AND v6), then sets `iptables -P OUTPUT DROP` plus
-#     #                                  # the same on ip6tables, with exceptions for
-#     #                                  # loopback / ESTABLISHED / DNS / resolved IPs.
-#     #                                  # NOT a compliance boundary: cloud IPs churn, DNS
-#     #                                  # tunnels remain open, and other consumers of an
-#     #                                  # allowed IP are reachable. For durable enforcement
-#     #                                  # put a proxy (squid/envoy) in front of the
-#     #                                  # container instead.
+#     # egress_allowlist:                # opt-in (default: unrestricted). 449: each
+#     #   - api.github.com               # performer runs on an internal Docker network
+#     #   - github.com                   # whose only exit is an allowlisting proxy
+#     #   - codeload.github.com          # container, which also publishes its port. Code
+#     #   - objects.githubusercontent.com # in the performer cannot change it, and it gets
+#     #   - llm                          # no NET_ADMIN. List the model gateway's host and
+#     #                                  # every registry and CDN the jobs use. Tools that
+#     #                                  # ignore HTTP(S)_PROXY (git over SSH, Java) fail
+#     #                                  # closed. See docs/egress-allowlist.md.
+#     # egress_mode: proxy               # 449: `iptables` restores the old in-container
+#     #                                  # rules with NET_ADMIN, which code in the
+#     #                                  # container can undo (advisory only), for jobs
+#     #                                  # that need raw TCP to an allowlisted host.
 
 #   # -------------------------------------------------------------------------
 #   # Claude Code — uses ANTHROPIC_API_KEY forwarded from coordinare environment.
@@ -282,7 +284,7 @@ agent_executable: "bin/run-performer"  # portable wrapper (sources .env, runs vi
 
 # --- Reviewers ---
 
-human_reviewers:                    # Required. GitHub logins who can approve PRs.
+human_reviewers:                    # Required. GitHub logins whose approval merges a PR. Other approvals are named on the card but never merge.
   - "your-github-login"
 
 # Bot reviewers whose comments trigger the performer lifecycle (same as human reviews).
@@ -314,7 +316,9 @@ human_reviewers:                    # Required. GitHub logins who can approve PR
 #   advocate    — answers inbound GitHub issues from external users (separate from lifecycle)
 #   curator     — proposes ready issues to the board backlog (separate from lifecycle)
 #
-# Available backends: codex | claude_code | opencode | opencode_compat | junie | hermes
+# Available backends: codex | claude_code | opencode | opencode_compat | junie | hermes | nare
+#   nare             : the default; nare agent harness, in every performer image; anthropic rail by default, the
+#                      role's endpoint kind picks openai or a self-hosted gateway instead
 #   codex            — OpenAI Codex CLI; needs OPENAI_API_KEY in coordinare environment
 #   claude_code      — Anthropic Claude Code CLI; needs ANTHROPIC_API_KEY in coordinare environment
 #   opencode         — OpenCode CLI; reads API keys from ~/.opencode/config.json in the container
@@ -351,9 +355,67 @@ modes:
   - {name: single-gpt54-mini, strategy: single, tool: gpt54-mini}
   - {name: single-gpt55,      strategy: single, tool: gpt55}
 
+# --- 402: stage providers (optional) ---
+# An outside service can fill a lifecycle stage instead of a performer. Declare it here
+# and opt a role in with `performers.<role>.provider`. Nothing changes until a role names
+# one. Scrutare can fill the reviewer role: coordinare submits each pull request head to
+# Scrutare's performer API, polls the job, and uses Scrutare's verdict as the reviewing
+# stage's verdict. Scrutare runs its own harness, so the reviewer's backend, mode and
+# workflow have no effect while it is opted in. See docs/stage-providers.md.
+#
+# stage_providers:
+#   scrutare:
+#     kind: scrutare
+#     url: http://scrutare:8080   # the cluster Service, not the webhook route
+#     token_env: SCRUTARE_API_TOKEN       # NAME of the env var holding the performer API token
+#     installation: 12345678              # the GitHub App installation id for the repositories
+#     review_login: "vivi-scrutare[bot]"  # the login its reviews are posted under
+#     # request_timeout_seconds: 30
+#   # 404: QAre for the QA stage. Each run is a stage job (423): the pinned QAre CLI runs in an
+#   # ephemeral performer container (qare plan, then qare run with posting off), never on
+#   # coordinare's host, and coordinare posts the evidence itself.
+#   qare:
+#     kind: qare
+#     version: "2026.11.45"               # the exact release `qare --version` must print
+#     # command: ["qare"]                 # how to start it in the performer, as an argument list
+#     # image: ghcr.io/vividynamics/coordinare-performer-full:<tag>  # default: the qa performer's image
+#     # sandbox: sysbox                   # 435: each run gets its own Docker engine, for profiles that
+#     #                                   # start the app (app.boot, by compose file or by command: QAre
+#     #                                   # starts both with docker compose). Without it only `target`
+#     #                                   # profiles run (465; doctor warns). Off by default. Needs Sysbox
+#     #                                   # on a Linux Docker host (doctor checks `docker info`), an image
+#     #                                   # built from agent/performer/Dockerfile.sandbox. With the qa
+#     #                                   # endpoint's egress_allowlist, each run goes out only through
+#     #                                   # an allowlisting proxy outside its container (447). Never
+#     #                                   # privileged, never the host's Docker socket. See
+#     #                                   # docs/stage-providers.md.
+#     # profile: .qa                      # the QA profile's directory in each repository
+#     # work_dir: /var/lib/coordinare/qare   # default: beside state_file_path
+#     # env_passthrough: [OPENAI_API_KEY] # NAMES of variables QAre's nare may read
+#     # timeout_seconds: 3600
+#     # retain_days: 14                 # finished runs' evidence and logs; checkouts stay in the performer
+#
+# 403: Progettare can fill the architect role. Coordinare runs its released CLI at the
+# pinned version in an ephemeral performer container (a stage job, 423), one run per
+# request, never on the coordinare host, and turns the run's briefs
+# into the blueprint the implementer, QA and documenter read. GitHub issues only until
+# ViviDynamics/progettare#68. Progettare pins its own harness and models
+# (progettare.yaml), so the architect's backend, mode and workflow have no effect.
+#
+#   progettare:
+#     kind: progettare
+#     version: "2026.11.2"                # `progettare --version` must print exactly this
+#     runs_dir: /var/lib/coordinare/progettare-runs   # durable across coordinare restarts
+#     gh_token_env: GITHUB_TOKEN          # NAME of the env var with a token that reads issues and clones
+#     pass_env: [OPENAI_API_KEY]          # NAMES of the model credentials progettare.yaml needs
+#     # command: progettare               # a name on the performer's PATH or an absolute path
+#     # image: ghcr.io/vividynamics/coordinare-performer-full:<tag>  # default: the architect performer's image
+#     # config_path: /etc/coordinare/progettare.yaml   # default: the repository's own progettare.yaml
+#     # timeout_seconds: 3600
+
 performers:
   default:
-    backend: codex                  # inherited by all roles below unless overridden
+    backend: nare                   # inherited by all roles below unless overridden (the default)
     mode: single-gpt54              # 080: model selection via a mode reference
     effort: medium                  # "low" | "medium" | "high"
     temperature: 0.2                # 0.0–1.0
@@ -386,6 +448,9 @@ performers:
     # no plan.md/tasks.md is written. Default off: remove the line to restore
     # the prose path exactly. See specs/165-architect-blueprint-workflow/quickstart.md.
     # workflow: architect
+    # 403: let Progettare plan instead of a performer (declare it in stage_providers above).
+    # Opt in per symphony instead with symphonies[].overrides.performers.
+    # provider: progettare
     # workflow_env:
     #   ARCHITECT_SURVEY_MAX_COMMANDS: 12       # read-only commands the survey may run
     #   ARCHITECT_SURVEY_MAX_OUTPUT_CHARS: 4000 # per-command output cap
@@ -419,6 +484,9 @@ performers:
   reviewer:
     effort: high
     temperature: 0.0
+    # 402: let Scrutare review instead of a performer (declare it in stage_providers above).
+    # Opt in per symphony instead with symphonies[].overrides.performers.
+    # provider: scrutare
     # 169: run the review as a workflow: the injected diff parsed into changed
     # files, a read-only survey under the spec-165 allow-list, one schema-guarded
     # findings call, a gate that drops findings whose anchor does not verify
@@ -468,6 +536,9 @@ performers:
     # the line to restore the single-prompt path exactly. See
     # specs/164-qa-role-workflow/quickstart.md.
     # workflow: qa
+    # 404: let QAre run QA instead of a performer (declare it in stage_providers above).
+    # Opt in per symphony instead with symphonies[].overrides.performers.
+    # provider: qare
     # How the app under test boots. Layered over the env cache's activation env
     # (PORT, toolchain PATH, POSTGRESQL_*/REDIS_*); these values win. Needed
     # whenever infer_app_start_command cannot recognise the project (it knows
@@ -706,7 +777,10 @@ performers:
 # issue. Usually set per symphony.
 # include_unassigned: false
 
-# Priority-aware card selection from the TODO column.
+# Priority-aware card selection from the TODO column. On GitHub Projects the
+# field is a single-select field, named exactly as on the project, read from
+# each item's first 20 field values (when items have more, coordinare logs
+# poll_board.field_values_truncated, and a priority past them reads as unset).
 # priority:
 #   field_name: "Priority"          # name of the GitHub Project V2 custom field
 #   priority_order: ["P0", "P1", "P2", "P3"]  # highest-to-lowest priority values
@@ -855,6 +929,12 @@ requirement_change_policy: "warn"   # "ignore" | "warn" | "re-dispatch"
 # anthropic_api / claude_cli (extended thinking is not enabled here).
 # Defaults to "low" — the conducting brain runs short one-shot prompts where
 # extra reasoning budget is mostly waste.
+#
+# ``discovery_max_tokens:`` is the output budget of environment discovery and
+# review (openai_api only), whose one JSON reply can reach 256 KiB. It defaults
+# to 64000 tokens; ``max_tokens`` does not limit it. Set it lower for a model
+# whose output cap is below that (gpt-4o-mini: 16384), or whose context window
+# cannot hold discovery's reads plus the budget.
 conducting:
   backend: "anthropic_api"
   model: "claude-sonnet-4-20250514"
@@ -1169,6 +1249,13 @@ symphonies:
     #                                             # must match a performer_endpoints id above
     # env_spec_files: [README.md]     # files whose SHA change triggers a fresh bootstrap;
     #                                 # defaults to [README.md]; relative to repo root
+    # work_items:                     # where this symphony's work items come from
+    #   provider: github_projects     # default, and the only provider today
+    #   archive_done_after_days: 14   # default 14. The GitHub project archives a work item
+    #                                 # once it has been in Done this many days (GitHub's own
+    #                                 # time for the status change) and its issue is closed.
+    #                                 # Only items this coordinare owns. 0 turns archiving off;
+    #                                 # range 0-3650. Archived items can be restored on GitHub.
     # overrides:
     #   max_concurrent_cards: 2       # range 1–20
     #   max_cards_in_review: 3        # range 1-50, null for no cap

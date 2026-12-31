@@ -18,7 +18,7 @@ env var at container start (`get_backend(name)` in `agent/performer/src/performe
 | `pi` | one-shot CLI (JSON lines) | OpenAI | |
 | `hermes` | one-shot CLI | OpenAI | used for `tech_writer` (documenting); strict JSON parser |
 | `openclaw` | one-shot CLI (embedded agent) | OpenAI | |
-| `driver` (planned) | one-shot CLI (JSONL, versioned contract) | Anthropic / OpenAI | internal harness; integration contract in `specs/515-driver-integration-contract/contracts/coordinare-driver-contract.md` |
+| `nare` | one-shot CLI (JSONL, machine contract 4) | Anthropic / OpenAI / Bedrock | Vivi Dynamics harness, baked into the performer base image at a pinned release; enforces `max_tool_calls` itself; contract notes in `specs/515-driver-integration-contract/contracts/coordinare-driver-contract.md` |
 
 **Why multiple harnesses?** Different harnesses have different strengths, tool-calling styles,
 and failure modes. Coordinare assigns harnesses **per role** so each stage uses the one that
@@ -388,7 +388,11 @@ the spec-022 shape, so coordinare's routing to implementer or architect is
 unchanged) or `env_blocked`. Since 107, all scans run inside the performer.
 Prose security jobs run semgrep and bandit before starting the backend and
 return a versioned `report.security_floor`; coordinare holds missing or invalid
-scan evidence closed. A configured security workflow supplies its own scan
+scan evidence closed. semgrep scans every changed file; bandit scans only the
+Python ones (a `.py`, `.pyi` or `.pyw` suffix, or a file with no suffix that has
+a python shebang or parses as Python), and does not run when there are none, so a
+doc or config change beside the code cannot hold the floor. A Python file bandit cannot parse still fails
+the floor, and so does a missing bandit. A configured security workflow supplies its own scan
 record instead. Coordinare lifts the blocking
 implementer-routed findings into the same `review_findings` carrier the
 reviewer uses, so the spec-167 repair lane fixes them.

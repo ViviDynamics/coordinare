@@ -151,10 +151,26 @@ query PollBoard($projectId: ID!, $after: String) {
         }
         nodes {
           id
-          fieldValues(first: 8) {
+          # 437: only the Status value decides the column, so read as many values as
+          # initialize reads fields, and Status is not cut off the page.
+          fieldValues(first: 20) {
+            # 441: whether a value was left off the page (warned about once per item).
+            pageInfo {
+              hasNextPage
+            }
             nodes {
               ... on ProjectV2ItemFieldSingleSelectValue {
                 name
+                # 365: when the value was last set, so a Done item's time in Done is GitHub's own,
+                # and which field it belongs to, so only the Status field's time is used.
+                updatedAt
+                field {
+                  ... on ProjectV2SingleSelectField {
+                    id
+                    # 441: the field's name, so the priority sort finds its value.
+                    name
+                  }
+                }
               }
             }
           }
@@ -162,6 +178,8 @@ query PollBoard($projectId: ID!, $after: String) {
             ... on Issue {
               id
               number
+              # 365: an item is archived only once its issue is closed.
+              state
               title
               body
               url
@@ -265,6 +283,74 @@ query GetIssueDetails($issueId: ID!) {
 }
 """
 
+def _is_field(field_value: dict[str, Any], field_id: str) -> bool:
+    """365: whether a project field value belongs to the field *field_id*."""
+    field = field_value.get("field")
+    return bool(field_id) and isinstance(field, dict) and field.get("id") == field_id
+
+
+def _status_column(field_values: object, status_field_id: str) -> tuple[str, str]:
+    """437: an item's column and when GitHub set it, read from the Status field only.
+
+    Every single-select field on the item is listed, and another field (a review state, a
+    release phase) can have an option named like a column. A value that names another field
+    never decides the column. The Status value decides it alone, even when its option maps to
+    no column. A value that names no field at all (no field id) keeps the old reading, last
+    match wins, and carries no time; GitHub always names the field, since the query asks.
+    Without a known Status field id (never after initialize) every value counts that way.
+    """
+    unnamed = ""
+    if not isinstance(field_values, list):
+        return "", ""
+    for field_value in field_values:
+        if not isinstance(field_value, dict):
+            continue
+        mapped = BOARD_COLUMN_TO_STATUS.get(str(field_value.get("name", "")).strip().lower(), "")
+        if _is_field(field_value, status_field_id):
+            updated = field_value.get("updatedAt")
+            return mapped, updated if mapped and isinstance(updated, str) else ""
+        field = field_value.get("field")
+        names_a_field = bool(status_field_id) and isinstance(field, dict) and bool(field.get("id"))
+        if mapped and not names_a_field:
+            unnamed = mapped
+    return unnamed, ""
+
+
+def _single_select_values(field_values: object) -> dict[str, str]:
+    """441: an item's single-select values, field name -> option name.
+
+    What ``WorkItem.fields`` carries for a GitHub Projects item, so the priority sort
+    (025) reads the field ``priority.field_name`` names. A value that names no field
+    (older fixtures and stubs) or has no option name is left out, as is anything that is
+    not a single-select value: the query has no fragment for other value types, so they
+    come back as empty objects.
+    """
+    values: dict[str, str] = {}
+    if not isinstance(field_values, list):
+        return values
+    for field_value in field_values:
+        if not isinstance(field_value, dict):
+            continue
+        field = field_value.get("field")
+        field_name = field.get("name") if isinstance(field, dict) else None
+        option = field_value.get("name")
+        if isinstance(field_name, str) and field_name and isinstance(option, str) and option:
+            values[field_name] = option
+    return values
+
+
+# 365: archive a project item. Archived items leave the board's item list, and can be
+# restored from the project's archive on GitHub.
+ARCHIVE_PROJECT_ITEM_MUTATION = """
+mutation ArchiveProjectItem($projectId: ID!, $itemId: ID!) {
+  archiveProjectV2Item(input: {projectId: $projectId, itemId: $itemId}) {
+    item {
+      id
+    }
+  }
+}
+"""
+
 MOVE_CARD_MUTATION = """
 mutation MoveCard($projectId: ID!, $itemId: ID!, $fieldId: ID!, $optionId: String!) {
   updateProjectV2ItemFieldValue(
@@ -317,6 +403,8 @@ query GetPRReviews($prId: ID!) {
         }
       }
       headRefOid
+      baseRefOid
+      baseRefName
       reviewDecision
       mergeable
       mergeStateStatus
@@ -787,6 +875,8 @@ class GitHubService(CardIdentityMap):
         # 142: coordinare's own logins, resolved on first use and then kept. None until resolved.
         self._self_logins: frozenset[str] | None = None
         self._self_login_warned: bool = False
+        # 441: the items last warned about for field values past the page read.
+        self._field_values_truncated: frozenset[str] = frozenset()
 
         self._client: Client | None = None
         self._last_token: str | None = None
@@ -1200,6 +1290,16 @@ class GitHubService(CardIdentityMap):
         # with priority OPEN → MERGED → CLOSED so a card with an in-flight PR
         # surfaces the live PR rather than a stale closed one.
         pr_urls: dict[str, str] = {}
+        status_field_id = str((self.field_cache or {}).get("status_field_id", "")) if isinstance(
+            self.field_cache, dict) else ""
+        # 365: item ID -> when GitHub last set its status (ISO 8601), where GitHub says,
+        # and item ID -> its issue's state (OPEN or CLOSED).
+        status_updated_at: dict[str, str] = {}
+        issue_states: dict[str, str] = {}
+        # 441: item ID -> its single-select values by field name, for WorkItem.fields,
+        # and the items with more field values than the page holds.
+        item_field_values: dict[str, dict[str, str]] = {}
+        field_values_truncated: list[str] = []
 
         for item in items:
             if not isinstance(item, dict):
@@ -1208,16 +1308,17 @@ class GitHubService(CardIdentityMap):
             if not item_id:
                 continue
 
-            status_name = ""  # unknown until we read the field
-            field_values = item.get("fieldValues", {}).get("nodes", [])
-            if isinstance(field_values, list):
-                for field_value in field_values:
-                    if not isinstance(field_value, dict):
-                        continue
-                    raw_name = str(field_value.get("name", "")).strip().lower()
-                    mapped = BOARD_COLUMN_TO_STATUS.get(raw_name)
-                    if mapped:
-                        status_name = mapped
+            field_page = item.get("fieldValues", {})
+            field_values = field_page.get("nodes", [])
+            status_name, status_set_at = _status_column(field_values, status_field_id)
+            if status_name and status_set_at:
+                status_updated_at[item_id] = status_set_at
+            single_select = _single_select_values(field_values)
+            if single_select:
+                item_field_values[item_id] = single_select
+            page_info = field_page.get("pageInfo") if isinstance(field_page, dict) else None
+            if isinstance(page_info, dict) and page_info.get("hasNextPage"):
+                field_values_truncated.append(item_id)
 
             item_assignees[item_id] = []  # default empty; overwritten below if content has assignees
             content = item.get("content", {})
@@ -1226,6 +1327,9 @@ class GitHubService(CardIdentityMap):
                 descriptions[item_id] = str(content.get("body", ""))
                 number = content.get("number", 0)
                 issue_numbers[item_id] = int(number) if isinstance(number, int) else 0
+                issue_state = content.get("state")
+                if isinstance(issue_state, str) and issue_state:
+                    issue_states[item_id] = issue_state.upper()
                 content_node_id = str(content.get("id", "")).strip()
                 if content_node_id:
                     content_node_ids[item_id] = content_node_id
@@ -1304,6 +1408,8 @@ class GitHubService(CardIdentityMap):
         # contract without spending another request. Additive: the dict returned below
         # is unchanged, so no caller sees a difference.
         self._remember_issue_numbers(issue_numbers)
+        self._remember_content_ids(content_node_ids)
+        self._warn_field_values_truncated(field_values_truncated)
 
         return {
             "snapshot": snapshot,
@@ -1316,7 +1422,33 @@ class GitHubService(CardIdentityMap):
             "content_node_ids": content_node_ids,
             "pr_urls": pr_urls,
             "native_blockers": native_blockers,
+            "status_updated_at": status_updated_at,
+            "issue_states": issue_states,
+            "item_field_values": item_field_values,
         }
+
+    def _warn_field_values_truncated(self, item_ids: list[str]) -> None:
+        """441: say when some items have more field values than the listing reads.
+
+        The listing reads one page of values per item (437). A field past that page reads
+        as unset: a priority sorts the item with those that have none, and a Status value
+        leaves the item on no column. Reading more would cost every poll on every board
+        for a rare project, so the gap is named instead. One warning per poll at most, and
+        only when the set of such items changed since the last one, so a steady board
+        logs it once. Only the current set is kept.
+        """
+        current = frozenset(item_ids)
+        if current == getattr(self, "_field_values_truncated", frozenset()):
+            return
+        self._field_values_truncated = current
+        if not current:
+            return
+        logger.warning(
+            "poll_board.field_values_truncated",
+            items=len(current),
+            item_ids=sorted(current)[:10],
+            effect="a field past the values read, such as a priority or Status, reads as unset",
+        )
 
     async def get_issue_details(self, issue_id: str) -> dict[str, Any]:
         result = await self._guarded_execute(GET_ISSUE_DETAILS_QUERY, {"issueId": issue_id})
@@ -1481,6 +1613,10 @@ class GitHubService(CardIdentityMap):
                 next_url = response.links.get('next', {}).get('url')
                 params = {}
         return comments
+
+    def rest_api_base(self) -> str:
+        """404: the REST API base, for stage providers that call GitHub themselves."""
+        return self._rest_api_base()
 
     def _rest_api_base(self) -> str:
         """Derive the REST API base URL from the configured GraphQL endpoint.
@@ -1998,6 +2134,14 @@ class GitHubService(CardIdentityMap):
         except Exception as exc:
             logger.warning("workspace.stale_branch_delete_failed", branch=branch_name, error=str(exc))
 
+    async def archive_project_item(self, item_id: str) -> None:
+        """365: archive one item of this service's project. Raises when GitHub refuses."""
+        if not self.project_id:
+            await self.initialize()
+        await self._guarded_execute(
+            ARCHIVE_PROJECT_ITEM_MUTATION, {"projectId": self.project_id, "itemId": item_id},
+        )
+
     async def move_card(self, item_id: str, status: str) -> None:
         self._ensure_initialized()
         status_field_id = str(self.field_cache.get("status_field_id", ""))
@@ -2211,6 +2355,9 @@ class GitHubService(CardIdentityMap):
             "reviews": reviews,
             "review_threads": threads,
             "head_oid": str(node.get("headRefOid") or ""),
+            # 404: a QA stage provider compares the head with the base it merges into.
+            "base_oid": str(node.get("baseRefOid") or ""),
+            "base_ref": str(node.get("baseRefName") or ""),
             "review_decision": str(node.get("reviewDecision") or ""),
             "state": str(node.get("state") or ""),
             # 101: the closer names a daemon-authored PR that waits on a review it cannot give.

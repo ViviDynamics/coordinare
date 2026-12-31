@@ -49,7 +49,7 @@ globalThis.history = { state: null, replaceState(state, title, url) {
   const address = new URL(url, "http://dashboard.test");
   Object.assign(globalThis.location, { pathname: address.pathname, search: address.search, hash: address.hash });
 } };
-globalThis.location = { pathname: "/history", search: "", hash: "" };
+globalThis.location = { pathname: "/activity/history", search: "", hash: "" };
 const stored = {};
 globalThis.window = { localStorage: { getItem: key => stored[key] || "",
   setItem(key, value) { stored[key] = value; } } };
@@ -274,11 +274,11 @@ location.search = "?h.symphony=" + encodeURIComponent(encodedName);
 check("legacy scope translation preserves encoded symphony names", currentSymphonyChoice(_lastState), encodedName);
 _lastState.symphonies.pop();
 
-location.pathname = "/logs";
+location.pathname = "/activity/logs";
 location.search = "?h.symphony=alpha";
 migrateHistorySymphony();
 check("other pages do not translate History bookmarks", location.search, "?h.symphony=alpha");
-location.pathname = "/history";
+location.pathname = "/activity/history";
 location.search = "";
 location.hash = "";
 
@@ -292,8 +292,8 @@ check("a complete listing gives no incomplete notice", historyPartialHtml({ part
 // --- final review: the server's messages, refresh, in-flight paging, every reason ----- //
 
 const badRequest = { innerHTML: "" };
-historyShow(badRequest, { status: 400, body: { error: "bad_request", detail: "the card filter is not a card address" } });
-has("a 400 shows the server's message", badRequest.innerHTML, "the card filter is not a card address");
+historyShow(badRequest, { status: 400, body: { error: "bad_request", detail: "the work item filter is not a work item address" } });
+has("a 400 shows the server's message", badRequest.innerHTML, "the work item filter is not a work item address");
 const notFound = { innerHTML: "" };
 historyShow(notFound, { status: 404, body: { error: "not_found", detail: "no symphony named x on this daemon" } });
 has("a 404 shows the server's message", notFound.innerHTML, "no symphony named x on this daemon");
@@ -325,8 +325,8 @@ check("only one request went out for two Older clicks", fetchedUrls.length, 1);
 has("the pager is disabled while a request is in flight", historyPagerHtml(true, true, true), 'data-history-action="older" disabled');
 
 const twoReasons = historyPartialHtml({ partial: true, partial_reasons: ["a", "b"],
-  partial_details: ["This listing is incomplete: not every card was checked.", "Second reason here."] });
-has("the first partial reason is shown", twoReasons, "not every card was checked");
+  partial_details: ["This listing is incomplete: not every work item was checked.", "Second reason here."] });
+has("the first partial reason is shown", twoReasons, "not every work item was checked");
 has("the second partial reason is shown too", twoReasons, "Second reason here.");
 
 // 233: the card cell links to the card page; a card id that is not a plausible name keeps the filter.
@@ -335,10 +335,10 @@ has("the card page link is marked for the in-app router", historyRunRowHtml(row(
 lacks("the card link no longer filters History", historyRunRowHtml(row()), "h.card=PVTI_1");
 has("an implausible card id keeps the History filter", historyRunRowHtml(row({ card: "a b" })), "h.card=a");
 const historyLink = historyRunRowHtml(row({ card: "a b", symphony: "beta-sym", attributed_symphony: "beta-sym" }));
-has("in-app History links select the header symphony", historyLink, '/history?symphony=beta-sym&amp;h.card=a%20b');
+has("in-app History links select the header symphony", historyLink, '/activity/history?symphony=beta-sym&amp;h.card=a%20b');
 lacks("in-app History links never use the legacy scope", historyLink, "h.symphony");
 has("a conductor History link uses its attributed symphony",
-  historyRunRowHtml(row({ symphony: "_conductor", attributed_symphony: "alpha" })), '/history?symphony=alpha&amp;h.card=PVTI_1');
+  historyRunRowHtml(row({ symphony: "_conductor", attributed_symphony: "alpha" })), '/activity/history?symphony=alpha&amp;h.card=PVTI_1');
 lacks("an implausible card id gets no card page link", historyRunRowHtml(row({ card: "a b" })), "/cards/");
 // 233: the unattributed folder is not a symphony's card page, so its card keeps the History filter.
 has("an unattributed row keeps the History filter", historyRunRowHtml(row({ symphony: "unattributed" })), "h.card=PVTI_1");

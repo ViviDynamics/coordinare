@@ -5,7 +5,11 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
-from coordinare.services.model_output_cap import CAPPED_EFFORTS, phase_output_cap
+from coordinare.services.model_output_cap import (
+    CAPPED_EFFORTS,
+    DISCOVERY_OUTPUT_TOKEN_CAP,
+    phase_output_cap,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -101,13 +105,21 @@ def resolve_conducting(config: ConductingConfig, *, environ: Mapping[str, str]) 
         message = 'The native Anthropic transport does not support temperature.'
         raise EnvironmentDiscoveryError(message, code='agent_parameters_unsupported')
     model = config.model or ('claude-sonnet-4-20250514' if anthropic else 'gpt-4o-mini')
+    # 416 on the native route: bootstrap is discovery, so it takes discovery's output budget and never the
+    # short-prompt max_tokens (4096 by default), which cut its answers off. conducting.discovery_max_tokens when the
+    # operator set it, else the discovery cap, within what the transport takes.
+    max_tokens = config.discovery_max_tokens or DISCOVERY_OUTPUT_TOKEN_CAP
     if anthropic:
         # nare's Anthropic rail refuses a larger max_tokens without streaming, and the request stages that check for
         # it refuse streaming; refused here, before any phase starts, instead of when the first phase builds it.
         from nare.transport.anthropic import nonstreaming_ceiling  # noqa: PLC0415, RUF100
 
-        if config.max_tokens > (ceiling := nonstreaming_ceiling(model)):
-            message = f'The native Anthropic transport takes at most {ceiling} max_tokens without streaming.'
+        ceiling = nonstreaming_ceiling(model)
+        if config.discovery_max_tokens is None:
+            max_tokens = min(max_tokens, ceiling)
+        elif max_tokens > ceiling:
+            message = (f'The native Anthropic transport takes at most {ceiling} discovery_max_tokens '
+                       'without streaming.')
             raise EnvironmentDiscoveryError(message, code='agent_parameters_unsupported')
     key = environ.get(config.api_key_env or ('ANTHROPIC_API_KEY' if anthropic else 'OPENAI_API_KEY'))
     if not key:
@@ -116,7 +128,7 @@ def resolve_conducting(config: ConductingConfig, *, environ: Mapping[str, str]) 
     return AgentModelConfig(
         provider='anthropic' if anthropic else 'openai',
         model=model,
-        max_tokens=config.max_tokens, temperature=config.temperature,
+        max_tokens=max_tokens, temperature=config.temperature,
         # ConductingConfig explicitly documents effort as a no-op on anthropic_api.
         effort=None if anthropic else config.effort,
         base_url=config.base_url,

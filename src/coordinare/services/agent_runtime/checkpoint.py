@@ -142,7 +142,7 @@ class CheckpointStore:
                 stream.write(content)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, self.root / key)
+            Path(temporary).replace(self.root / key)
             directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
             try:
                 os.fsync(directory)

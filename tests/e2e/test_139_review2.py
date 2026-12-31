@@ -38,7 +38,7 @@ def test_a_quiet_tick_under_a_selected_symphony_shows_only_its_own_tiles(
     expect(page.locator("#symphony-select")).to_have_value("beta-sym", timeout=_WAIT_LIVE)
     page.wait_for_timeout(7000)  # the quiet tick runs every 5 seconds; wait past one
 
-    expect(page.locator("#active-performer-tiles .ap-pill-card[title='Card PVTI_A1']")).to_have_count(0)
+    expect(page.locator("#active-performer-tiles .ap-pill-card[title='Work item PVTI_A1']")).to_have_count(0)
 
 
 # --- item 2: the history page never shows the snapshot's checks (#150 lists runs from the server) ---- #
@@ -48,7 +48,7 @@ def test_a_quiet_tick_under_a_selected_symphony_shows_only_its_own_tiles(
 def test_the_history_page_does_not_show_the_dashboards_checks_under_any_symphony(
     page: Page, live_server_url: str, store: DashboardStore,
 ) -> None:
-    _connected(page, live_server_url + "/history?symphony=beta-sym")
+    _connected(page, live_server_url + "/activity/history?symphony=beta-sym")
     checks = [{"phase": "merging", "outcome": "success", "timestamp": "2026-10-14T06:00:00+00:00",
                "duration_seconds": 2.0}]
     store.broadcaster.broadcast(_snapshot(_two_symphonies(), cycle_history=checks))
@@ -162,7 +162,7 @@ def test_an_unclaimed_item_is_labelled_without_the_word_board(
     store.broadcaster.broadcast(_snapshot(_two_symphonies(), open_questions=[question]))
 
     expect(page.locator("#attention-list")).to_contain_text(
-        "not on any symphony's GitHub Project", timeout=_WAIT_LIVE,
+        "not a work item of any symphony", timeout=_WAIT_LIVE,  # 401
     )
     attention = page.locator("#attention-list").inner_text()
     assert not re.search(r"board", attention, re.IGNORECASE), attention

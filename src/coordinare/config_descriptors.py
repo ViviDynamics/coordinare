@@ -72,7 +72,23 @@ _USAGE_KIND: dict[str, str] = {"endpoints": "model_server", "model_endpoints": "
 # idea. The key stays (it is the config contract); the label says what it is.
 _FIELD_LABELS: dict[str, str] = {
     "max_feedback_cycles": "Max revision rounds per PR (max_feedback_cycles)",
-    "max_cards_in_review": "Max cards waiting on review (max_cards_in_review)",
+    "max_cards_in_review": "Max work items waiting on review (max_cards_in_review)",
+    # 365: the field decides who can approve a merge, so its label says that.
+    "human_reviewers": "Who can approve merges (human_reviewers)",
+    "trusted_bot_reviewers": "Bots whose reviews are acted on (trusted_bot_reviewers)",
+}
+
+# 365: help for fields whose rule is not in their name. The model's own description is
+# used for every other field.
+_FIELD_HELP: dict[str, str] = {
+    "human_reviewers": (
+        "Only these GitHub logins can approve a merge, in every symphony that does not set "
+        "its own list. An approval from any other login shows on the work item and does not merge."
+    ),
+    "trusted_bot_reviewers": (
+        "Bot logins whose review comments are passed to the agent as feedback. A bot never "
+        "approves a merge."
+    ),
 }
 
 
@@ -418,7 +434,7 @@ def setting_from_field(
     return ConfigSetting(
         key=dotted,
         label=_FIELD_LABELS.get(key, key),
-        help=field_info.description,
+        help=_FIELD_HELP.get(key, field_info.description),
         type=setting_type,
         current_value=display,
         default=default,
@@ -474,7 +490,26 @@ def _is_scalar_field(field_info: FieldInfo) -> bool:
         args = typing.get_args(inner)
         if args and isinstance(args[0], type) and issubclass(args[0], BaseModel):
             return False
+    # 402: a mapping of models (the stage_providers catalog) is a catalog too.
+    if typing.get_origin(inner) is dict:
+        value_type = typing.get_args(inner)[-1:] or (None,)
+        if _is_model_type(value_type[0]):
+            return False
     return True
+
+
+def _is_model_type(annotation: Any) -> bool:
+    """True for a model, or (404) a union of models such as a discriminated catalog entry."""
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return True
+    if typing.get_origin(annotation) is typing.Annotated:
+        return _is_model_type(typing.get_args(annotation)[0])
+    members = typing.get_args(annotation) if _is_union(annotation) else ()
+    return bool(members) and all(_is_model_type(member) for member in members)
+
+
+def _is_union(annotation: Any) -> bool:
+    return typing.get_origin(annotation) in (typing.Union, types.UnionType)
 
 
 #: What ``PUT /api/config/global`` will actually accept. Narrower than the section's

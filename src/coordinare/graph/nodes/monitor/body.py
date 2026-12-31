@@ -861,6 +861,31 @@ async def poll_service(
     ctx.status = status
     return None
 
+async def _phase_work_item_comment(
+    state: CoordinareState,
+    ctx: _BodyCtx,
+) -> CoordinareState | None:
+    """Post the comment the performer handed over for the work item (396).
+
+    The QA performer returns its evidence comment rather than posting it when
+    the dispatch said coordinare posts work item comments. It is on the first
+    terminal status only, so posting it here, straight after the poll, posts it
+    once. Best effort, as the performer's own post was: a board failure is
+    logged and the verdict carries on.
+    """
+    status = ctx.status
+    comment = status.get("work_item_comment") if isinstance(status, dict) else None
+    if not isinstance(comment, str) or not comment.strip() or ctx.board_provider is None:
+        return None
+    try:
+        await ctx.board_provider.add_card_comment(ctx.card_id, comment)
+    except Exception as exc:
+        logger.warning(
+            "monitor_performer.work_item_comment_failed",
+            card_id=ctx.card_id, performer_stage=ctx.stage, error=str(exc),
+        )
+    return None
+
 async def poll_transport_error(
     state: CoordinareState,
     ctx: _BodyCtx,
@@ -1966,12 +1991,13 @@ async def _phase_local_test_gate_s3(
         # 170: the security workflow holds when a scanner is missing or broken,
         # when it could not post its one review, or when it could not read
         # every changed file. No code change fixes any of these.
-        state["system_error_reason"] = redact_state_value(f"the security review could not complete (no code defect):\n{_reason}")
+        state["system_error_reason"] = redact_state_value(f"the security review could not complete:\n{_reason}")
         state["open_questions"] = redact_state_value([
             f"The security stage hit an environment blocker ({_reason}). The card is parked in the "
-            "blocked column: the hold names the tools the model chose and what went wrong with each, "
-            "so check those run in the performer image, then GitHub API access from the performer and "
-            "the size of the injected diff, then re-run the security stage.",
+            "blocked column. For the mandatory Semgrep/Bandit floor, check the reported operation, "
+            "the pinned checkout and trusted scanner installation in the performer. For a configured "
+            "security workflow, check its scanner and GitHub API access. Repair the reported blocker "
+            "before re-running security; this hold does not establish the underlying cause.",
         ])
     else:
         state["system_error_reason"] = (
@@ -2800,7 +2826,6 @@ async def _phase_token_limit(
     card = ctx.card
     card_id = ctx.card_id
     config = ctx.config
-    github = ctx.github
     issue_id = ctx.issue_id
     marker = ctx.marker
     reason = ctx.reason
@@ -2808,7 +2833,6 @@ async def _phase_token_limit(
     status = ctx.status
     # --- Token-cap exhaustion (055) ---
     if marker == "token_limit":
-        from coordinare.services.attempt_telemetry import close_attempt
         close_attempt(state, "timeout", "system", "blocked")
         reason = str(status.get("reason", ""))
         from coordinare.graph.nodes.dispatch_performer import _persona_role_for_stage
@@ -2837,11 +2861,13 @@ async def _phase_token_limit(
             max_tokens=current_max,
             reason=reason,
         )
-        if github is not None:
+        # 396: the notice is a work item write, so it goes through the board.
+        board_provider = ctx.board_provider
+        if board_provider is not None:
             try:
                 issue_id = card.get("issue_id") or card.get("content_id")
                 if issue_id:
-                    await github.add_comment(
+                    await board_provider.add_card_comment(
                         str(issue_id),
                         f"**Performer blocked — output token limit reached**\n\n{advice}",
                     )
@@ -4287,6 +4313,7 @@ _PHASES = (
     _phase_stall_expired,
     phase_458,
     poll_service,
+    _phase_work_item_comment,
     _phase_merge_events,
     phase_651,
     _phase_token_counters,

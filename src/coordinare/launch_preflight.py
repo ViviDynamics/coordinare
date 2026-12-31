@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import uuid
 from dataclasses import dataclass, replace
 from functools import partial
+from importlib.metadata import PackageNotFoundError, version
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -17,8 +19,8 @@ from gql.transport.exceptions import TransportConnectionFailed
 
 from coordinare.auth import build_auth
 from coordinare.dashboard.app import check_port_available
-from coordinare.doctor import CheckResult, DoctorReport, Status, run_checks
-from coordinare.lifecycle import CANONICAL_ORDER
+from coordinare.doctor import CheckResult, DoctorReport, Status, check_stage_providers, run_checks
+from coordinare.lifecycle import CANONICAL_ORDER, ROLE_TO_STAGE
 from coordinare.network_probe import (
     PROBE_ATTEMPTS,
     PROBE_RETRY_DELAY_SECONDS,
@@ -27,8 +29,10 @@ from coordinare.network_probe import (
     response_status,
 )
 from coordinare.presets import HARNESS_COMMANDS
-from coordinare.services.github import BOARD_COLUMN_TO_STATUS, GitHubService, TransientGitHubError
+from coordinare.services.board_provider import ProviderPreflight
+from coordinare.services.github import GitHubService, TransientGitHubError
 from coordinare.services.system_health import SYSTEM_HEALTH
+from coordinare.services.work_item_providers import DEFAULT_WORK_ITEM_PROVIDER, build_board_provider
 from coordinare.start_checks import validate_start_time
 from coordinare.transport.base import TransportError
 from coordinare.transport.subprocess_transport import SubprocessTransport
@@ -36,14 +40,40 @@ from coordinare.transport.subprocess_transport import SubprocessTransport
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
-    from coordinare.config import CoordinareConfiguration, ProjectConfiguration
+    from coordinare.config import CoordinareConfiguration, ProjectConfiguration, WorkItemsConfig
 
 logger = structlog.get_logger(__name__)
+
+_RELEASE_VERSION = re.compile(r"[1-9][0-9]{3}\.[0-9]+\.[0-9]+(\.[0-9]+)?")
+_RELEASES = "https://github.com/ViviDynamics/coordinare/releases"
+
+
+def _installed_coordinare_version() -> str:
+    try:
+        return version("coordinare")
+    except PackageNotFoundError:
+        return ""
+
+
+def _missing_nare_fix() -> str:
+    """Point at the installer that pins the nare this release's adapter speaks (#384).
+
+    install.sh compiles its nare pin in, so a release's own script, not the
+    latest one, installs the matching nare.
+    """
+    installed = _installed_coordinare_version()
+    if _RELEASE_VERSION.fullmatch(installed):
+        command = f"curl -fsSL {_RELEASES}/download/{installed}/install.sh | sh -s -- --version {installed}"
+    else:
+        command = f"curl -fsSL {_RELEASES}/latest/download/install.sh | sh"
+    return (
+        f"Rerun the coordinare installer, which installs the nare release it pins: {command} "
+        "(or name another backend in performers.default.backend)."
+    )
 
 PROBE_TIMEOUT_SECONDS = 5.0
 HTTP_OK = 200
 REQUIRED_SCOPES = {"repo", "project", "read:org"}
-REQUIRED_COLUMNS = {"TODO", "IN_PROGRESS", "IN_REVIEW", "BLOCKED", "DONE"}
 
 
 def _failure_status(error: Exception) -> Status:
@@ -255,8 +285,14 @@ def check_token_and_repo(config: ProjectConfiguration, token: str, *, probe_repo
 
 
 async def check_github(
-    config: ProjectConfiguration, *, explicit: bool = False,
+    config: ProjectConfiguration, *, explicit: bool = False, work_items: WorkItemsConfig | None = None,
 ) -> list[CheckResult]:
+    """GitHub as the code host (credential, scopes, repository), then the work item provider.
+
+    399: the board checks are the provider's own (``ProviderPreflight``). With no
+    *work_items* block that is GitHub Projects, whose checks are today's column
+    checks under the same names and messages.
+    """
     try:
         auth = build_auth(config)
         token = await _async_probe(auth.get_token)
@@ -285,39 +321,37 @@ async def check_github(
         auth=auth,
     )
     try:
-        await _async_probe(github.initialize)
-        options = github.field_cache.get("status_option_ids", {})
-        found = {BOARD_COLUMN_TO_STATUS.get(name) for name in options}
-        missing = REQUIRED_COLUMNS - found
-        if missing:
-            results.append(
-                CheckResult(
-                    "board columns",
-                    Status.FAIL if strict else Status.WARN,
-                    f"The board is missing columns: {', '.join(sorted(missing))}.",
-                    "In the board's Status field add To Do (or Ready), In Progress, In Review, Blocked and Done options.",
-                ),
-            )
-        else:
-            results.append(
-                CheckResult(
-                    "GitHub board",
-                    Status.OK,
-                    "Board is reachable and all lifecycle Status columns exist.",
-                ),
-            )
-    except Exception as exc:
-        results.append(
-            CheckResult(
-                "GitHub board",
-                _failure_status(exc),
-                "Could not read the project board and its Status field after bounded retries.",
-                "Correct github_org, github_project_number and github_graphql_url; grant Projects access and add a Status field with To Do, In Progress, In Review, Blocked and Done.",
-            ),
-        )
+        provider = build_board_provider(work_items, github=github)
+        name = work_items.provider if work_items is not None else DEFAULT_WORK_ITEM_PROVIDER
+        results.extend(await _work_item_checks(provider, name))
     finally:
         await github.aclose()
     return _compatible_results(results, strict=strict)
+
+
+async def _work_item_checks(provider: object, name: str) -> list[CheckResult]:
+    """The provider's own start checks, retried like every other probe (399)."""
+    if not isinstance(provider, ProviderPreflight):
+        return [CheckResult(
+            "work items",
+            Status.WARN,
+            f"The {name} work item provider has no start checks; its states are first checked "
+            "when coordinare moves a work item.",
+            "Watch the log for board.move_refused on the first work item coordinare takes.",
+        )]
+    try:
+        return await _async_probe(provider.preflight)
+    except Exception as exc:
+        status = _failure_status(exc)
+        fault = getattr(provider, "preflight_fault", None)
+        if callable(fault):
+            return [fault(status)]
+        return [CheckResult(
+            "work items",
+            status,
+            f"Could not run the {name} work item provider's start checks after bounded retries.",
+            "Check the symphony's work_items settings and that the tracker is reachable, then run coordinare doctor again.",
+        )]
 
 
 def _probe_process(command: list[str], options: ProbeOptions) -> subprocess.CompletedProcess[str]:
@@ -364,20 +398,61 @@ def _command_probe(
     return CheckResult(name, Status.OK, f"{name} answered.")
 
 
+def _provider_roles(config: ProjectConfiguration) -> set[str]:
+    """451: the active roles a stage provider fills instead of a performer."""
+    return {
+        role
+        for role in CANONICAL_ORDER
+        if (resolved := config.performers.resolved_role(role)) is not None
+        and resolved.max_concurrency > 0
+        and resolved.provider
+    }
+
+
+_STAGE_TO_ROLE = {stage: role for role, stage in ROLE_TO_STAGE.items()}
+
+
+def _endpoint_role(name: str) -> str:
+    """An endpoint lists a role by its role name (reviewer) or its stage name (reviewing)."""
+    return _STAGE_TO_ROLE.get(name, name)
+
+
+def _serves_only_providers(
+    endpoint: Any, provider_roles: set[str], bootstrap_ids: frozenset[str] = frozenset(),
+) -> bool:
+    """451: every role the endpoint lists is filled by a stage provider, so nothing uses it.
+
+    An endpoint a symphony's ``env_bootstrap_performer_id`` names is used by id, whatever
+    roles it lists.
+    """
+    if endpoint.id in bootstrap_ids:
+        return False
+    roles = {_endpoint_role(role) for role in endpoint.roles}
+    return bool(roles) and roles <= provider_roles
+
+
 def _local_harnesses(config: ProjectConfiguration) -> list[CheckResult]:
     results = []
     executables = set()
     harnesses = set()
+    # 451: a stage provider runs its own harness, and check_stage_providers checks it, so a
+    # role it fills needs no local harness or performer and no endpoint can serve it.
+    provider_roles = _provider_roles(config)
     http_roles = {
-        role
+        _endpoint_role(role)
         for endpoint in config.performer_endpoints
         if endpoint.mode != "subprocess"
         for role in endpoint.roles
+        if _endpoint_role(role) not in provider_roles
     }
+    performer_roles = 0
     for role in CANONICAL_ORDER:
         resolved = config.performers.resolved_role(role)
         if resolved is None or resolved.max_concurrency == 0:
             continue
+        if role in provider_roles:
+            continue
+        performer_roles += 1
         if resolved.transport not in (None, "subprocess"):
             continue
         executable = resolved.executable or config.agent_executable
@@ -385,12 +460,16 @@ def _local_harnesses(config: ProjectConfiguration) -> list[CheckResult]:
             continue
         harnesses.add(resolved.backend.replace("-", "_").lower())
         executables.add(executable)
-    if not executables and config.agent_executable and not http_roles:
+    # 451: with every active role on a stage provider, nothing dispatches to a performer.
+    provider_only = bool(provider_roles) and not performer_roles
+    if not executables and config.agent_executable and not http_roles and not provider_only:
         executables.add(config.agent_executable)
     for harness in sorted(harnesses):
         binary = HARNESS_COMMANDS.get(harness, harness)
         cli_executable = shutil.which(binary)
         fix = f"Install and authenticate {binary}, ensure it is on PATH, or correct performers.default.backend (harness for a preset)."
+        if harness == "nare":
+            fix = _missing_nare_fix()
         if cli_executable is None:
             results.append(
                 CheckResult(
@@ -412,7 +491,7 @@ def _local_harnesses(config: ProjectConfiguration) -> list[CheckResult]:
                 ),
             ),
         )
-    if not executables and not http_roles:
+    if not executables and not http_roles and not provider_only:
         results.append(
             CheckResult(
                 "performer transport",
@@ -424,7 +503,9 @@ def _local_harnesses(config: ProjectConfiguration) -> list[CheckResult]:
     return results
 
 
-def _container_harnesses(config: ProjectConfiguration) -> list[CheckResult]:
+def _container_harnesses(
+    config: ProjectConfiguration, bootstrap_ids: frozenset[str] = frozenset(),
+) -> list[CheckResult]:
     docker = shutil.which("docker")
     fix = "Install and start Docker, then run coordinare init --run-mode docker --force to pull the matching performer image, or set performer_endpoints[].image to an available image."
     if docker is None:
@@ -435,6 +516,7 @@ def _container_harnesses(config: ProjectConfiguration) -> list[CheckResult]:
     if result.status is not Status.OK:
         return [result]
     results = [result]
+    provider_roles = _provider_roles(config)
     for endpoint in config.performer_endpoints:
         if endpoint.mode != "ephemeral":
             continue
@@ -445,14 +527,17 @@ def _container_harnesses(config: ProjectConfiguration) -> list[CheckResult]:
         results.append(result)
         if result.status is not Status.OK:
             continue
+        if _serves_only_providers(endpoint, provider_roles, bootstrap_ids):
+            continue  # 451: only stage providers fill its roles, so no harness runs in it
         harnesses = {
             resolved.backend.replace("-", "_").lower()
-            for role in endpoint.roles
+            for role in {_endpoint_role(name) for name in endpoint.roles}
             if (resolved := config.performers.resolved_role(role)) is not None
             and resolved.max_concurrency > 0
+            and role not in provider_roles
         }
         if not harnesses:
-            harnesses = {endpoint.env.get("BACKEND", "opencode").replace("-", "_").lower()}
+            harnesses = {endpoint.env.get("BACKEND", "nare").replace("-", "_").lower()}
         for harness in sorted(harnesses):
             name = "coordinare-preflight-" + uuid.uuid4().hex
             binary = HARNESS_COMMANDS.get(harness, harness)
@@ -486,8 +571,15 @@ def _container_harnesses(config: ProjectConfiguration) -> list[CheckResult]:
 
 
 async def check_harnesses(
-    config: ProjectConfiguration, *, probe_containers: bool = True,
+    config: ProjectConfiguration,
+    *,
+    probe_containers: bool = True,
+    bootstrap_ids: frozenset[str] = frozenset(),
 ) -> list[CheckResult]:
+    """Local, container and persistent performer checks for the roles that dispatch to one.
+
+    ``bootstrap_ids`` are the performer endpoints a symphony's env bootstrap uses by id.
+    """
     results = []
     if config.agent_transport in {"kubernetes", "ssh"}:
         results.append(
@@ -500,15 +592,20 @@ async def check_harnesses(
     else:
         results.extend(await asyncio.to_thread(_local_harnesses, config))
         if probe_containers and any(endpoint.mode == "ephemeral" for endpoint in config.performer_endpoints):
-            results.extend(await asyncio.to_thread(_container_harnesses, config))
-    results.extend(await _persistent_harnesses(config))
+            results.extend(await asyncio.to_thread(_container_harnesses, config, bootstrap_ids))
+    results.extend(await _persistent_harnesses(config, bootstrap_ids))
     return results
 
 
-async def _persistent_harnesses(config: ProjectConfiguration) -> list[CheckResult]:
+async def _persistent_harnesses(
+    config: ProjectConfiguration, bootstrap_ids: frozenset[str] = frozenset(),
+) -> list[CheckResult]:
     results = []
+    provider_roles = _provider_roles(config)
     for endpoint in config.performer_endpoints:
         if endpoint.mode != "persistent" or endpoint.endpoint is None:
+            continue
+        if _serves_only_providers(endpoint, provider_roles, bootstrap_ids):
             continue
         try:
             headers = (
@@ -604,14 +701,22 @@ async def run_preflight(
     report = DoctorReport()
     try:
         validate_start_time(config, coordinare_config, raw)
-        configs = [config]
+        # 399: each symphony with its own work item provider block.
+        configs: list[tuple[ProjectConfiguration, WorkItemsConfig | None, frozenset[str]]] = [
+            (config, None, frozenset()),
+        ]
         if coordinare_config is not None:
             configs = []
             for symphony in coordinare_config.symphonies:
                 if not symphony.enabled:
                     continue
+                bootstrap = symphony.env_bootstrap_performer_id
                 try:
-                    configs.append(symphony.effective_config(config))
+                    configs.append((
+                        symphony.effective_config(config),
+                        symphony.work_items,
+                        frozenset({bootstrap} if bootstrap else ()),
+                    ))
                 except ValueError as exc:
                     msg = f"Symphony {symphony.name!r}: {exc}"
                     raise ValueError(msg) from exc
@@ -630,16 +735,18 @@ async def run_preflight(
         strict=explicit or config.preset is not None,
     ))
     report.results.append(check_port(config))
-    for effective in configs:
+    for effective, work_items, bootstrap_ids in configs:
         probes = effective if explicit else _active_model_config(effective)
         strict = explicit or effective.preset is not None
         results = (await asyncio.to_thread(run_checks, probes)).results
-        results.extend(await check_github(effective, explicit=explicit))
+        results.extend(await check_github(effective, explicit=explicit, work_items=work_items))
+        results.extend(await check_stage_providers(effective))
         results.extend(await check_harnesses(
             effective,
             probe_containers=probe_containers and (explicit or (
                 effective.preset is not None and not config.state_file_path.expanduser().exists()
             )),
+            bootstrap_ids=bootstrap_ids,
         ))
         results.extend(await asyncio.to_thread(check_native_models, probes))
         report.results.extend(_compatible_results(results, strict=strict))
@@ -650,7 +757,8 @@ def _active_model_config(config: ProjectConfiguration) -> ProjectConfiguration:
     modes = set()
     for role in (*CANONICAL_ORDER, "env_bootstrap"):
         resolved = config.performers.resolved_role(role)
-        if resolved is not None and resolved.max_concurrency > 0 and resolved.mode is not None:
+        # 451: a provider-backed role's mode has no effect, so its models are never called.
+        if resolved is not None and resolved.max_concurrency > 0 and resolved.mode is not None and not resolved.provider:
             modes.add(resolved.mode)
     models = {
         ref

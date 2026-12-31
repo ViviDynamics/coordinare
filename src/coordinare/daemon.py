@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import json
+import os
 import shutil
 import signal
 import tempfile
@@ -52,7 +54,6 @@ from coordinare.observability import HEALTH, HealthStatus, bind_cycle_id, clear_
 from coordinare.resilience import CircuitOpenError
 from coordinare.services.agent_runtime.configuration import resolve_conducting
 from coordinare.services.board_provider import (
-    GitHubProjectsBoardProvider,
     board_of,
 )
 from coordinare.services.bootstrap_history import (
@@ -83,6 +84,7 @@ from coordinare.services.bootstrap_status import (
     symphony_view,
 )
 from coordinare.services.card_lifecycle import CardLifecycleLog
+from coordinare.services.card_ownership import ownership_policy
 from coordinare.services.closed_pr import is_closed_pr_block
 from coordinare.services.conductor_calls import SHUTDOWN_DRAIN_SECONDS, ConductorCallLog
 from coordinare.services.dependency import build_graph as _build_dep_graph
@@ -111,6 +113,7 @@ from coordinare.services.environment_source_provider import (
     ensure_execution_source,
 )
 from coordinare.services.http_performer_service import DispatchStoppingError, HTTPPerformerService
+from coordinare.services.issue_comment_service import comment_cursor
 from coordinare.services.kubernetes_provenance import parse_summary
 from coordinare.services.kubernetes_verifier import (
     VerifierConfigurationError,
@@ -151,6 +154,8 @@ from coordinare.services.run_log import RunLogCollector, prune_run_logs
 from coordinare.services.run_transcript import TranscriptCollector, prune_expired
 from coordinare.services.stats_poll import poll_board_observed
 from coordinare.services.symphony_failures import record_cycle_failure, record_cycle_success
+from coordinare.services.work_item_providers import build_board_provider
+from coordinare.services.work_items import board_metadata
 from coordinare.session import _SESSION_FIELDS, CardSession, session_to_state, state_to_session
 from coordinare.state_store import (
     DocumentingSideRun,
@@ -239,7 +244,8 @@ class SessionEligibility:
     card_id: str
     eligible: bool
     reason: EligibilityReason
-    blockers: list[int] = field(default_factory=list)
+    #: GitHub issue numbers, or a provider's reference for a blocker without one (395).
+    blockers: list[int | str] = field(default_factory=list)
 
 
 @dataclass
@@ -268,6 +274,59 @@ _PHASE_PRIORITY: dict[str, int] = {
     "monitoring_agent": 1,
     "idle": 0,
 }
+
+
+def _apply_reviewer_logins(state: Any, cfg: Any) -> None:
+    """#364: the reviewer lists the graph reads follow the config in force.
+
+    ``human_reviewers`` and ``trusted_bot_reviewers`` are copied into the state at startup.
+    Without this, a reload or a symphony's override changed ``config`` but the closer kept
+    judging approvals against the startup lists.
+    """
+    humans = getattr(cfg, "human_reviewers", None)
+    bots = getattr(cfg, "trusted_bot_reviewers", None)
+    if isinstance(humans, list):
+        state["human_reviewers"] = list(humans)
+    if isinstance(bots, list):
+        state["trusted_bot_reviewers"] = list(bots)
+
+
+def _provider_state_root(state: Any) -> dict[str, dict[str, Any]]:
+    """365: every symphony's work item provider state, held in the shared state and persisted."""
+    root = state.get("work_item_provider_state")
+    if not isinstance(root, dict):
+        root = {}
+        state["work_item_provider_state"] = root
+    return root
+
+
+def _provider_state_for(state: Any, symphony: str) -> dict[str, Any]:
+    """365: one symphony's provider state, the same dict on every cycle so records accumulate."""
+    root = _provider_state_root(state)
+    own = root.get(symphony)
+    if not isinstance(own, dict):
+        own = {}
+        root[symphony] = own
+    return own
+
+
+def _provider_state_signature(value: Any) -> str:
+    """365: a fingerprint of the provider state for the save trigger. Never raises."""
+    try:
+        return json.dumps(_persistable_provider_state(value), sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return ""
+
+
+def _persistable_provider_state(value: Any) -> dict[str, dict[str, Any]]:
+    """365: the copy the snapshot keeps. Empty state, and anything not a dict of dicts, is left out."""
+    if not isinstance(value, dict):
+        return {}
+    return {str(name): dict(inner) for name, inner in value.items() if isinstance(inner, dict) and inner}
+
+
+def _reviewer_logins(cfg: Any) -> tuple[Any, Any]:
+    return getattr(cfg, "human_reviewers", None), getattr(cfg, "trusted_bot_reviewers", None)
 
 
 def _coerce_counter(value: object) -> int:
@@ -411,22 +470,26 @@ def _persist_stage_verdicts(raw: Any) -> dict[str, StageVerdict]:
     return stage_verdicts
 
 
-def _persist_comment_ids(raw: Any) -> list[int]:
-    """125: per-card issue-comment dedup watermark.  Bound the processed-ID
-    list to the numerically largest 2000 (GitHub comment IDs are
-    monotonic → largest == newest); reject bools/non-ints defensively.
+def _persist_comment_ids(raw: Any) -> list[int | str]:
+    """125: per-card issue-comment dedup watermark, bounded to 2000 ids.
+
+    398: an id is the provider's own, opaque (``comment_cursor``): an int (never
+    a bool, never a float, which ``int()`` would silently turn into an unrelated
+    id) or a non-empty string, kept exactly as issued. Integer ids are ordered
+    numerically and come first, so GitHub (whose ids rise with time) keeps its
+    newest 2000 exactly as before; string ids follow in text order, which is
+    deterministic, and for the timestamps and sequence keys trackers issue, also
+    oldest first. The bound only drops dedup memory: the cursor alone already
+    keeps a processed comment from being read again.
     """
-    comment_ids: list[int] = []
+    comment_ids: set[int | str] = set()
     if isinstance(raw, (set, list, tuple)):
         for cid_val in raw:
-            # GitHub comment IDs are integers. Accept only int (never
-            # bool, never float): int(42.9) would silently coerce to an
-            # unrelated id (42) and corrupt the dedup watermark. Matches
-            # the last_issue_comment_id handling in the scalar fields.
-            if isinstance(cid_val, bool) or not isinstance(cid_val, int):
-                continue
-            comment_ids.append(cid_val)
-    return sorted(set(comment_ids))[-2000:]
+            cid = comment_cursor(cid_val)
+            if cid is not None:
+                comment_ids.add(cid)
+    ordered = sorted(comment_ids, key=lambda c: (1, 0, c) if isinstance(c, str) else (0, c, ""))
+    return ordered[-2000:]
 
 
 def _persist_feedback_ledger(raw: Any) -> list[FeedbackItemRecord]:
@@ -564,12 +627,7 @@ def _persist_review_fields(sess: dict[str, Any]) -> dict[str, Any]:
         and isinstance(review_findings_raw.get("verdict"), str)
         else None
     )
-    last_comment_raw = sess.get("last_issue_comment_id")
-    last_issue_comment_id: int | None = (
-        int(last_comment_raw)
-        if isinstance(last_comment_raw, int) and not isinstance(last_comment_raw, bool)
-        else None
-    )
+    last_issue_comment_id = comment_cursor(sess.get("last_issue_comment_id"))
     return {
         "feedback_origin_sha": feedback_origin_sha,
         "noop_success_retries": noop_success_retries,
@@ -884,8 +942,8 @@ def _restored_session_dict(
             sv_stage: sv.model_dump(mode="json")
             for sv_stage, sv in persisted.stage_verdicts.items()
         },
-        "processed_issue_comment_ids": set(persisted.processed_issue_comment_ids),
-        "last_issue_comment_id": persisted.last_issue_comment_id,
+        "processed_issue_comment_ids": set(_persist_comment_ids(persisted.processed_issue_comment_ids)),
+        "last_issue_comment_id": comment_cursor(persisted.last_issue_comment_id),
         "pipeline_admitted": persisted.pipeline_admitted,
         # 126: restore the terminal-success-floor state so the
         # feedback contract and no-op budget survive restarts.
@@ -1360,7 +1418,7 @@ def _compute_eligibility(
                 card_id=card_id,
                 eligible=False,
                 reason=DEPENDENCY_BLOCKED,
-                blockers=[d.blocker_issue_number for d in unresolved],
+                blockers=[d.blocker_issue_number or d.blocker_ref for d in unresolved],
             )
 
     # 065 US3: kick-back detection. If a performer is actively running for
@@ -1479,13 +1537,15 @@ class _BootstrapPollState:
 class _BootstrapBackend:
     """Resolved performer-backend parameters for one env_bootstrap dispatch."""
 
-    backend: str = "codex"
+    backend: str = "nare"
     model: str | None = None
     effort: str | None = None
     temperature: float | None = None
     base_url: str | None = None
     api_key_env: str | None = None
     auth_token_env: str | None = None
+    # 382: nare picks its provider rail from the endpoint kind (see #360).
+    endpoint_kind: str | None = None
     orchestration: dict[str, Any] | None = None
 
 
@@ -1754,15 +1814,13 @@ def _mirror_board_metadata(state: CoordinareState, board: dict[str, Any]) -> Non
     check_board sets these too, but they're not in _GLOBAL_STATE_KEYS
     so per-session mutations are dropped after the fanout merge.
     """
-    for _meta_src, _meta_dst in (
-        ("titles", "_board_titles"),
-        ("issue_numbers", "_board_issue_numbers"),
-        ("issue_urls", "_board_issue_urls"),
-        ("pr_urls", "_board_pr_urls"),
-    ):
-        _meta_val = board.get(_meta_src)
-        if isinstance(_meta_val, dict):
-            state[_meta_dst] = _meta_val  # type: ignore[literal-required]
+    # 395: from the typed listing, so the dashboard has them for any provider.
+    # A map the listing leaves empty keeps the last one, as before.
+    _metadata = board_metadata(board)
+    for _meta_dst in ("_board_titles", "_board_issue_numbers", "_board_issue_urls", "_board_pr_urls"):
+        _meta_val = _metadata[_meta_dst]
+        if _meta_val:
+            state[_meta_dst] = _meta_val
 
 
 def _has_fresh_board_snapshot(state: CoordinareState) -> bool:
@@ -1779,6 +1837,17 @@ def _valid_board_snapshot(snapshot: Any) -> bool:
         and all(isinstance(item_id, str) for item_id in ids)
         for column, ids in snapshot.items()
     )
+
+
+def _board_needs_github_project(state: Any) -> bool:
+    """Whether reading this state's board needs an initialised GitHub project (#400).
+
+    True when no board is configured (the board is then the GitHub service) and
+    when the configured board is the GitHub Projects adapter, which exposes the
+    service it reads through. Any other provider is its own tracker.
+    """
+    provider = state.get("board_provider")
+    return provider is None or getattr(provider, "github", None) is not None
 
 
 async def _preflight_poll_board(
@@ -2365,7 +2434,7 @@ def _merge_retry_queue_entry(
 def _record_unconfirmed_board_pause(session: dict[str, Any]) -> None:
     """Retain a closed-PR guard while warning about an uncertain stop."""
     if not is_closed_pr_block(session.get("system_error_reason")):
-        session["system_error_reason"] = "The card moved out of its GitHub Project column; worker termination is unconfirmed"
+        session["system_error_reason"] = "The work item was moved to another state; worker termination is unconfirmed"
 
 
 def _observe_handoff_board_column(session: dict[str, Any], column: str) -> None:
@@ -2735,6 +2804,8 @@ class CoordinareDaemon:
         self._dashboard_store = dashboard_store
         self._main_task: asyncio.Task[None] | None = None
         self._config_reload_trigger: asyncio.Event = asyncio.Event()
+        # #364: the reviewer lists a symphony's override replaced for its cycle, put back after.
+        self._swapped_reviewers: tuple[Any, Any] | None = None
         # 060: References to in-flight bootstrap poll tasks (prevents GC).
         self._bootstrap_poll_tasks: set[asyncio.Task[None]] = set()
         # 124 (US2): manual wiki-init requests from the dashboard button, drained
@@ -2804,6 +2875,8 @@ class CoordinareDaemon:
             str(self._state.get("performer_stage") or ""),
             session_stages,
             _recovery_signature(self._state) if not sessions else (),
+            # 365: a provider's new record (a GitHub item first seen in Done) is saved too.
+            _provider_state_signature(self._state.get("work_item_provider_state")),
         )
 
     async def _checkpoint_snapshot(self) -> None:
@@ -2922,6 +2995,9 @@ class CoordinareDaemon:
                 if isinstance(lifecycle := self._state.get("card_lifecycle"), CardLifecycleLog)
                 else {}
             ),
+            # 365: each symphony's work item provider state, so a provider's records (when a
+            # GitHub item was first seen in Done) survive a restart.
+            work_item_provider_state=_persistable_provider_state(self._state.get("work_item_provider_state")),
         )
 
     def _restore_from_snapshot(self, snapshot: WorkflowSnapshot) -> None:
@@ -2948,6 +3024,11 @@ class CoordinareDaemon:
         # 147: the lifecycle log is loaded in place, so every holder of the log sees it.
         if isinstance(lifecycle := self._state.get("card_lifecycle"), CardLifecycleLog):
             lifecycle.load(snapshot.card_lifecycle)
+        # 365: loaded in place, so a provider built before the restore keeps the same dicts.
+        for name, value in snapshot.work_item_provider_state.items():
+            own = _provider_state_for(self._state, name)
+            own.clear()
+            own.update(value)
         if snapshot.active_card_id:
             _set_current_card(
                 self._state,
@@ -3041,7 +3122,9 @@ class CoordinareDaemon:
         # In multi-symphony mode the global github_service exists but is not
         # initialized (project_id=0, no field_cache — project_number lives
         # per-symphony). Fall back to any per-symphony service that is ready.
-        if not getattr(github, "project_id", None):
+        # #400: a configured board that is not a GitHub project is read as it
+        # is. Its code host has no project id and needs none.
+        if _board_needs_github_project(self._state) and not getattr(github, "project_id", None):
             sym_svcs = self._state.get("symphony_github_services") or {}
             github = next(
                 (svc for svc in sym_svcs.values() if getattr(svc, "project_id", None)),
@@ -3698,6 +3781,19 @@ class CoordinareDaemon:
         _sym_github_services = self._state.get("symphony_github_services") or {}
         _prev_github = self._state.get("github_service")
         _sym_github = _sym_github_services.get(symphony_name)
+        # 394: built before any key is swapped, so a provider that fails to build
+        # leaves the shared state as it was rather than half switched.
+        _sym_board: Any = (
+            build_board_provider(
+                getattr((self._state.get("symphony_configs") or {}).get(symphony_name), "work_items", None),
+                github=_sym_github,
+                # 365: the cycle's board is the one that keeps the tracker tidy (GitHub Projects
+                # archives finished items), with state that outlives the cycle and the daemon.
+                provider_state=_provider_state_for(self._state, symphony_name),
+                ownership=ownership_policy(_effective_cfg or self._state.get("config")),
+            )
+            if _sym_github is not None else None
+        )
         _sym_workspace_managers = self._state.get("symphony_workspace_managers") or {}
         _prev_workspace_manager = self._state.get("workspace_manager")
         _sym_workspace_manager = _sym_workspace_managers.get(symphony_name)
@@ -3721,12 +3817,22 @@ class CoordinareDaemon:
         self._state["todo_capacity"] = sym_state.todo_capacity if sym_state is not None else None
         if _effective_cfg is not None and _effective_cfg is not _prev_config:
             self._state["config"] = _effective_cfg
+            # #364: a symphony that overrides a reviewer list uses its own for this cycle.
+            # Without an override the state's lists are left as they are.
+            if _reviewer_logins(_effective_cfg) != _reviewer_logins(_prev_config):
+                self._swapped_reviewers = (
+                    self._state.get("human_reviewers"), self._state.get("trusted_bot_reviewers"),
+                )
+                _apply_reviewer_logins(self._state, _effective_cfg)
         if _sym_github is not None:
             self._state["github_service"] = _sym_github
             # 149: the board follows the symphony's service. Leaving it behind
             # would have a multi-symphony run reading one board and writing
             # another — silently, since both are GitHub today.
-            self._state["board_provider"] = GitHubProjectsBoardProvider(_sym_github)
+            # 394: the symphony's own board, from its work_items block through the
+            # one factory. The board found here is what the restore puts back.
+            self._swapped_board_provider: tuple[Any] | None = (self._state.get("board_provider"),)
+            self._state["board_provider"] = _sym_board
         if _sym_workspace_manager is not None:
             self._state["workspace_manager"] = _sym_workspace_manager
         return (
@@ -3762,9 +3868,20 @@ class CoordinareDaemon:
         self._state["todo_waits"] = prev_todo_waits or {}
         self._state["todo_capacity"] = prev_todo_capacity
         self._state["config"] = prev_config
+        swapped_reviewers = getattr(self, "_swapped_reviewers", None)
+        if swapped_reviewers is not None:
+            self._swapped_reviewers = None
+            self._state["human_reviewers"], self._state["trusted_bot_reviewers"] = swapped_reviewers
         if sym_github is not None:
             self._state["github_service"] = prev_github
-            self._state["board_provider"] = GitHubProjectsBoardProvider(prev_github)
+            # 394: the board this symphony's swap replaced, not a fresh GitHub
+            # adapter, so a configured provider survives the cycle.
+            swapped_board = getattr(self, "_swapped_board_provider", None)
+            self._swapped_board_provider = None
+            if swapped_board is not None and swapped_board[0] is not None:
+                self._state["board_provider"] = swapped_board[0]
+            else:
+                self._state["board_provider"] = build_board_provider(None, github=prev_github)
         if sym_workspace_manager is not None:
             self._state["workspace_manager"] = prev_workspace_manager
 
@@ -4081,6 +4198,7 @@ class CoordinareDaemon:
             self._state["symphony_configs"] = new_configs
             self._state["coordinare_config"] = coordinare_cfg
             self._state["config"] = coordinare_cfg.global_config
+            _apply_reviewer_logins(self._state, coordinare_cfg.global_config)
             self._state["orchestra_config"] = coordinare_cfg.orchestra
             self._state["symphony_states"] = sym_states
             self._state["config_mode"] = (
@@ -4124,23 +4242,12 @@ class CoordinareDaemon:
         cc = getattr(cfg, "conducting", None) if cfg is not None else None
         if cc is None:
             return None  # config not ready yet — don't memoize a premature None
-        chat = None
-        if getattr(cc, "backend", None) == "openai_api":
-            import os
+        from coordinare.services.conducting import discovery_chat
 
-            from coordinare.services.conducting import OpenAiApiBackend
-
-            backend = OpenAiApiBackend(
-                api_key=os.getenv(cc.api_key_env or "OPENAI_API_KEY"),
-                model=cc.model or "gpt-4o-mini",
-                max_tokens=cc.max_tokens,
-                temperature=cc.temperature,
-                base_url=cc.base_url,
-                effort=cc.effort,
-                structured_transport=cc.structured_transport,
-                calls=self._state.get("conductor_calls"),
-            )
-            chat = backend.chat_json_with_metadata
+        # 416: discovery's own output budget, not the short-prompt conducting max_tokens.
+        chat = discovery_chat(
+            cc, api_key=os.getenv(cc.api_key_env or "OPENAI_API_KEY"), calls=self._state.get("conductor_calls"),
+        )
         self._manifest_llm_chat = chat
         return chat
 
@@ -4468,7 +4575,8 @@ class CoordinareDaemon:
 
         capabilities = await resolve_execution_capabilities(self._state, symphony_name)
         if not capabilities_match(ec, capabilities):
-            raise VerifierConfigurationError("environment execution capabilities changed; rediscovery required")
+            message = "environment execution capabilities changed; rediscovery required"
+            raise VerifierConfigurationError(message)
         credentials = await verification_credentials(self._state, symphony_name, ec, self._performer_mounts())
 
         from coordinare.services.kubernetes_verifier import VERIFIER_DEADLINE_S
@@ -5006,7 +5114,7 @@ class CoordinareDaemon:
         global_cfg = getattr(coordinare_cfg, "global_config", None) or cfg
         if sym_cfg is not None and hasattr(sym_cfg, "effective_config") and global_cfg is not None:
             cfg = sym_cfg.effective_config(global_cfg)
-        persona, backend, model_block = "", "codex", {}
+        persona, backend, model_block = "", "nare", {}
         workflow_fields: dict[str, Any] = {}
         if cfg is not None:
             try:
@@ -5091,7 +5199,7 @@ class CoordinareDaemon:
             persona = get_effective_instructions(role, cfg.personas)
         except Exception:
             persona = ""
-        backend = str(getattr(role_cfg, "backend", "") or "hermes")
+        backend = str(getattr(role_cfg, "backend", "") or "nare")
         try:
             model_block = cfg.resolve_performer_dispatch_model(role)
         except Exception:
@@ -5221,7 +5329,7 @@ class CoordinareDaemon:
         from coordinare.services.persona_service import get_effective_instructions
 
         cfg = self._state.get("config")
-        persona, backend, model_block = "", "hermes", {}
+        persona, backend, model_block = "", "nare", {}
         role_workflow_env: dict[str, str] = {}
         if cfg is not None:
             try:
@@ -5433,8 +5541,8 @@ class CoordinareDaemon:
     ) -> tuple[_BootstrapBackend, Any]:
         """Resolve backend for env_bootstrap from the symphony's role config so
         the performer matches the same agent backend used for implementing/etc.
-        Default to "codex" (matches coordinare-performer:full image) when no
-        role config is available.  Also returns the effective config the
+        Default to "nare" (in every performer image, #382) when no role config
+        is available.  Also returns the effective config the
         resolution used (the symphony override when present, else the global
         config), for the workflow-override block."""
 
@@ -5476,6 +5584,7 @@ class CoordinareDaemon:
                     resolved.auth_token_env = model_resolution.get("auth_token_env") or getattr(
                         rc, "auth_token_env", None,
                     )
+                    resolved.endpoint_kind = model_resolution.get("endpoint_kind")
                     if hasattr(cfg, "resolve_performer_orchestration"):
                         orchestration = cfg.resolve_performer_orchestration(_probe_role)
                         if isinstance(orchestration, dict):
@@ -5667,6 +5776,8 @@ class CoordinareDaemon:
             dispatch_dict["api_key_env"] = bootstrap_api_key_env
         if bootstrap_auth_token_env:
             dispatch_dict["auth_token_env"] = bootstrap_auth_token_env
+        if bootstrap.endpoint_kind:
+            dispatch_dict["endpoint_kind"] = bootstrap.endpoint_kind
         if bootstrap.orchestration:
             dispatch_dict["orchestration"] = bootstrap.orchestration
         logger.info(
@@ -6011,7 +6122,7 @@ class CoordinareDaemon:
                         activity_type="blocked", card_id=card_id,
                         card_title=str(card.get("title") or ""),
                         stage=str(sess.get("performer_stage") or ""),
-                        text="The card moved out of its GitHub Project column; the worker may still be running. Ownership is kept, and resuming waits for a confirmed stop.",
+                        text="The work item was moved to another state; the worker may still be running. Ownership is kept, and resuming waits for a confirmed stop.",
                     )
                 continue
             sess["phase"] = "blocked"

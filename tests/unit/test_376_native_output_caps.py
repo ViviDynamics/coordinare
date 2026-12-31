@@ -57,7 +57,8 @@ async def _run(monkeypatch: pytest.MonkeyPatch, phase: str, configured: int, *, 
     client = httpx2.AsyncClient(transport=httpx2.MockTransport(provider))
     monkeypatch.setattr(httpx2, 'AsyncClient', lambda **kwargs: client)
     config = resolve_conducting(ConductingConfig(backend='openai_api', model='fixture/native',
-        base_url='https://model.example/v1', max_tokens=configured), environ={'OPENAI_API_KEY': 'fixture-key'})
+        base_url='https://model.example/v1', discovery_max_tokens=configured),
+        environ={'OPENAI_API_KEY': 'fixture-key'})
     try:
         result = await NareRuntime(config=config, calls=calls).run(_request(phase))
     finally:

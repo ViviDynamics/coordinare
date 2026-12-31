@@ -28,12 +28,18 @@ from coordinare_service_inference.environment.execution_source import (
     bundle_inventory,
 )
 from coordinare_service_inference.environment.guest_selection import pinned_requirements
+from coordinare_service_inference.environment.render import render_activate, render_verify
 from coordinare_service_inference.manual_override import SERVICES_SUBDIR
+from coordinare_service_inference.schema import ServicesManifest
+from coordinare_service_inference.templater import render as render_service_scripts
 
 from coordinare.lib.redaction import redact_command_text, redact_state_value
 from coordinare.models.env_cache import BootstrapJobPayload, EnvCacheState
 from coordinare.models.notification import EventType, NotificationEvent, NotificationSeverity
 from coordinare.models.performer_endpoint import VolumeMount
+
+# Called through the module, so a caller that replaces one of its functions is honoured at the call.
+from coordinare.services import environment_capabilities as capability_service
 from coordinare.services.bootstrap_history import (
     ACT_BUDGET_RESET,
     ACT_EXHAUSTED,
@@ -142,7 +148,6 @@ if TYPE_CHECKING:
         EnvironmentManifest,
         ExecutionCapabilities,
     )
-    from coordinare_service_inference.schema import ServicesManifest
 
     from coordinare.services.agent_runtime.configuration import AgentModelConfig
     from coordinare.services.environment_discovery import ChatJson
@@ -835,14 +840,9 @@ async def verify_env_cache_clean(
         ec = (state.get("env_cache") or {}).get(symphony_name)
         ready = isinstance(ec, EnvCacheState) and kubernetes_cache_verified(ec)
         if ready and isinstance(ec, EnvCacheState):
-            from coordinare.services.environment_capabilities import (
-                capabilities_match,
-                resolve_execution_capabilities,
-            )
-
             try:
-                capabilities = await resolve_execution_capabilities(state, symphony_name)
-                ready = (capabilities_match(ec, capabilities)
+                capabilities = await capability_service.resolve_execution_capabilities(state, symphony_name)
+                ready = (capability_service.capabilities_match(ec, capabilities)
                          and (ec.environment_verification or {}).get("image_ref") == capabilities.image_ref
                          and (ec.environment_verification or {}).get("platform") == capabilities.platform)
             except (ValueError, OSError, RuntimeError):
@@ -1027,16 +1027,11 @@ async def _verify_cache_runtime_with_source(
 
 async def _clean_capabilities(state: Mapping[str, Any], symphony_name: str,
                              cache: EnvCacheState) -> tuple[ExecutionCapabilities | None, str]:
-    from coordinare.services.environment_capabilities import (
-        capabilities_match,
-        resolve_execution_capabilities,
-    )
-
     try:
-        capabilities = await resolve_execution_capabilities(state, symphony_name)
+        capabilities = await capability_service.resolve_execution_capabilities(state, symphony_name)
     except (ValueError, OSError, RuntimeError):
         return None, 'clean verification runtime capabilities are unavailable'
-    if not capabilities_match(cache, capabilities):
+    if not capability_service.capabilities_match(cache, capabilities):
         return None, 'clean verification runtime capabilities changed; rebuild the cache'
     return capabilities, ''
 
@@ -1161,9 +1156,6 @@ def write_service_scripts(
     if not service_models:
         return False
     try:
-        from coordinare_service_inference.schema import ServicesManifest
-        from coordinare_service_inference.templater import render as render_service_scripts
-
         svc_manifest = ServicesManifest(
             services=service_models,
             cache_inputs=["score.json"],
@@ -1872,9 +1864,7 @@ class EnvCacheService:
                 cache_state=cache_state,
             )
 
-            from coordinare.services.environment_capabilities import installer_capabilities
-
-            target_capabilities = installer_capabilities(cache_state)
+            target_capabilities = capability_service.installer_capabilities(cache_state)
         except (RuntimeError, ValueError, OSError) as exc:
             cache_state.readme_sha = current_sha
             cache_state.bootstrap_budget_sha = current_sha
@@ -2593,8 +2583,6 @@ class EnvCacheService:
         if not content:
             return []
         try:
-            from coordinare_service_inference.schema import ServicesManifest
-
             manifest = ServicesManifest.model_validate_json(content)
         except Exception as exc:
             logger.info(
@@ -2632,8 +2620,6 @@ class EnvCacheService:
                 await save()
             except Exception:
                 message = "environment run checkpoint could not be persisted"
-                from coordinare.services.environment_attempt import EnvironmentDiscoveryError
-
                 raise EnvironmentDiscoveryError(message, code="attempt_persistence") from None
 
     def _discovery_limits(self) -> tuple[Any, float]:
@@ -2710,11 +2696,6 @@ class EnvCacheService:
 
         Returns ``(source_bundle, paths, entries, capabilities)``. Every step runs before any model call.
         """
-        from coordinare.services.environment_capabilities import (
-            require_cache_mount,
-            resolve_execution_capabilities,
-        )
-
         cache_state, commit = target.cache_state, target.commit
         budget.stage = 'execution_source'
         await budget.flush()
@@ -2740,19 +2721,17 @@ class EnvCacheService:
             capability_state = dict(self._kubernetes_state)
             capability_state.setdefault("coordinare_config", self._coordinare_config)
             capability_state.setdefault("env_cache", {target.symphony_name: cache_state})
-            capabilities = await resolve_execution_capabilities(capability_state, target.symphony_name)
+            capabilities = await capability_service.resolve_execution_capabilities(capability_state, target.symphony_name)
         budget.guest = {**budget.guest, "guest_platform": (
             capabilities.runtime.identity.guest_platform if capabilities.runtime is not None else capabilities.platform)}
         logger.info("env_cache.guest_selected", symphony=target.symphony_name, **budget.guest)
-        require_cache_mount(capabilities, target.cache_mount_path)
+        capability_service.require_cache_mount(capabilities, target.cache_mount_path)
         return source_bundle, paths, entries, capabilities
 
     async def _publish_accepted_contract(
         self, target: ContractTarget, budget: Any, manifest: Any, assessment: Any, capabilities: Any,
     ) -> str:
         """Write the informational cache copies, then publish the accepted contract and save the attempt as executing."""
-        from coordinare_service_inference.environment.render import render_activate, render_verify
-
         cache_state, cache_dir, symphony_name = target.cache_state, target.cache_dir, target.symphony_name
         activation = render_activate(manifest, cache_mount_path=target.cache_mount_path)
         verification = render_verify(manifest, cache_mount_path=target.cache_mount_path)

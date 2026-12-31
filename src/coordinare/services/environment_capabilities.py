@@ -25,6 +25,7 @@ from coordinare.services.environment_acceptance import (
     accepted_environment,
     immutable_verifier_image,
 )
+from coordinare.services.environment_attempt import EnvironmentDiscoveryError
 from coordinare.services.environment_carrier import CARRIER_ACCOUNT, CARRIER_HOME, CARRIER_UID
 
 if TYPE_CHECKING:
@@ -314,6 +315,14 @@ async def _with_private_runtime(target: ExecutionCapabilities, runtime: Any, gue
     return ExecutionCapabilities.model_validate({**target.model_dump(), "schema_version": 2, "runtime": policy})
 
 
+async def image_capabilities(image: str, cache_mount_path: str) -> ExecutionCapabilities:
+    """The capabilities of one local Docker image under the default network policy, for a caller that has no
+    daemon state to resolve them from (the persona bench). The image must carry an immutable repository digest."""
+    pinned, platform = await _docker_identity(image)
+    return ExecutionCapabilities(schema_version=1, image_ref=pinned, platform=platform,
+        cache_mount_path=cache_mount_path, install_network="enabled", verify_network="disabled")
+
+
 async def resolve_execution_capabilities(state: Mapping[str, Any], symphony_name: str) -> ExecutionCapabilities:
     """Fail closed when the current target cannot supply an immutable identity."""
     config = state.get("coordinare_config")
@@ -408,8 +417,6 @@ def installer_capabilities(cache: EnvCacheState) -> ExecutionCapabilities:
 
 
 def require_cache_mount(capabilities: ExecutionCapabilities, mount_path: str) -> None:
-    from coordinare.services.environment_attempt import EnvironmentDiscoveryError
-
     if capabilities.cache_mount_path != mount_path:
         message = "environment cache mount differs from runtime capabilities"
         raise EnvironmentDiscoveryError(message)

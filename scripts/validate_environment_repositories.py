@@ -206,12 +206,14 @@ def native_conducting(profile: Profile) -> ConductingConfig:
     if profile.native_provider == "anthropic":
         return ConductingConfig(backend="anthropic_api", model=profile.model,
             base_url=profile.base_url.rstrip("/").removesuffix("/v1"), api_key_env=profile.api_key_env,
-            max_tokens=profile.max_tokens, effort=None, request_timeout=profile.request_timeout,
+            max_tokens=profile.max_tokens, discovery_max_tokens=profile.max_tokens, effort=None,
+            request_timeout=profile.request_timeout,
             structured_transport="tool_call", reviewer_model=profile.reviewer_model,
             reviewer_phases=profile.reviewer_phases)
     return ConductingConfig(backend='openai_api',
         model=profile.model, base_url=profile.base_url, api_key_env=profile.api_key_env,
-        max_tokens=profile.max_tokens, effort=profile.effort, request_timeout=profile.request_timeout,
+        max_tokens=profile.max_tokens, discovery_max_tokens=profile.max_tokens, effort=profile.effort,
+        request_timeout=profile.request_timeout,
         structured_transport=profile.structured_transport, reviewer_model=profile.reviewer_model,
         reviewer_phases=profile.reviewer_phases)
 

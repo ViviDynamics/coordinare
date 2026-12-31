@@ -18,6 +18,12 @@ from coordinare_service_inference.environment.scope import (
 )
 from coordinare_service_inference.environment.scope_revision import ScopeRevisionEnvelope
 
+from coordinare.services.conductor_calls import ModelOutputTruncatedError, ModelRequestFailedError
+from coordinare.services.environment_attempt import (
+    EnvironmentDiscoveryError,
+    request_failure_detail,
+    truncation_message,
+)
 from coordinare.services.environment_delta_schema import MANIFEST_DELTA_ENVELOPE
 from coordinare.services.environment_discovery_prompts import (
     _MANIFEST_ENVELOPE,
@@ -195,6 +201,13 @@ async def invoke_recorded(budget: AttemptBudget, chat: Callable[..., Awaitable[s
     outage = provider_outage_seconds.set(PROVIDER_OUTAGE_SECONDS)
     try:
         reply = await invoke_chat(chat, messages, **request)
+    except ModelOutputTruncatedError as exc:
+        # A chat that raises for a cut-off or failed request is reported as such, never as malformed JSON (416).
+        # The daemon's own chat returns the finish reason and error with the reply instead.
+        raise EnvironmentDiscoveryError(truncation_message(phase, exc.max_tokens)) from exc
+    except ModelRequestFailedError as exc:
+        message = f"{phase} model request failed" + (request_failure_detail(exc.error, exc.max_tokens) or f": {exc.error}")
+        raise EnvironmentDiscoveryError(message, code="provider_request_failed") from exc
     finally:
         provider_outage_seconds.reset(outage)
         repetition_guard.reset(guard)

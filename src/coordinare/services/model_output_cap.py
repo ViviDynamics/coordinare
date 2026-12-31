@@ -64,3 +64,8 @@ def _periodic(text: str, span: int) -> bool:
         return False
     tail = text[-span:]
     return any(tail == text[-span - period:-period] for period in range(1, min(MAX_PERIOD, len(text) - span) + 1))
+
+
+# 416: 64000 output tokens is the cap the widest range of current models accepts (a larger max_tokens is refused
+# outright by some). Environment discovery's output budget never exceeds it, on the chat route or the native one.
+DISCOVERY_OUTPUT_TOKEN_CAP = 64_000

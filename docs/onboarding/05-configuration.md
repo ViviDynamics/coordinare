@@ -86,6 +86,35 @@ symphonies:
       # gate configs, per-role overrides, etc.
 ```
 
+### Done work items on GitHub Projects
+
+A GitHub project keeps finished items in Done for ever. Coordinare archives a work item on
+the symphony's GitHub project once it has been in Done for `work_items.archive_done_after_days`
+days (default 14). Set it to `0` to turn archiving off:
+
+```yaml
+symphonies:
+  - name: website
+    github_project_number: 2
+    work_items:
+      archive_done_after_days: 30   # 0 turns it off; range 0-3650
+```
+
+- The time in Done is GitHub's own time for the item's last status change. Where GitHub gives
+  none, it is the time Coordinare first saw the item in Done, which is kept in the state
+  snapshot across restarts.
+- Only items in Done whose issue is closed are archived, so an archived item still counts as
+  done for a work item that depends on it. An item moved to another column starts again when
+  it returns to Done.
+- Only items this Coordinare owns are archived: with `assignee_filter` or `include_unassigned`
+  set, someone else's item stays where it is.
+- Archiving runs during the symphony's board check, at most 20 items per check. Each archive is
+  logged as `board.done_item_archived`. A failure is logged as `board.done_item_archive_failed`,
+  ends that check's pass (so a token without project write access costs one call a check),
+  and is retried on a later check.
+- Archived items leave the board and can be restored from the project's archive on GitHub.
+- The dashboard's Done lane states the policy.
+
 ### Required closer transport at startup
 
 An enabled `performers.closer` is lifecycle-critical. If its configured wire-protocol
@@ -117,6 +146,16 @@ role  →  performers.<role>.backend          (which harness)
 
 `config.py`'s dispatch resolver walks this chain to produce the concrete
 `{model, base_url, api_key_env, auth_token_env}` for the container.
+
+### Stage providers (402)
+
+A role can name a **stage provider** instead of running a performer:
+`performers.<role>.provider: <name>`, where `<name>` is an entry of the root
+`stage_providers` catalog. Today Scrutare can fill the reviewer role, QAre the qa role and
+Progettare the architect role. The provider runs its own harness, so `backend`, `mode` and
+`workflow` have no effect on that role. A symphony opts
+in through `overrides.performers`; a config that names no provider is unchanged. Setup,
+verdict mapping and failure handling: [stage providers](../stage-providers.md).
 
 ## `routing.yaml` — the shim/routing table
 

@@ -27,18 +27,28 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
+from coordinare.lifecycle import ROLE_TO_STAGE
 from coordinare.models.notification import ChannelType, EventType
 from coordinare.models.performer_endpoint import (
     PerformerEndpointConfig,
     detect_duplicate_endpoints,
 )
 from coordinare.presets import PRESET_NAMES, expand_preset
+from coordinare.services.board_provider import (
+    DEFAULT_ARCHIVE_DONE_AFTER_DAYS,
+    MAX_ARCHIVE_DONE_AFTER_DAYS,
+)
 from coordinare.services.environment_attempt import REPAIR_LIMITS
 from coordinare.services.event_store_settings import EventStoreConfig
 from coordinare.services.observer import OBSERVER_TRIGGERS
 from coordinare.services.otlp_settings import ObservabilityConfig
 from coordinare.services.retune import EFFORT_RANK, RETUNE_KNOBS
 from coordinare.services.run_transcript import _within
+from coordinare.services.work_item_providers import (
+    DEFAULT_WORK_ITEM_PROVIDER,
+    WORK_ITEM_PROVIDER_NAMES,
+)
+from coordinare.stage_provider_config import StageProviderConfig, provider_role_errors
 from coordinare.user_config import expand_environment_values, load_config_environment
 
 logger = structlog.get_logger(__name__)
@@ -434,6 +444,11 @@ class ConductingConfig(BaseModel):
     backend: ConductingBackendName = "anthropic_api"
     model: str | None = None
     max_tokens: int = Field(default=4096, ge=1, le=200_000)
+    # 416: the output budget of environment discovery and coverage review, whose one JSON
+    # reply can reach 256 KiB. None sizes it from that limit (64000 tokens); set it lower for
+    # a model whose output cap, or context window less discovery's reads, is smaller.
+    # max_tokens stays the budget of every other prompt.
+    discovery_max_tokens: int | None = Field(default=None, ge=1, le=200_000)
     temperature: float | None = None
     # Reasoning effort — applied to opencode (--effort), codex (model_reasoning_effort),
     # and openai (reasoning_effort).  No-op for anthropic_api / claude_cli where
@@ -696,7 +711,8 @@ class PerformerRoleConfig(BaseModel):
     defaults (e.g. agent_transport, agent_executable, transport_timeout_seconds).
     """
 
-    backend: str = "opencode"
+    # 382: nare is the harness a role runs when it names none.
+    backend: str = "nare"
     # 164: optional role workflow. None (default) means the pre-164 path —
     # one backend invocation plus role post-processing — so existing configs
     # are unaffected (FR-005). A name here selects a multi-step workflow that
@@ -709,6 +725,18 @@ class PerformerRoleConfig(BaseModel):
     # for a project infer_app_start_command does not recognise -- previously
     # this override existed only as an env var nothing in production set.
     workflow_env: dict[str, str] = Field(default_factory=dict)
+    # 402: a stage provider from the root ``stage_providers`` catalog fills this role
+    # instead of a performer (Scrutare for reviewer). None (default) runs a performer.
+    # The provider runs its own harness, so ``backend``/``mode``/``workflow`` have no
+    # effect on a provider-backed role.
+    provider: str | None = Field(
+        default=None,
+        description=(
+            "A stage provider from stage_providers that fills this role instead of a "
+            "performer (Scrutare for reviewer). It runs its own harness, so backend, mode, "
+            "workflow and tuning have no effect while it is set."
+        ),
+    )
     # 080: model selection moved to the root-level catalogs. A role references a
     # `mode` (modes → model_endpoints → endpoints); inline `model`/`base_url`/
     # `api_key_env`/`auth_token_env` are removed (hard cut, see validator below).
@@ -1512,6 +1540,15 @@ class ProjectConfiguration(BaseSettings):
     endpoints: list[Endpoint] = Field(default_factory=list)
     model_endpoints: list[ModelEndpoint] = Field(default_factory=list)
     modes: list[Mode] = Field(default_factory=list)
+    # 402: outside services that can fill a stage (referenced by performers.<role>.provider)
+    stage_providers: dict[str, StageProviderConfig] = Field(
+        default_factory=dict,
+        description=(
+            "Outside services that can fill a stage, chosen per role with "
+            "performers.<role>.provider. A provider runs its own harness, so a role it "
+            "fills ignores its backend, mode and workflow. Read from the global config only."
+        ),
+    )
     priority: PriorityConfig = Field(default_factory=PriorityConfig)
     # 050 — Only dispatch cards assigned to this GitHub login. None = no filter.
     assignee_filter: str | None = Field(default=None)
@@ -1544,12 +1581,13 @@ class ProjectConfiguration(BaseSettings):
     max_concurrent_cards: int = Field(
         default=1, ge=1, le=20,
         description=(
-            "How many cards may hold a pipeline slot at once. A card holds its slot while it has "
-            "work under way. Its documenter side run shares that slot, or takes a free one when the "
-            "card is parked on review. A side run waits while no slot is free, and also while its own "
-            "card's performer is live; it starts once that has finished. A waiting side run is shown on "
-            "the card. Env bootstrap, the advocate and curator intake, and wiki-init run outside this "
-            "budget: each is a card-less container gated by an in-flight marker, so at most one run of "
+            "How many work items may hold a pipeline slot at once. A work item holds its slot while it "
+            "has work under way. Its documenter side run shares that slot, or takes a free one when the "
+            "work item is parked on review. A side run waits while no slot is free, and also while its own "
+            "work item's performer is live; it starts once that has finished. A waiting side run is shown "
+            "on the work item. Env bootstrap, the advocate and curator intake, and wiki-init run outside "
+            "this budget: each is a container with no work item, gated by an in-flight marker, so at "
+            "most one run of "
             "each kind is in flight per symphony, per daemon process (a restart clears the marker). "
             "Architect and assessor intake run inside it, as lifecycle stages."
         ),
@@ -1559,14 +1597,14 @@ class ProjectConfiguration(BaseSettings):
     # reached no new card is admitted until a review lands. null removes the cap.
     max_cards_in_review: int | None = Field(
         default=3, ge=1, le=50,
-        description="How many cards may wait on PR review at once before new cards stop being started.",
+        description="How many work items may wait on PR review at once before new work items stop being started.",
     )
     # 186: a card may hold its slot in monitoring_pr while waiting on CI checks or
     # on the daemon, but only this long. After that it is treated as waiting on a
     # human: it releases the slot and counts toward max_cards_in_review.
     review_slot_hold_seconds: int = Field(
         default=900, ge=60,
-        description="How long a card may hold its slot while waiting on checks or the daemon before it is treated as waiting on a human.",
+        description="How long a work item may hold its slot while waiting on checks or the daemon before it is treated as waiting on a human.",
     )
 
     # 073 (drive-by) — Hold all regular card dispatch while env_bootstrap is
@@ -1835,6 +1873,19 @@ class ProjectConfiguration(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _validate_stage_providers(self) -> ProjectConfiguration:
+        """402: every role's provider exists, fits the role, and is never a human reviewer."""
+        roles = {
+            role: resolved.provider
+            for role in ROLE_TO_STAGE
+            if (resolved := self.performers.resolved_role(role)) is not None and resolved.provider
+        }
+        errors = provider_role_errors(self.stage_providers, roles, self.human_reviewers)
+        if errors:
+            raise ValueError("; ".join(errors))
+        return self
+
+    @model_validator(mode="after")
     def _validate_security_model_not_denylisted(self) -> ProjectConfiguration:
         """083 US3: reject a `security` role bound to a weak-judge model (fail-closed).
 
@@ -1870,8 +1921,8 @@ class ProjectConfiguration(BaseSettings):
     def resolve_performer_dispatch_model(self, role_name: str) -> dict[str, str]:
         """080: resolve a role's mode → model/endpoint into dispatch card_context.
 
-        Returns the subset of {model, base_url, api_key_env, auth_token_env} that
-        applies (empty when the role has no mode). Self-hosted endpoints map to
+        Returns the subset of {model, endpoint_kind, base_url, api_key_env,
+        auth_token_env} that applies (empty when the role has no mode). Self-hosted endpoints map to
         bearer auth (auth_token_env) + a base_url override; native endpoints map
         to api_key_env with no override. Uses the mode's ``tool`` leg as the
         primary model — correct for ``single`` and the executor leg for the
@@ -1893,6 +1944,9 @@ class ProjectConfiguration(BaseSettings):
         ep = self.resolve_endpoint(me.endpoint)
         if ep is None:
             return out
+        # 360: a harness with more than one provider rail (nare) picks it from
+        # the endpoint kind; the auth fields alone cannot tell anthropic from openai.
+        out["endpoint_kind"] = ep.kind
         if ep.is_native:
             if ep.auth_env:
                 out["api_key_env"] = ep.auth_env
@@ -2581,6 +2635,49 @@ class ObserverConfig(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class WorkItemsConfig(BaseModel):
+    """Where a symphony's work items come from (#394).
+
+    Optional on a symphony. Without it the symphony reads GitHub Projects through
+    its ``github_project_number``, exactly as before the block existed.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = DEFAULT_WORK_ITEM_PROVIDER
+    # 365: GitHub Projects archives a work item after this many days in Done; 0 turns it off.
+    # Archived items leave the project's board and can be restored from its archive on GitHub.
+    archive_done_after_days: int = Field(
+        default=DEFAULT_ARCHIVE_DONE_AFTER_DAYS, ge=0, le=MAX_ARCHIVE_DONE_AFTER_DAYS,
+    )
+
+    @field_validator("provider")
+    @classmethod
+    def _known_provider(cls, v: str) -> str:
+        if v not in WORK_ITEM_PROVIDER_NAMES:
+            msg = f"unknown work item provider {v!r}; use one of: {', '.join(WORK_ITEM_PROVIDER_NAMES)}"
+            raise ValueError(msg)
+        return v
+
+
+def _refuse_moved_progettare_host(effective: ProjectConfiguration, global_config: ProjectConfiguration) -> None:
+    """403: a Progettare architect clones from the global git host, where its service runs.
+
+    Provider services are built once from the global config, so a symphony that moves
+    git_base_url would have every issue refused as being on another host.
+    """
+    if effective.git_base_url == global_config.git_base_url:
+        return
+    architect = effective.performers.resolved_role("architect")
+    name = getattr(architect, "provider", None) if architect is not None else None
+    if name and getattr(effective.stage_providers.get(name), "kind", None) == "progettare":
+        msg = (
+            "a symphony whose architect uses a progettare provider cannot override git_base_url: "
+            "Progettare clones from the global git_base_url"
+        )
+        raise ValueError(msg)
+
+
 class SymphonyConfig(BaseModel):
     """A named project orchestration configuration."""
 
@@ -2607,6 +2704,14 @@ class SymphonyConfig(BaseModel):
 
     # 092 — Symphony test-environment injection (opt-in; None = agent-discovery fallback).
     test_env: TestEnvConfig | None = None
+
+    # 394: where the work items come from (opt-in; None means GitHub Projects).
+    work_items: WorkItemsConfig | None = None
+
+    @property
+    def work_item_provider(self) -> str:
+        """The provider name this symphony reads, the default when it names none."""
+        return self.work_items.provider if self.work_items is not None else DEFAULT_WORK_ITEM_PROVIDER
 
     @field_validator("env_spec_files")
     @classmethod
@@ -2651,6 +2756,13 @@ class SymphonyConfig(BaseModel):
             if unknown:
                 msg = f"Unknown override keys: {sorted(unknown)}"
                 raise ValueError(msg)
+            if "stage_providers" in self.overrides:
+                # 402: provider services are started once, from the global catalog.
+                msg = (
+                    "stage_providers is read from the global config only; declare providers "
+                    "there and opt a role in with overrides.performers.<role>.provider"
+                )
+                raise ValueError(msg)
             base_dict.update(self.overrides)
         if self.personas:
             global_personas = PersonasConfig.model_validate(base_dict.get("personas") or {})
@@ -2661,7 +2773,9 @@ class SymphonyConfig(BaseModel):
         base_dict["github_project_number"] = self.github_project_number
         if not base_dict.get("project_name"):
             base_dict["project_name"] = self.name
-        return ProjectConfiguration(**base_dict)
+        effective = ProjectConfiguration(**base_dict)
+        _refuse_moved_progettare_host(effective, global_config)
+        return effective
 
     def effective_personas(self, global_personas: PersonasConfig) -> PersonasConfig:
         """Replace nonempty instruction text per role, inheriting all other persona fields."""

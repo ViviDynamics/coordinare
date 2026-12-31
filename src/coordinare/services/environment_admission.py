@@ -17,7 +17,12 @@ from coordinare_service_inference.environment.system_packages import (
 )
 from pydantic import BaseModel
 
-from coordinare.services.environment_attempt import AttemptBudget, EnvironmentDiscoveryError
+from coordinare.services.conductor_calls import TRUNCATED_FINISH_REASONS
+from coordinare.services.environment_attempt import (
+    HOLD_CODES,
+    AttemptBudget,
+    EnvironmentDiscoveryError,
+)
 from coordinare.services.environment_discovery_prompts import correction_instruction
 from coordinare.services.environment_image_builds import IMAGE_REF
 from coordinare.services.environment_proposal_patch import MAX_PATH_DEPTH, PATCH_INSTRUCTION
@@ -663,6 +668,12 @@ def _validation_feedback(exc: ValidationError) -> list[dict[str, Any]]:
     return result
 
 
+# 427: how much of a reply that could not be read as one JSON object goes back to the model with its correction. The
+# whole of a near-limit reply, resent on every later call, could overflow the context window.
+UNREAD_CODES = frozenset({'invalid_json_envelope', 'duplicate_json_key'})
+UNREAD_ECHO_CHARS = 2048
+
+
 @dataclass(frozen=True)
 class CorrectionContext:
     """The requesting conversation owns its reply format and patch permission."""
@@ -677,10 +688,18 @@ class CorrectionContext:
 def _repair(messages: list[dict[str, str]], raw: str, errors: list[dict[str, Any]], budget: AttemptBudget, *,
             context: CorrectionContext | None = None) -> None:
     explain_rejection(messages, raw, errors, budget, context=context)
+    cut_off = (context.finish_reason if context is not None else budget.last_finish_reason) in TRUNCATED_FINISH_REASONS
     # In a native attempt each agent session has its own allowance within the generation backstop; the daemon's own
     # corrections (merge rounds and the like) get one per envelope. The JSON transport keeps the generation total.
     envelope = (context or CorrectionContext(budget.expected_envelope)).envelope
-    budget.reserve_repair("schema", session=f"daemon:{envelope}" if budget.agent_context is not None else None)
+    try:
+        budget.reserve_repair("schema", session=f"daemon:{envelope}" if budget.agent_context is not None else None)
+    except EnvironmentDiscoveryError as exc:
+        if not cut_off or exc.code != HOLD_CODES["schema"]:
+            raise
+        # 416: corrections that ran out on a cut-off reply say so, and never read as a malformed contract alone.
+        message = f"{exc}; the last reply was cut off at its output limit"
+        raise EnvironmentDiscoveryError(message, code=exc.code) from exc
 
 
 def explain_rejection(messages: list[dict[str, str]], raw: str, errors: list[dict[str, Any]], budget: AttemptBudget, *,
@@ -715,7 +734,8 @@ def explain_rejection(messages: list[dict[str, str]], raw: str, errors: list[dic
     budget.validation_codes.extend(error["code"] for error in errors)
     earlier = [{"location": error["location"], "code": error["code"]}
                for error in context.earlier_errors[:EARLIER_CORRECTIONS_LIMIT]]
-    messages.extend([{"role": "assistant", "content": raw},
+    unread = any(error["code"] in UNREAD_CODES for error in errors)
+    messages.extend([{"role": "assistant", "content": raw[:UNREAD_ECHO_CHARS] if unread else raw},
                      {"role": "user", "content": _json({"validation_errors": errors,
                         **({"earlier_corrections": earlier} if earlier else {}),
                         "expected_envelope": envelope,

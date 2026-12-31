@@ -5,10 +5,13 @@ from __future__ import annotations
 # A missing tool, abnormal exit, malformed JSON or scan error fails closed.
 # Logs contain only counts and severities, never tool output or source text.
 
+import ast
 import json
 import os
+import re
 import stat
 import subprocess
+import warnings
 from pathlib import Path
 
 import structlog
@@ -47,6 +50,24 @@ _OK_EXIT_CODES = {0, 1}
 _TRUSTED_BINARY_DIRS = (Path("/usr/local/bin"), Path("/usr/bin"))
 _UNTRUSTED_WRITE_BITS = stat.S_IWGRP | stat.S_IWOTH
 _ROOT_UID = 0
+# bandit parses every target as Python and reports a file that does not parse
+# as a scan error, so a doc beside the code held the floor (#415). bandit gets
+# only Python sources; semgrep keeps every target.
+_PYTHON_SUFFIXES = frozenset({".py", ".pyi", ".pyw"})
+# The suffix security_floor gives an exported file whose name has none. Only
+# such files are classified by shebang or content; a file with any other
+# suffix is not Python, even when it parses as Python (.ini, .json).
+EXTENSIONLESS_SUFFIX = ".scanned"
+_EXTENSIONLESS_SUFFIXES = frozenset({"", EXTENSIONLESS_SUFFIX})
+# A Python interpreter's basename: python, python3, python3.14t, pythonw,
+# python3-dbg, pypy3. Not ipython, python-tools, or a directory named python.
+_PYTHON_INTERPRETER = re.compile(rb"(?:python|pypy)[0-9.]*[a-z]?(?:-dbg|-debug)?")
+# Shebang words split on whitespace, quotes, "=" and backslashes, so every env
+# form (-S "python3 -u", --split-string=python3, -P DIR python3) yields its words.
+_SHEBANG_WORD_SEPARATORS = re.compile(rb"[\s\"'=\\]+")
+_UTF8_BOM = b"\xef\xbb\xbf"
+# A larger extensionless file is not parsed here; it goes to bandit (fail closed).
+_CONTENT_CHECK_MAX_BYTES = 1024 * 1024
 SCANNER_INSTALLATION_HELP = (
     "Install semgrep and bandit system-wide as root-owned executables in "
     "/usr/local/bin or /usr/bin, or use the container transport."
@@ -60,13 +81,52 @@ class ScannerError(Exception):
     (possibly empty) list. Callers treat ``ScannerError`` as fail-closed.
     """
 
+_SAFE_DIAGNOSTICS = frozenset({
+    'security scan head changed or unavailable',
+    'scan target is a directory',
+    'scan target is not a regular file',
+    'security export must be outside workspace',
+    'unsupported or missing security scan request',
+    'PR diff unavailable or changed paths overflow',
+    'changed paths unavailable',
+    'security scan head unavailable',
+    'unsafe scan path',
+    "semgrep emitted malformed results", "bandit emitted malformed results",
+} | {
+    f"{tool} {reason}"
+    for tool in ("semgrep", "bandit")
+    for reason in (
+        "binary not found", "timed out", "failed to launch", "produced no output",
+        "emitted unparseable JSON", "failed", "emitted malformed results", "reported scan errors",
+    )
+} | {
+    f"git {operation} {reason}"
+    for operation in ("rev-parse", "ls-tree", "show")
+    for reason in ("failed", "timed out")
+})
+
+
+class ScanDiagnostic(ScannerError):
+    """Code-owned diagnostic; never transport arbitrary exception messages."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason if reason in _SAFE_DIAGNOSTICS else "unexpected security scan failure"
+
 
 class ScannerSetupError(ScannerError):
     """A trusted scanner is unavailable and needs operator installation."""
 
+    def __init__(self, reason: str, *, tool: str = "") -> None:
+        super().__init__(reason)
+        self.reason = (
+            f"{tool} trusted system binary not found. {SCANNER_INSTALLATION_HELP}"
+            if tool in ("semgrep", "bandit") else SCANNER_INSTALLATION_HELP
+        )
+
 
 def scan_diff(changed_files: list[str], repo_root: str | Path) -> list[Finding]:
-    """Run semgrep + bandit over ``changed_files`` under ``repo_root``.
+    """Run semgrep over ``changed_files`` and bandit over their Python files.
 
     Returns a list of normalized findings (the spec-022 schema). Returns ``[]``
     for a clean scan. Raises :class:`ScannerError` on tool-missing / crash /
@@ -77,7 +137,11 @@ def scan_diff(changed_files: list[str], repo_root: str | Path) -> list[Finding]:
 
     findings: list[Finding] = []
     findings.extend(_run_semgrep(files, repo_root))
-    findings.extend(_run_bandit(files, repo_root))
+    python_files = _python_targets(files, repo_root)
+    if files and not python_files:
+        # Nothing for bandit to read, but a missing bandit still holds the floor.
+        _resolve_binary("bandit")
+    findings.extend(_run_bandit(python_files, repo_root))
 
     # Summary-only logging (FR-011): counts by severity, never raw text.
     severity_counts: dict[str, int] = {}
@@ -90,6 +154,60 @@ def scan_diff(changed_files: list[str], repo_root: str | Path) -> list[Finding]:
         severities=severity_counts,
     )
     return findings
+
+
+def _python_targets(files: list[str], repo_root: Path) -> list[str]:
+    """The targets bandit scans.
+
+    A Python suffix always goes to bandit, so a Python file it cannot parse
+    still fails the scan. A file with no suffix goes to bandit when it has a
+    python shebang, when it parses as Python (``uv run --script`` files,
+    ``SConstruct``), or when it is too large to check here. Any other suffix,
+    and any file with a NUL byte, is left to semgrep.
+    """
+    return [name for name in files if _is_python(repo_root / name)]
+
+
+def _is_python(path: Path) -> bool:
+    suffix = path.suffix.lower()
+    if suffix in _PYTHON_SUFFIXES:
+        return True
+    if suffix not in _EXTENSIONLESS_SUFFIXES:
+        return False
+    try:
+        with path.open("rb") as handle:
+            source = handle.read(_CONTENT_CHECK_MAX_BYTES + 1)
+    except OSError:
+        return False
+    if _has_python_shebang(source.removeprefix(_UTF8_BOM)):
+        return True
+    return b"\0" not in source and (
+        len(source) > _CONTENT_CHECK_MAX_BYTES or _parses_as_python(source)
+    )
+
+
+def _has_python_shebang(source: bytes) -> bool:
+    """True when any word of the shebang line names a Python interpreter."""
+    if not source.startswith(b"#!"):
+        return False
+    line = source[2:].split(b"\n", 1)[0]
+    return any(
+        _PYTHON_INTERPRETER.fullmatch(word.rsplit(b"/", 1)[-1])
+        for word in _SHEBANG_WORD_SEPARATORS.split(line) if word
+    )
+
+
+def _parses_as_python(source: bytes) -> bool:
+    try:
+        # Parsing never runs the code. Its warnings would print source fragments.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ast.parse(source)
+    except (SyntaxError, ValueError):
+        return False
+    except (RecursionError, MemoryError):
+        return True  # Too deep or too large to check here: bandit decides.
+    return True
 
 
 def _trusted_executable(candidate: Path) -> bool:
@@ -111,7 +229,7 @@ def _resolve_binary(tool: str) -> str:
         if _trusted_executable(candidate):
             return str(candidate)
     reason = f"{tool} trusted system binary not found. {SCANNER_INSTALLATION_HELP}"
-    raise ScannerSetupError(reason)
+    raise ScannerSetupError(reason, tool=tool)
 
 
 def _invoke(cmd: list[str], cwd: Path, tool: str) -> dict:
@@ -129,28 +247,28 @@ def _invoke(cmd: list[str], cwd: Path, tool: str) -> dict:
             timeout=_SUBPROCESS_TIMEOUT_S,
         )
     except FileNotFoundError as exc:
-        raise ScannerError(f"{tool} binary not found") from exc
+        raise ScanDiagnostic(f"{tool} binary not found") from exc
     except subprocess.TimeoutExpired as exc:
-        raise ScannerError(f"{tool} timed out") from exc
+        raise ScanDiagnostic(f"{tool} timed out") from exc
     except OSError as exc:
-        raise ScannerError(f"{tool} failed to launch") from exc
+        raise ScanDiagnostic(f"{tool} failed to launch") from exc
 
     if not (proc.stdout or "").strip():
         # No JSON at all : a clean run still emits ``{"results": []}``; empty
         # stdout means the tool crashed before producing output.
-        raise ScannerError(f"{tool} produced no output (exit {proc.returncode})")
+        raise ScanDiagnostic(f"{tool} produced no output")
 
     try:
         payload = json.loads(proc.stdout)
     except (json.JSONDecodeError, ValueError) as exc:
-        raise ScannerError(f"{tool} emitted unparseable JSON") from exc
+        raise ScanDiagnostic(f"{tool} emitted unparseable JSON") from exc
 
     if proc.returncode not in _OK_EXIT_CODES:
-        raise ScannerError(f"{tool} failed")
+        raise ScanDiagnostic(f"{tool} failed")
     if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
-        raise ScannerError(f"{tool} emitted malformed results")
+        raise ScanDiagnostic(f"{tool} emitted malformed results")
     if payload.get("errors") or any(not isinstance(row, dict) for row in payload["results"]):
-        raise ScannerError(f"{tool} reported scan errors")
+        raise ScanDiagnostic(f"{tool} reported scan errors")
     return payload
 
 
@@ -168,7 +286,10 @@ def _run_semgrep(files: list[str], repo_root: Path) -> list[Finding]:
     )
     findings: list[Finding] = []
     for result in payload.get("results", []) or []:
-        findings.append(_normalize_semgrep(result))
+        try:
+            findings.append(_normalize_semgrep(result))
+        except (TypeError, ValueError, AttributeError, OverflowError) as exc:
+            raise ScanDiagnostic("semgrep emitted malformed results") from exc
     return findings
 
 
@@ -182,7 +303,10 @@ def _run_bandit(files: list[str], repo_root: Path) -> list[Finding]:
     )
     findings: list[Finding] = []
     for result in payload.get("results", []) or []:
-        findings.append(_normalize_bandit(result))
+        try:
+            findings.append(_normalize_bandit(result))
+        except (TypeError, ValueError, AttributeError, OverflowError) as exc:
+            raise ScanDiagnostic("bandit emitted malformed results") from exc
     return findings
 
 

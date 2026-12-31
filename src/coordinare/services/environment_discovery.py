@@ -271,10 +271,14 @@ from coordinare.services.environment_stale_findings import (
 )
 from coordinare.services.environment_url_check import require_missing_urls_named, url_check_evidence
 from coordinare.services.kubernetes_verifier import check_project_files
+from coordinare.services.model_output_cap import DISCOVERY_OUTPUT_TOKEN_CAP
 
 Fetch = Callable[[str], Awaitable[str | None]]
 ChatJson = Callable[[list[dict[str, str]]], Awaitable[str | DiscoveryChatReply]]
 __all__ = ["DiscoveryLimits", "EnvironmentDiscoveryError", "discover_and_review"]
+# 416: JSON runs about four bytes a token.
+_OUTPUT_BYTES_PER_TOKEN = 4
+_OUTPUT_TOKEN_CAP = DISCOVERY_OUTPUT_TOKEN_CAP
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -521,6 +525,13 @@ def scope_citations(scope: Any) -> dict[str, list[str]]:
         for path in criterion.sources:
             cited.setdefault(path, []).append(criterion.id)
     return cited
+
+
+def discovery_output_tokens(limits: DiscoveryLimits) -> int:
+    """The output token budget a reply of ``limits.max_output_bytes`` needs, within the model cap (416)."""
+    return min(-(-limits.max_output_bytes // _OUTPUT_BYTES_PER_TOKEN), _OUTPUT_TOKEN_CAP)
+
+
 
 
 def _json(value: Any) -> str:
