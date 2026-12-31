@@ -1639,8 +1639,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repair-phase-timeout", type=float, default=None,
                         help="phase timeout once an execution repair is under way (default: --phase-timeout)")
     parser.add_argument("--attempt-timeout", type=float, default=None)
-    parser.add_argument("--installer-timeout", type=int, default=900,
-                        help="seconds per installer execution, including its checks (1 to 7200, default 900)")
+    parser.add_argument("--installer-timeout", type=int, default=None,
+                        help="seconds per installer execution, including its checks (1 to 7200; default: the "
+                             "profile's own, 900)")
     parser.add_argument("--max-schema-repairs", type=int, choices=range(REPAIR_LIMITS["schema"] + 1), default=2)
     parser.add_argument("--max-coverage-revisions", type=int, choices=range(REPAIR_LIMITS["coverage"] + 1), default=2,
                         help="executable review revisions")
@@ -1683,7 +1684,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="debug resume only: JSON {reason, replace: [command records]} replacing existing commands "
                              "by id before execution; recorded in result.json, never reviewed, never gate evidence")
     args = parser.parse_args(argv)
-    if not 1 <= args.installer_timeout <= 7200:
+    if args.installer_timeout is not None and not 1 <= args.installer_timeout <= 7200:
         parser.error("--installer-timeout must be between 1 and 7200 seconds")
     if args.unattended and not args.execute:
         parser.error("--unattended requires --execute")
@@ -1725,7 +1726,9 @@ def main(argv: list[str] | None = None) -> int:
         execute=args.execute,
         unattended=args.unattended,
         approval_timeout=args.approval_timeout,
-        installer_timeout=args.installer_timeout,
+        # Unset, the profile keeps its own budget: a launcher's Profile subclass sets a longer one (resume-056a's
+        # installer was cut at 900 s, mid-build, under a launcher that grants two hours).
+        **({} if args.installer_timeout is None else {"installer_timeout": args.installer_timeout}),
         save_transcripts=args.save_transcripts,
         keep_caches=args.keep_caches,
         install_reuse=args.install_reuse,

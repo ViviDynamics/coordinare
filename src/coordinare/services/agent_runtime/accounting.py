@@ -1,6 +1,7 @@
 """Account for physical requests before inference and never replay token charges."""
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import time
@@ -32,6 +33,9 @@ def usage_of(reply: Reply) -> dict[str, int]:
     return {'input_tokens': reply.usage.input, 'output_tokens': reply.usage.output,
             'cache_read': reply.usage.cache_read, 'cache_write': reply.usage.cache_write}
 
+
+# Seconds waited before asking for a model's context window again; a miss after the last one holds the phase.
+CONTEXT_WINDOW_PAUSES = (2.0, 5.0)
 
 # The stop reasons nare reports as an unfinished turn (its loop's _UNFINISHED) rather than as a missing answer.
 UNFINISHED_STOP_REASONS = frozenset({'max_tokens', 'repetition', 'refusal'})
@@ -236,13 +240,17 @@ class BudgetTransport:
             vet(schema)
 
     async def context_window(self) -> int | None:
-        self.bridge.budget.check()
-        window = await self.inner.context_window()
-        if type(window) is not int or window <= 0:
-            self.bridge.failure_code = 'agent_context_unavailable'
-            refuse_agent('Configured model context window is unavailable.',
-                                            code=self.bridge.failure_code)
-        return window
+        """The model's context window, asked again after a miss: the transport's lookup is a short metadata request that
+        a busy gateway can fail to answer once (resume-056a: one reviewer of four timed out and held the attempt)."""
+        for pause in (*CONTEXT_WINDOW_PAUSES, None):
+            self.bridge.budget.check()
+            window = await self.inner.context_window()
+            if type(window) is int and window > 0:
+                return window
+            if pause is not None:
+                await asyncio.sleep(pause)
+        self.bridge.failure_code = 'agent_context_unavailable'
+        return refuse_agent('Configured model context window is unavailable.', code=self.bridge.failure_code)
 
     def declared_concurrency(self) -> int | None:
         hook = getattr(self.inner, 'declared_concurrency', None)

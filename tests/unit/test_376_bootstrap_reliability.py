@@ -797,6 +797,32 @@ def test_validation_installer_budget_reaches_execution_and_the_profile(tmp_path,
     assert json.loads((output / 'profile.json').read_text())['profile']['installer_timeout'] == seconds
 
 
+def test_an_unset_installer_budget_leaves_a_launcher_profile_its_own(tmp_path, monkeypatch):
+    """resume-056a: the flag's default overrode a launcher's two-hour Profile subclass and cut a build at 900 s."""
+    from dataclasses import dataclass
+
+    from scripts import validate_environment_repositories as validation
+
+    @dataclass(frozen=True)
+    class TwoHourProfile(validation.Profile):
+        installer_timeout: float = 7200
+
+    seen = []
+
+    async def execute(_args, _image, profile):
+        seen.append(profile.installer_timeout)
+        return [{'ready_at_validation': False}]
+
+    monkeypatch.setattr(validation, 'Profile', TwoHourProfile)
+    monkeypatch.setattr(validation, 'verify_image_code', lambda _image: {})
+    monkeypatch.setattr(validation, '_batch', execute)
+    base = ['fixture', '--snapshots', str(tmp_path), '--model', 'test', '--base-url', 'http://localhost:1',
+            '--image', 'fixture@sha256:' + 'a' * 64]
+    assert validation.main([*base, '--output', str(tmp_path / 'unset')]) == 1
+    assert validation.main([*base, '--output', str(tmp_path / 'set'), '--installer-timeout', '600']) == 1
+    assert seen == [7200, 600]
+
+
 def _shared_merge(*groups):
     from coordinare_service_inference.environment.models import ShardChecks
 

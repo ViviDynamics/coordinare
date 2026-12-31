@@ -375,11 +375,17 @@ async def test_phase_call_reservations_survive_domain_restart(tmp_path: Path) ->
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('window', [None, 0])
-async def test_missing_context_metadata_holds_before_nare_default_or_model_request(window: int | None) -> None:
+async def test_missing_context_metadata_holds_before_nare_default_or_model_request(
+        window: int | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    from coordinare.services.agent_runtime import accounting
     from coordinare.services.agent_runtime.nare_runtime import NareRuntime
+
+    monkeypatch.setattr(accounting, 'CONTEXT_WINDOW_PAUSES', (0.0, 0.0))
+    asked = []
 
     class UnknownWindow(ScriptedTransport):
         async def context_window(self) -> int | None:
+            asked.append(window)
             return window
     transport = UnknownWindow('{"accepted":true}')
     req = request(admit)
@@ -387,6 +393,25 @@ async def test_missing_context_metadata_holds_before_nare_default_or_model_reque
     assert result.status == 'held' and result.hold_code == 'agent_context_unavailable'
     assert not transport.requests and req.budget.calls == 0
     assert req.budget.agent_usage_unknown == 0
+    assert len(asked) == 3
+
+
+@pytest.mark.asyncio
+async def test_one_missed_context_lookup_is_asked_again_and_the_phase_runs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """resume-056a: one reviewer's metadata lookup timed out on a busy gateway and the whole attempt was held."""
+    from coordinare.services.agent_runtime import accounting
+    from coordinare.services.agent_runtime.nare_runtime import NareRuntime
+
+    monkeypatch.setattr(accounting, 'CONTEXT_WINDOW_PAUSES', (0.0, 0.0))
+    answers: list[int | None] = [None, 0]
+
+    class BusyGateway(ScriptedTransport):
+        async def context_window(self) -> int | None:
+            return answers.pop(0) if answers else await super().context_window()
+    transport = BusyGateway('{"accepted":true}')
+    result = await NareRuntime(transport=transport).run(request(admit))
+    assert result.status == 'accepted', result
+    assert not answers and transport.requests
 
 
 @pytest.mark.asyncio
