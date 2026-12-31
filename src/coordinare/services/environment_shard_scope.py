@@ -1550,9 +1550,8 @@ class ShardedScope:
         work = self.revision_batches(base, ledger)
         results = await run_pool(work, partial(self.revise_group, base=base, investigator=investigator),
                                  budget=budget, split=RevisionBatch.split, concurrency=self.concurrency)
-        definition, responses = combine_revisions(base, results, inputs=budget.scope_inputs,
-                                                  releasable=released_criteria(budget.scope_findings),
-                                                  reassessable=reopenings, amendable=amendments)
+        definition, responses = combine_revisions(base, results, inputs=budget.scope_inputs, grants=RevisionGrants(
+            releasable=released_criteria(budget.scope_findings), reassessable=reopenings, amendable=amendments))
         if definition.consolidated:
             # A folded criterion replaced by a revision no longer has a consolidation record.
             live = {criterion.id for criterion in definition.criteria}
@@ -1731,10 +1730,21 @@ def apply_consolidation(criteria: Sequence[ScopeCriterionProposal], groups: Sequ
     return list(result.values()), records
 
 
+@dataclass(frozen=True)
+class RevisionGrants:
+    """The existing criteria a revision round may release, reassess or amend."""
+
+    releasable: Collection[str] = ()
+    reassessable: Collection[str] = ()
+    amendable: Collection[str] = ()
+
+
+NO_GRANTS = RevisionGrants()
+
+
 def combine_revisions(base: ScopeDefinition, results: Sequence[tuple[ScopeRevision, list[FindingResponse]]], *,
-                      inputs: Mapping[str, str], releasable: Collection[str] = (),
-                      reassessable: Collection[str] = (),
-                      amendable: Collection[str] = ()) -> tuple[ScopeDefinition, list[FindingResponse]]:
+                      inputs: Mapping[str, str],
+                      grants: RevisionGrants = NO_GRANTS) -> tuple[ScopeDefinition, list[FindingResponse]]:
     """Apply every group's revision in order. Identical additions collapse; a response naming a criterion another
     group reassessed follows it to its replacement. Genuinely conflicting reassessments hold."""
     definition, responses, replaced = base, [], {}
@@ -1749,7 +1759,8 @@ def combine_revisions(base: ScopeDefinition, results: Sequence[tuple[ScopeRevisi
         change = revision.model_copy(update={'base_digest': definition.digest(), 'add': additions, 'reassess': reassess})
         try:
             definition = apply_scope_revision(definition, change, inspected_inputs=dict(inputs),
-                                              releasable=releasable, reassessable=reassessable, amendable=amendable)
+                                              releasable=grants.releasable, reassessable=grants.reassessable,
+                                              amendable=grants.amendable)
         except (PydanticCustomError, ValidationError):
             _fail('scope_revision_conflict')
         replaced.update({item.criterion_id: criterion_id(item.criterion) for item in revision.reassess})
@@ -1844,6 +1855,7 @@ def shard_plan_summary(plan: ShardPlan) -> dict[str, Any]:
 
 
 __all__ = [
+    'RevisionGrants',
     'ShardPlan',
     'ShardedScope',
     'build_plan',

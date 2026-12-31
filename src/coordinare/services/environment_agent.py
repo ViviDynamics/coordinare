@@ -466,15 +466,15 @@ def _scope_example(*, assigned: bool) -> str:
     """Show one complete criterion without putting any repository content into the instructions."""
     responses = ('[{"finding_id":"F0001","rationale":"Added the local preview.","sources":["guide.md"],'
                  '"affected_ids":[]}]' if assigned else '[]')
-    return (
+    return ''.join((
         'Write "finding_responses" first, then "scope". The only key inside "scope" is "criteria". '
         'Each criterion contains its own usability and runtime_needs. Only an entry in finding_responses '
         'can have affected_ids. Follow this fictional example for nesting. Replace the example values with '
         'your own source-backed criteria and use only assigned finding IDs.\n'
-        '{"finding_responses":' + responses + ',"scope":{"criteria":[{"description":"Preview a local drawing.",'
+        '{"finding_responses":', responses, ',"scope":{"criteria":[{"description":"Preview a local drawing.",'
         '"sources":["guide.md"],"applicability":"required","rationale":"The guide requires offline previews.",'
-        '"usability":"The preview opens the sample drawing.","runtime_needs":["local drawing renderer"]}]}}\n'
-    )
+        '"usability":"The preview opens the sample drawing.","runtime_needs":["local drawing renderer"]}]}}\n',
+    ))
 
 
 def _answer_schema(request: EnvironmentPhaseRequest) -> JsonObject:
@@ -507,6 +507,8 @@ def _answer_schema(request: EnvironmentPhaseRequest) -> JsonObject:
 
 
 _EXAMPLE_FIXES = {'check-export': {'changed_id': 'check-export', 'reason': 'The check now uses the documented export flag.'}}
+# A complete worked answer is shown only for a ledger this small.
+_EXAMPLE_DECISIONS = 4
 
 
 def _repair_review_example(identifiers: list[str], *, has_roots: bool) -> str:
@@ -528,7 +530,7 @@ def _repair_review_example(identifiers: list[str], *, has_roots: bool) -> str:
         ' Write outcome_evidence last. Only assigned criterion IDs may be keys inside it.\n'
     )
     # Each additional example decision costs context. Never illustrate a partial list as a complete answer.
-    if len(identifiers) > 4 or not all(isinstance(key, str) and re.fullmatch('F[0-9]{4}', key) for key in identifiers):
+    if len(identifiers) > _EXAMPLE_DECISIONS or not all(isinstance(key, str) and re.fullmatch('F[0-9]{4}', key) for key in identifiers):
         return guidance
     example = {'assessment': {
         'verdict': 'accept',
@@ -544,9 +546,9 @@ def _repair_review_example(identifiers: list[str], *, has_roots: bool) -> str:
             {'command_id': 'check-export', 'excerpt': 'verify export', 'demonstrates': 'Exercises the local file writer.'},
         ]},
     }}
-    return (guidance + 'Fictional approval example. Only check-export (tool verify export) is eligible for '
-            'positions 1 and 2. The separate tool --version check is ineligible. Replace the example values '
-            'and judge each finding on the evidence in this task.\n' + json.dumps(example, separators=(',', ':')) + '\n')
+    return ''.join((guidance, 'Fictional approval example. Only check-export (tool verify export) is eligible for '
+                    'positions 1 and 2. The separate tool --version check is ineligible. Replace the example values '
+                    'and judge each finding on the evidence in this task.\n', json.dumps(example, separators=(',', ':')), '\n'))
 
 
 def _assessment_examples(schema: JsonObject, *, has_roots: bool = False) -> str:
@@ -567,7 +569,7 @@ def _assessment_examples(schema: JsonObject, *, has_roots: bool = False) -> str:
             '{"decisions":[{"finding_id":"F0001","status":"resolved","rationale":"The export now round-trips.",'
             '"sources":["guide.md"]}]}\n'
         )
-    return (
+    return ''.join((
         ' Read the actual candidate argv before choosing a verdict. Use the guide to establish the required '
         'operation. Check what each eligible command actually does, including its subcommand and flags. '
         'A command shown only in the guide cannot prove the candidate works. If no eligible command proves '
@@ -583,21 +585,21 @@ def _assessment_examples(schema: JsonObject, *, has_roots: bool = False) -> str:
         'and no open decisions. If check-export runs only "tool list" and the guide requires verifying an '
         'export, use revise with a finding like this.\n'
         '{"findings":[{"category":"coverage","issue":"The check lists files without verifying the export.",'
-        '"sources":["guide.md"],"affected_ids":["check-export"]}]}\n'
-        + decision +
+        '"sources":["guide.md"],"affected_ids":["check-export"]}]}\n',
+        decision,
         'For acceptance, use the actual observation_counts. Here the repaired check-export verifies the export '
         'for one criterion with count 2. Copy a short exact substring of its argv joined with single spaces. '
         'For example, ["tool","verify","export","two words"] becomes "tool verify export two words". '
         'Do not add shell quotes or copy punctuation from the guide. '
         'Omit criterion_rulings unless required_criterion_ids is supplied. A ruling contains only criterion_id, '
-        'verdict and rationale. Put sources on the assessment, findings or decisions. '
-        + root_fix_guidance(has_roots=has_roots) +
-        ' Write outcome_evidence last. After the last array close the evidence map, assessment and outer object.\n'
-        + ('{"root_fixes":' + json.dumps(_EXAMPLE_FIXES, separators=(',', ':')) + ',' if has_roots else '{') +
+        'verdict and rationale. Put sources on the assessment, findings or decisions. ',
+        root_fix_guidance(has_roots=has_roots),
+        ' Write outcome_evidence last. After the last array close the evidence map, assessment and outer object.\n',
+        ('{"root_fixes":' + json.dumps(_EXAMPLE_FIXES, separators=(',', ':')) + ',' if has_roots else '{'),
         '"outcome_evidence":{"criterion-id":[{"command_id":"check-export","excerpt":"verify export",'
         '"demonstrates":"Reads back the exported rows."},{"command_id":"check-export","excerpt":"verify export",'
-        '"demonstrates":"Exercises the local file writer."}]}}\n'
-    )
+        '"demonstrates":"Exercises the local file writer."}]}}\n',
+    ))
 
 
 def _finding_response_instructions(request: EnvironmentPhaseRequest) -> str:
@@ -645,6 +647,135 @@ def _finding_response_instructions(request: EnvironmentPhaseRequest) -> str:
     return instructions
 
 
+def _legal_fields(request: EnvironmentPhaseRequest, schema: JsonObject) -> str:
+    """Keep the short list of legal response fields tied to the active declaration."""
+    declaration = schema.get('properties', {}).get(request.envelope, {})
+    reference = declaration.get('$ref', '')
+    if reference.startswith('#/$defs/'):
+        declaration = schema.get('$defs', {}).get(reference.removeprefix('#/$defs/'), {})
+    if declaration.get('additionalProperties') is False and (fields := declaration.get('properties')):
+        if request.review_requirements and not request.review_requirements.repairs:
+            fields = [name for name in fields if name != 'root_fixes']
+        return (f' Only include these fields inside "{request.envelope}" ({", ".join(fields)}). '
+                'Follow the schema for required fields.')
+    return ''
+
+
+def _review_instructions(request: EnvironmentPhaseRequest, schema: JsonObject) -> str:
+    if request.envelope == 'scope_assessment':
+        instructions = (
+            ' Judge the completeness of the proposed scope against the source. Record positive evidence in '
+            'rationale. Findings are blocking gaps only. For accept use "findings":[], with no source_gap '
+            'decisions or inspection requests. Use "decisions":[] when no findings were assigned. '
+            'If a gap remains, preserve it and request revision. Do not discard a concern to justify approval.'
+        )
+    else:
+        instructions = _assessment_examples(schema, has_roots=bool(
+            request.review_requirements and request.review_requirements.repairs))
+    if request.envelope == 'assessment' and request.observation_counts:
+        instructions += (' To accept, match each outcome_evidence array length to its observation_counts '
+                         'value. Position 1 is usability, followed by runtime needs in order. For each position '
+                         'copy a command_id from eligible_commands for that criterion and position. '
+                         'permitted_manifest_ids is for findings. It does not establish eligibility as proof. '
+                         'Repeat a command with a separate explanation for each outcome it proves. '
+                         'If none demonstrates the outcome, revise with a concrete finding.')
+    instructions += (' Do not copy input criteria into the answer. '
+                     'Cite only inspected repository paths in sources. The task packet is internal, '
+                     f'so never cite {PACKET_SOURCE}. Return one JSON document. Keep every review field '
+                     f'inside the "{request.envelope}" object and close both objects.')
+    if request.envelope == 'scope_assessment':
+        instructions += ' The final two braces are }}.'
+    return instructions
+
+
+def _phase_instructions(request: EnvironmentPhaseRequest, schema: JsonObject, *, answer_only: bool) -> str:
+    instructions = request.instructions
+    if 'finding_responses' in schema.get('required', ()):
+        instructions += _finding_response_instructions(request)
+    if answer_only or request.envelope in REVIEW_ENVELOPES:
+        instructions += _legal_fields(request, schema)
+    if request.envelope in REVIEW_ENVELOPES:
+        instructions += _review_instructions(request, schema)
+    return instructions
+
+
+def _dropped_repairs(tool_state: PhaseToolState, answer: JsonObject, envelope: str) -> list[AdmissionIssue]:
+    """A schema correction must resubmit the valid repair records its refused draft carried."""
+    if not tool_state.pending_repairs:
+        return []
+    missing = tool_state.pending_repairs - repair_record_ids(answer, envelope)
+    if missing:
+        return [AdmissionIssue('repair_records_dropped', 'The schema correction lost valid repair records: '
+                               + _json(sorted(missing)[:32]),
+                               guidance='Resubmit their fixes together with the corrected records.')]
+    tool_state.pending_repairs.clear()
+    return []
+
+
+def _unmet_preconditions(request: EnvironmentPhaseRequest, evidence: EvidenceStore,
+                         answer: JsonObject) -> list[AdmissionIssue]:
+    """What must hold before the domain validates an answer: finished reads and the declared envelope."""
+    for tool_owner in (request.source_tools, request.observations):
+        if tool_owner is not None and (issues := tool_owner.issues()):
+            return issues
+    if evidence.remaining_required:
+        return [AdmissionIssue('review_evidence_unread', 'Read every required evidence page before judgment.',
+                               guidance='Call review_evidence({}) repeatedly until unread_count is zero; do not supply page IDs.')]
+    if request.require_source and (request.source_tools is None or not request.source_tools.inspection.inputs):
+        return [AdmissionIssue('source_evidence_required', 'Read pinned source using read_source before answering.')]
+    if request.envelope not in answer or not isinstance(answer[request.envelope], dict):
+        return [AdmissionIssue('agent_envelope_invalid', 'Return the declared final envelope.')]
+    return []
+
+
+def _diagnostics(request: EnvironmentPhaseRequest, evidence: EvidenceStore, answer: object, *,
+                 review: bool) -> list[AdmissionIssue]:
+    issues = _diagnose_review(request, evidence, answer) if review else []
+    if request.additional_diagnostics is not None:
+        issues.extend(request.additional_diagnostics.inspect(answer))
+    if request.on_validation_issue:
+        for issue in issues:
+            request.on_validation_issue(issue.code, issue.location, None)
+    return issues
+
+
+def _checkpoint_key(request: EnvironmentPhaseRequest, identity: AgentIdentity) -> str | None:
+    if request.checkpoint_key is not None:
+        return request.checkpoint_key
+    return next((reference.key for reference in request.budget.agent_checkpoints.values()
+                 if reference.identity == identity), None)
+
+
+def _rejection_issues(request: EnvironmentPhaseRequest, errors: list[JsonObject],
+                      exc: Exception) -> list[AdmissionIssue]:
+    if request.on_validation_issue:
+        for error in errors:
+            request.on_validation_issue(error['code'], tuple(error.get('location', ())),
+                                        getattr(exc, 'rule', None))
+    # Nare renders message/location/guidance, not arbitrary error fields.
+    # Preserve the domain's already-sanitized IDs, bounds and repair details
+    # in the message instead of reducing them to generic guidance.
+    return [AdmissionIssue(error['code'], _json(error),
+            location=tuple(error.get('location', ()))) for error in errors]
+
+
+def _raise_unless_accepted(request: EnvironmentPhaseRequest, result: AgentResult,
+                           terminal_error: EnvironmentDiscoveryError | None) -> None:
+    if result.status == 'cancelled':
+        # The budget is shared by every agent in a pool. When one agent's provider request fails, the pool cancels
+        # its siblings, and each cancelled sibling still checkpoints the attempt. A cancellation code written here
+        # reached those checkpoints and held a resumable attempt (a large-monorepo run). The caller that owns the
+        # cancellation records it ("attempt_cancelled"); the failure that caused it keeps its own code.
+        raise asyncio.CancelledError
+    if terminal_error is not None:
+        raise terminal_error
+    if request.source_tools is not None and request.source_tools.failure is not None:
+        raise request.source_tools.failure
+    if result.status != 'accepted' or result.answer is None:
+        message = f'Native phase did not produce an admitted result ({result.hold_code or "agent_incomplete"}).'
+        raise EnvironmentDiscoveryError(message, code=result.hold_code or 'agent_incomplete', detail=result.hold_detail)
+
+
 async def run_environment_phase(request: EnvironmentPhaseRequest) -> PhaseResult:
     """An admitted assessment can still reject the environment it assesses."""
     request.budget.check()
@@ -662,45 +793,8 @@ async def run_environment_phase(request: EnvironmentPhaseRequest) -> PhaseResult
         *((request.observations.tool(), request.observations.reread_tool()) if request.observations else ()))
     evidence_tools = tuple(classified_evidence_tool(tool) for tool in (stage.tool, *navigation))
     tools = (*evidence_tools, *request.tools)
-    instructions = request.instructions
     schema = _answer_schema(request)
-    if 'finding_responses' in schema.get('required', ()):
-        instructions += _finding_response_instructions(request)
-    if answer_only or request.envelope in REVIEW_ENVELOPES:
-        # Keep the short list of legal response fields tied to the active declaration.
-        declaration = schema.get('properties', {}).get(request.envelope, {})
-        reference = declaration.get('$ref', '')
-        if reference.startswith('#/$defs/'):
-            declaration = schema.get('$defs', {}).get(reference.removeprefix('#/$defs/'), {})
-        if declaration.get('additionalProperties') is False and (fields := declaration.get('properties')):
-            if request.review_requirements and not request.review_requirements.repairs:
-                fields = [name for name in fields if name != 'root_fixes']
-            instructions += (f' Only include these fields inside "{request.envelope}" ({", ".join(fields)}). '
-                             'Follow the schema for required fields.')
-    if request.envelope in REVIEW_ENVELOPES:
-        if request.envelope == 'scope_assessment':
-            instructions += (
-                ' Judge the completeness of the proposed scope against the source. Record positive evidence in '
-                'rationale. Findings are blocking gaps only. For accept use "findings":[], with no source_gap '
-                'decisions or inspection requests. Use "decisions":[] when no findings were assigned. '
-                'If a gap remains, preserve it and request revision. Do not discard a concern to justify approval.'
-            )
-        else:
-            instructions += _assessment_examples(schema, has_roots=bool(
-                request.review_requirements and request.review_requirements.repairs))
-        if request.envelope == 'assessment' and request.observation_counts:
-            instructions += (' To accept, match each outcome_evidence array length to its observation_counts '
-                             'value. Position 1 is usability, followed by runtime needs in order. For each position '
-                             'copy a command_id from eligible_commands for that criterion and position. '
-                             'permitted_manifest_ids is for findings. It does not establish eligibility as proof. '
-                             'Repeat a command with a separate explanation for each outcome it proves. '
-                             'If none demonstrates the outcome, revise with a concrete finding.')
-        instructions += (' Do not copy input criteria into the answer. '
-                         'Cite only inspected repository paths in sources. The task packet is internal, '
-                         f'so never cite {PACKET_SOURCE}. Return one JSON document. Keep every review field '
-                         f'inside the "{request.envelope}" object and close both objects.')
-        if request.envelope == 'scope_assessment':
-            instructions += ' The final two braces are }}.'
+    instructions = _phase_instructions(request, schema, answer_only=answer_only)
     diagnostics_policy = (REVIEW_DIAGNOSTICS_POLICY
         if request.envelope in REVIEW_ENVELOPES and request.source_tools is not None else None)
     extra = request.additional_diagnostics
@@ -739,36 +833,17 @@ async def run_environment_phase(request: EnvironmentPhaseRequest) -> PhaseResult
     terminal_error: EnvironmentDiscoveryError | None = None
 
     async def diagnose(answer: object) -> list[AdmissionIssue]:
-        issues = _diagnose_review(request, evidence, answer) if diagnostics_policy is not None else []
-        if extra is not None:
-            issues.extend(extra.inspect(answer))
-        if request.on_validation_issue:
-            for issue in issues:
-                request.on_validation_issue(issue.code, issue.location, None)
-        return issues
+        return _diagnostics(request, evidence, answer, review=diagnostics_policy is not None)
 
     async def check(answer: JsonObject) -> list[AdmissionIssue]:
         nonlocal value, admitted, terminal_error
         if has_diagnostics and (diagnostics := await diagnose(answer)):
             return diagnostics
-        if tool_state.pending_repairs:
-            missing = tool_state.pending_repairs - repair_record_ids(answer, request.envelope)
-            if missing:
-                return [AdmissionIssue('repair_records_dropped', 'The schema correction lost valid repair records: '
-                                       + _json(sorted(missing)[:32]),
-                                       guidance='Resubmit their fixes together with the corrected records.')]
-            tool_state.pending_repairs.clear()
+        if dropped := _dropped_repairs(tool_state, answer, request.envelope):
+            return dropped
         candidate = deepcopy(answer)
-        for tool_owner in (request.source_tools, request.observations):
-            if tool_owner is not None and (issues := tool_owner.issues()):
-                return issues
-        if evidence.remaining_required:
-            return [AdmissionIssue('review_evidence_unread', 'Read every required evidence page before judgment.',
-                                   guidance='Call review_evidence({}) repeatedly until unread_count is zero; do not supply page IDs.')]
-        if request.require_source and (request.source_tools is None or not request.source_tools.inspection.inputs):
-            return [AdmissionIssue('source_evidence_required', 'Read pinned source using read_source before answering.')]
-        if request.envelope not in answer or not isinstance(answer[request.envelope], dict):
-            return [AdmissionIssue('agent_envelope_invalid', 'Return the declared final envelope.')]
+        if unmet := _unmet_preconditions(request, evidence, answer):
+            return unmet
         try:
             value = request.validate(candidate if request.validate_envelope else candidate[request.envelope])
         except (EnvironmentDiscoveryError, PydanticCustomError, ValidationError) as exc:
@@ -778,48 +853,24 @@ async def run_environment_phase(request: EnvironmentPhaseRequest) -> PhaseResult
             except EnvironmentDiscoveryError as fatal:
                 terminal_error = fatal
                 raise
-            if request.on_validation_issue:
-                for error in errors:
-                    request.on_validation_issue(error['code'], tuple(error.get('location', ())),
-                                                getattr(exc, 'rule', None))
-            # Nare renders message/location/guidance, not arbitrary error fields.
-            # Preserve the domain's already-sanitized IDs, bounds and repair details
-            # in the message instead of reducing them to generic guidance.
-            return [AdmissionIssue(error['code'], _json(error),
-                    location=tuple(error.get('location', ()))) for error in errors]
+            return _rejection_issues(request, errors, exc)
         admitted = candidate
         return []
 
-    checkpoint_key = request.checkpoint_key
-    if checkpoint_key is None:
-        checkpoint_key = next((reference.key for reference in request.budget.agent_checkpoints.values()
-                               if reference.identity == identity), None)
     task = _phase_task(request, evidence, answer_only=answer_only, protect=protect, review=diagnostics_policy is not None)
     result = await request.runtime.run(AgentRequest(identity=identity,
         instructions=instructions, task=task,
         answer_schema=schema, check=check, budget=request.budget, allowed_tools=tools,
         diagnose=diagnose if has_diagnostics else None,
         evidence_tools=frozenset(tool.name for tool in evidence_tools),
-        checkpoint_key=checkpoint_key, checkpoint_store=request.checkpoint_store,
+        checkpoint_key=_checkpoint_key(request, identity), checkpoint_store=request.checkpoint_store,
         evidence_catalog=evidence, event_sink=request.event_sink,
         phase_deadline=time.monotonic() + request.phase_timeout_seconds, phase_max_calls=request.max_model_calls,
         max_output_bytes=request.max_output_bytes, max_context_bytes=request.max_context_bytes,
         shard_corrections=request.shard_corrections, effects=request.effects,
         tool_state=tool_state, schema_refusal=remember_draft if protect else None,
         prerequisites=request.prerequisites, request_stage=stage))
-    if result.status == 'cancelled':
-        # The budget is shared by every agent in a pool. When one agent's provider request fails, the pool cancels
-        # its siblings, and each cancelled sibling still checkpoints the attempt. A cancellation code written here
-        # reached those checkpoints and held a resumable attempt (a large-monorepo run). The caller that owns the
-        # cancellation records it ("attempt_cancelled"); the failure that caused it keeps its own code.
-        raise asyncio.CancelledError
-    if terminal_error is not None:
-        raise terminal_error
-    if request.source_tools is not None and request.source_tools.failure is not None:
-        raise request.source_tools.failure
-    if result.status != 'accepted' or result.answer is None:
-        message = f'Native phase did not produce an admitted result ({result.hold_code or "agent_incomplete"}).'
-        raise EnvironmentDiscoveryError(message, code=result.hold_code or 'agent_incomplete', detail=result.hold_detail)
+    _raise_unless_accepted(request, result, terminal_error)
     if admitted is None:
         refuse_agent('Native result has no admission receipt.', code='agent_check_failed')
     return PhaseResult(admitted[request.envelope], value, result, evidence)

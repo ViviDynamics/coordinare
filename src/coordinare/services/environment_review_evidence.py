@@ -134,19 +134,23 @@ def _declared_env(activation: dict[str, str], command: Command) -> dict[str, str
 _RUBY_STDIN = re.compile(
     r"""[ \t]*((?:bundle[ \t]+exec[ \t]+)?ruby(?:[ \t]+-r[\w./-]+)*)[ \t]*<<[ \t]*(['"])([A-Za-z_]\w*)\2[ \t]*""",
 )
+# A shell given one script: the shell, its -c flag and the script.
+_SHELL_SCRIPT_WORDS = 3
+# A here-document has an opening line, at least one body line and its closing word.
+_MIN_HEREDOC_LINES = 3
 
 
 def _client_segments(command: Command) -> Iterator[list[str]]:
     """A single Ruby here-document can name a client. Never parse its body as shell commands."""
     argv = command.argv
-    if (len(argv) != 3 or argv[0].rsplit('/', 1)[-1] not in _SHELLS or argv[1] not in {'-c', '-lc'}
+    if (len(argv) != _SHELL_SCRIPT_WORDS or argv[0].rsplit('/', 1)[-1] not in _SHELLS or argv[1] not in {'-c', '-lc'}
             or '<<' not in argv[2]):
         yield from _segments(command)
         return
     lines = argv[2].rstrip('\n').split('\n')
     if re.fullmatch(r'[ \t]*set[ \t]+-(?:[eux]+|[eux]*o[ \t]+pipefail)[ \t]*', lines[0]):
         lines = lines[1:]
-    if len(lines) < 3 or not (match := _RUBY_STDIN.fullmatch(lines[0])):
+    if len(lines) < _MIN_HEREDOC_LINES or not (match := _RUBY_STDIN.fullmatch(lines[0])):
         return
     body = lines[1:-1]
     if lines[-1] == match[3] and match[3] not in body and any(line.strip() for line in body):
@@ -203,6 +207,10 @@ def _removes_without_volumes(words: list[str]) -> bool:
     return not any(arg == '--volumes' or re.fullmatch('-[fv]*v[fv]*', arg) for arg in words[2:])
 
 
+# A container start names at least the runtime, run and an image.
+_MIN_RUN_WORDS = 3
+
+
 def _service_defaults(manifest: EnvironmentManifest) -> list[str]:
     """An activated login reaches a bare container. Its image may or may not initialize that account."""
     if not manifest.runtime:
@@ -215,7 +223,7 @@ def _service_defaults(manifest: EnvironmentManifest) -> list[str]:
     result = []
     for service in manifest.services:
         argv = service.start.argv
-        if (not service.required or service.init or len(argv) < 3
+        if (not service.required or service.init or len(argv) < _MIN_RUN_WORDS
                 or argv[0].rsplit('/', 1)[-1] not in {'docker', 'podman'} or argv[1] != 'run'
                 or any(arg.startswith(('-e', '-v', '--env', '--volume', '--mount', '--secret', '--entrypoint'))
                        for arg in argv[2:])):
@@ -254,6 +262,26 @@ def _compose_projects(command: Command, actions: Collection[str]) -> Iterator[tu
             yield (command.cwd, *files), names[0]
 
 
+def _review_hints(check: Command, programs: list[list[str]], builds: Mapping[tuple[str, ...], set[str]],
+                  provided: Collection[str]) -> list[str]:
+    """What a reviewer is asked to verify about one visible required check."""
+    hints = []
+    if builds and any(files in builds and project not in builds[files]
+                      for files, project in _compose_projects(check, {'up', 'run'})):
+        hints.append('verify_compose_project')
+    # An operator may supply these at execution. The reviewer's own environment is irrelevant.
+    if any(key not in provided and value == '${' + key + '}' for key, value in check.env.items()):
+        hints.append('verify_runtime_provider')
+    if any(re.search(r"""\brequire[\s(]+['"]""", code) for words in programs for code in _ruby_programs(words)):
+        hints.append('verify_ruby_load_paths')
+    if any(words[:2] in (['docker', 'run'], ['podman', 'run']) and '--rm' not in words for words in programs):
+        traps = [step for words in programs if len(words) > 1 and words[0] == 'trap'
+                 for step in _simple_commands(words[1])]
+        if any(_removes_without_volumes(words) for words in [*programs, *traps]):
+            hints.append('verify_anonymous_volumes')
+    return hints
+
+
 def _check_context(manifest: EnvironmentManifest, visible: Collection[str] | None) -> dict[str, Any]:
     """Review hints only. Include other authors' shared state effects without forwarding URLs, headers or scripts."""
     hints: dict[str, list[str]] = {}
@@ -275,19 +303,8 @@ def _check_context(manifest: EnvironmentManifest, visible: Collection[str] | Non
                     resets.setdefault(port, []).append(check.id)
         if not check.required or (visible is not None and check.id not in visible):
             continue
-        if builds and any(files in builds and project not in builds[files]
-                          for files, project in _compose_projects(check, {'up', 'run'})):
-            hints.setdefault(check.id, []).append('verify_compose_project')
-        # An operator may supply these at execution. The reviewer's own environment is irrelevant.
-        if any(key not in provided and value == '${' + key + '}' for key, value in check.env.items()):
-            hints.setdefault(check.id, []).append('verify_runtime_provider')
-        if any(re.search(r"""\brequire[\s(]+['"]""", code) for words in programs for code in _ruby_programs(words)):
-            hints.setdefault(check.id, []).append('verify_ruby_load_paths')
-        if any(words[:2] in (['docker', 'run'], ['podman', 'run']) and '--rm' not in words for words in programs):
-            traps = [step for words in programs if len(words) > 1 and words[0] == 'trap'
-                     for step in _simple_commands(words[1])]
-            if any(_removes_without_volumes(words) for words in [*programs, *traps]):
-                hints.setdefault(check.id, []).append('verify_anonymous_volumes')
+        if found := _review_hints(check, programs, builds, provided):
+            hints.setdefault(check.id, []).extend(found)
     shared = [{'port': port, 'commands': list(dict.fromkeys(users[port])), 'resets': list(dict.fromkeys(ids))}
               for port, ids in resets.items() if len(set(users[port])) > 1
               and (visible is None or set(users[port]).intersection(visible))]
@@ -424,15 +441,8 @@ class ReviewRequirements:
         return {'permitted_manifest_ids': self.permitted_manifest_ids, 'approval_requirements': self.approval,
                 **self.check_context}
 
-    def validate(self, proposal: CoverageAssessmentProposal) -> None:
-        if proposal.verdict != 'accept':
-            return
-        for index, ruling in enumerate(proposal.criterion_rulings):
-            if ruling.verdict != 'accept':
-                refuse_finding('Resolve every revise ruling before accepting.',
-                               location=('assessment', 'criterion_rulings', str(index), 'verdict'),
-                               rule='unresolved_criterion')
-        # Keep the full list for correction, plus a precise field and rule for the first failure.
+    def _evidence_faults(self, proposal: CoverageAssessmentProposal) -> dict[str, tuple[tuple[str, ...], str]]:
+        """Keep the full list for correction, plus a precise field and rule for the first failure."""
         bad: dict[str, tuple[tuple[str, ...], str]] = {}
         for key, count in self.counts.items():
             observations = proposal.outcome_evidence.get(key, [])
@@ -449,12 +459,9 @@ class ReviewRequirements:
                 else:
                     continue
                 break
-        if bad or proposal.outcome_evidence.keys() - self.counts.keys():
-            key = next(iter(bad), '*')
-            field, rule = bad.get(key, ((), 'unassigned_criterion'))
-            refuse_finding(f'Invalid outcome_evidence for {list(bad)[:32]}. Follow observation_counts and quote eligible '
-                           'candidate commands in order. Omit unassigned criteria or revise with findings.',
-                           location=('assessment', 'outcome_evidence', key, *field), rule=rule)
+        return bad
+
+    def _root_fix_faults(self, proposal: CoverageAssessmentProposal) -> dict[str, tuple[tuple[str, ...], str]]:
         unresolved: dict[str, tuple[tuple[str, ...], str]] = {}
         for key, choices in self.repairs.items():
             fix = proposal.root_fixes.get(key)
@@ -464,6 +471,24 @@ class ReviewRequirements:
                 unresolved[key] = (('changed_id',), 'ineligible_root_change')
             elif not fix.reason.strip():
                 unresolved[key] = (('reason',), 'empty_root_reason')
+        return unresolved
+
+    def validate(self, proposal: CoverageAssessmentProposal) -> None:
+        if proposal.verdict != 'accept':
+            return
+        for index, ruling in enumerate(proposal.criterion_rulings):
+            if ruling.verdict != 'accept':
+                refuse_finding('Resolve every revise ruling before accepting.',
+                               location=('assessment', 'criterion_rulings', str(index), 'verdict'),
+                               rule='unresolved_criterion')
+        bad = self._evidence_faults(proposal)
+        if bad or proposal.outcome_evidence.keys() - self.counts.keys():
+            key = next(iter(bad), '*')
+            field, rule = bad.get(key, ((), 'unassigned_criterion'))
+            refuse_finding(f'Invalid outcome_evidence for {list(bad)[:32]}. Follow observation_counts and quote eligible '
+                           'candidate commands in order. Omit unassigned criteria or revise with findings.',
+                           location=('assessment', 'outcome_evidence', key, *field), rule=rule)
+        unresolved = self._root_fix_faults(proposal)
         if unresolved or proposal.root_fixes.keys() - self.repairs.keys():
             key = next(iter(unresolved), '*')
             field, rule = unresolved.get(key, ((), 'unassigned_root'))

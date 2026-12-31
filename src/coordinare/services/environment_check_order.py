@@ -13,6 +13,8 @@ if TYPE_CHECKING:
 
 
 _LOOPBACK = re.compile(r'(https?://(?:localhost|127\.0\.0\.1|\[::1\]):(\d{1,5}))(/[^?#]*)?(?:[?#].*)?')
+# One author's checks are already in its own order. Only two or more parts can be scheduled around each other.
+_MIN_INTERLEAVED_PARTS = 2
 
 
 def loopback_calls(words: list[str]) -> Iterator[tuple[str, int, str]]:
@@ -81,7 +83,7 @@ def interleave_checks(parts: Sequence[ShardChecks], health: set[str]) -> list[Co
     are local to assembling a candidate. Its actual commands and prerequisites still undergo full review.
     """
     checks = [c for part in parts for c in part.checks]
-    if len(parts) < 2 or not health:
+    if len(parts) < _MIN_INTERLEAVED_PARTS or not health:
         return checks
     reads: dict[tuple[str, str], list[tuple[int, str]]] = {}
     resets: dict[str, tuple[int, tuple[str, str]]] = {}

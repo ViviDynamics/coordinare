@@ -20,7 +20,7 @@ from coordinare_service_inference.environment.runtime import RuntimeEndpoint
 from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
 RECORD_GROUPS = ("requirements", "install", "checks", "services")
 
@@ -99,16 +99,8 @@ def apply_group_delta(base_part: Mapping[str, Any] | None, delta: Mapping[str, A
             "criterion_checks": {**(base.get("criterion_checks") or {}), **(delta.get("criterion_checks") or {})}}
 
 
-def repair_record_ids(answer: object, envelope: str) -> set[str]:
-    """Identify independently well-formed changes in a malformed repair. Never execute a rejected draft.
-
-    Only identities survive the correction. The author must send the complete corrected records, and normal
-    admission still judges the entire proposal, including whether those changes are inside the repair closure.
-    """
-    if not isinstance(answer, dict) or not isinstance(data := answer.get(envelope), dict):
-        return set()
+def _well_formed_record_ids(data: Mapping[str, Any], groups: Sequence[str]) -> set[str]:
     ids: set[str] = set()
-    groups = ('checks',) if envelope == 'shard_checks' else (*RECORD_GROUPS, 'local_credentials')
     for key in groups:
         records = data.get(key)
         if not isinstance(records, list):
@@ -121,6 +113,19 @@ def repair_record_ids(answer: object, envelope: str) -> set[str]:
             name = record['name' if key == 'local_credentials' else 'id']
             if re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', name):
                 ids.add(f'{key}/{name}')
+    return ids
+
+
+def repair_record_ids(answer: object, envelope: str) -> set[str]:
+    """Identify independently well-formed changes in a malformed repair. Never execute a rejected draft.
+
+    Only identities survive the correction. The author must send the complete corrected records, and normal
+    admission still judges the entire proposal, including whether those changes are inside the repair closure.
+    """
+    if not isinstance(answer, dict) or not isinstance(data := answer.get(envelope), dict):
+        return set()
+    groups = ('checks',) if envelope == 'shard_checks' else (*RECORD_GROUPS, 'local_credentials')
+    ids = _well_formed_record_ids(data, groups)
     if envelope == 'manifest' and isinstance(endpoints := data.get('runtime_endpoints'), list):
         for endpoint in endpoints[:32]:
             try:

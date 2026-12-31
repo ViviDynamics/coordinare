@@ -302,6 +302,10 @@ def check_groups(scope: ScopeContract) -> list[CheckGroup]:
             for index, offset in enumerate(range(0, len(required), CHECK_GROUP_SIZE))]
 
 
+# A program and a single flag, such as tool --version.
+DIAGNOSTIC_ARGV_WORDS = 2
+
+
 def global_summary(data: Mapping[str, Any]) -> dict[str, Any]:
     """What a check author may reference: global check ids, service lifecycle ids and activation."""
     services = []
@@ -314,7 +318,7 @@ def global_summary(data: Mapping[str, Any]) -> dict[str, Any]:
     # Advisory only. A criterion may legitimately require a particular version.
     diagnostics = sorted(check['id'] for check in checks if check.get('id')
                          and isinstance(argv := check.get('argv'), list)
-                         and len(argv) == 2 and argv[1] in ('--version', '--help'))
+                         and len(argv) == DIAGNOSTIC_ARGV_WORDS and argv[1] in ('--version', '--help'))
     return {'services': services, 'readiness_ids': sorted(readiness), 'activation': data.get('activation', {}),
             'diagnostic_check_ids': diagnostics,
             'install_ids': [item.get('id') for item in data.get('install', []) or [] if isinstance(item, dict)],

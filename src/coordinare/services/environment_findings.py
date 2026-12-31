@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, TypedDict, Unpack
 
 from coordinare_service_inference.environment.findings import (
     TEXT_BYTES,
@@ -32,12 +32,19 @@ CURRENT_REVIEW_VERSION = 2
 RELEASE_CATEGORIES = frozenset({'remote_state', 'runtime_network', 'deployment_image'})
 
 
+class HoldAttribution(TypedDict, total=False):
+    """EnvironmentDiscoveryError's own attribution arguments, with its defaults."""
+
+    global_owned: bool
+    ids: Iterable[str]
+
+
 class FindingValidationError(EnvironmentDiscoveryError):
     """Trusted diagnostic for correcting finding structure, never model prose."""
 
-    def __init__(self, message: str, *, code: str, location: tuple[str, ...], global_owned: bool = False,
-                 ids: Iterable[str] = (), rule: str | None = None) -> None:
-        super().__init__(message, code=code, global_owned=global_owned, ids=ids)
+    def __init__(self, message: str, *, code: str, location: tuple[str, ...], rule: str | None = None,
+                 **attribution: Unpack[HoldAttribution]) -> None:
+        super().__init__(message, code=code, **attribution)
         self.location = location
         self.rule = rule
 

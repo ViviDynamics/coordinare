@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import re
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict, Unpack
 
 from coordinare_service_inference.environment.findings import REVIEW_RATIONALE_BYTES, TEXT_BYTES
 
@@ -44,6 +44,8 @@ def text_bound(field: str) -> tuple[int, int]:
     maximum = REVIEW_RATIONALE_MAX_UTF8_BYTES if field == 'rationale' else REVIEW_TEXT_MAX_UTF8_BYTES
     return maximum, maximum * 4 // 5
 UTF8_BYTES_PER_WORD = 6
+# One correction names at most this many command faults, and this many root faults.
+MAX_SECTION_ISSUES = 8
 
 
 def exact_command_excerpt(excerpt: str, command_text: str) -> bool:
@@ -141,8 +143,8 @@ def _command_issues(evidence: dict[str, Any], requirements: ApprovalRequirements
                 if isinstance(item.get('demonstrates'), str) and not item['demonstrates'].strip():
                     issues.append(AdmissionIssue('review_empty_explanation',
                         'Explain how the command proves this outcome.', (*location, 'demonstrates')))
-                if len(issues) >= 8:
-                    return issues[:8]
+                if len(issues) >= MAX_SECTION_ISSUES:
+                    return issues[:MAX_SECTION_ISSUES]
     return issues
 
 
@@ -174,21 +176,127 @@ def _root_issues(fixes: object, changes: Mapping[str, list[str]]) -> list[Admiss
         if allowed and isinstance(reason, str) and not reason.strip():
             issues.append(AdmissionIssue('review_root_reason',
                 'Explain how the change addresses the failure.', (*location, 'reason')))
-        if len(issues) >= 8:
-            return issues[:8]
+        if len(issues) >= MAX_SECTION_ISSUES:
+            return issues[:MAX_SECTION_ISSUES]
     return issues
 
 
-def review_response_diagnostics(candidate: object, *, envelope: str,
-                                inspected: Mapping[str, str],
-                                approval_requirements: ApprovalRequirements | None = None,
-                                command_text: Mapping[str, str] | None = None,
-                                permitted_manifest_ids: Sequence[str] | None = None) -> list[AdmissionIssue]:
+def _acceptance_issues(assessment: dict[str, Any], requirements: ApprovalRequirements,
+                       command_text: Mapping[str, str] | None) -> list[AdmissionIssue]:
+    issues: list[AdmissionIssue] = []
+    evidence = assessment.get('outcome_evidence', {})
+    if isinstance(evidence, dict):
+        mismatches = []
+        for key, expected in requirements['observation_counts'].items():
+            observations = evidence.get(key, [])
+            if isinstance(observations, list) and len(observations) != expected:
+                mismatches.append(f'{key} expected {expected}, received {len(observations)}')
+        if mismatches:
+            issues.append(AdmissionIssue('review_outcome_count',
+                diagnostic_message('incomplete outcome_evidence', {
+                    'code': 'review_outcome_count', 'counts': mismatches[:16],
+                    'guidance': 'For acceptance, give one observation for usability followed by one per runtime '
+                                'need in order. Repeat the command with a separate explanation for each outcome '
+                                'it proves. If evidence is insufficient, revise with findings.'}),
+                ('assessment', 'outcome_evidence')))
+        issues.extend(_command_issues(evidence, requirements, command_text))
+    issues.extend(_root_issues(assessment.get('root_fixes', {}), requirements['root_changes']))
+    rulings = assessment.get('criterion_rulings')
+    if isinstance(rulings, list):
+        for index, ruling in enumerate(rulings):
+            if isinstance(ruling, dict) and ruling.get('verdict') == 'revise':
+                issues.append(AdmissionIssue('review_verdict_conflict',
+                    'Preserve unresolved criterion rulings and request revision.',
+                    ('assessment', 'criterion_rulings', index, 'verdict')))
+                break
+    return issues
+
+
+def _manifest_id_issues(location: tuple[str | int, ...], record: dict[str, Any],
+                        permitted: set[str]) -> list[AdmissionIssue]:
+    ids = record.get('affected_ids')
+    invalid_ids = ([index for index, key in enumerate(ids) if isinstance(key, str) and key not in permitted]
+                   if isinstance(ids, list) else [])
+    if not invalid_ids:
+        return []
+    return [AdmissionIssue('review_unknown_manifest_id',
+        diagnostic_message('affected_ids must reference permitted manifest records', {
+            'code': 'review_unknown_manifest_id', 'invalid_indices': invalid_ids[:16],
+            'remaining_invalid': max(0, len(invalid_ids) - 16),
+            'guidance': 'Keep the finding and valid references. At the listed zero-based indices, '
+                        'remove criterion IDs, finding IDs and other unlisted values. For a defective '
+                        'check use its candidate id from permitted_manifest_ids. Use [] only when '
+                        'no record applies.'}), (*location, 'affected_ids'))]
+
+
+def _citation_issues(location: tuple[str | int, ...], record: dict[str, Any], envelope: str,
+                     inspected: Mapping[str, str]) -> list[AdmissionIssue]:
+    sources = record.get('sources')
+    if not isinstance(sources, list):
+        return []
+    invalid = [index for index, path in enumerate(sources) if isinstance(path, str) and path not in inspected]
+    if not invalid:
+        return []
+    code = 'scope_citations_invalid' if envelope == 'scope_assessment' else 'review_citations_invalid'
+    details = {'code': code, 'invalid_source_indices': invalid, 'inspected_files': sorted(inspected)[:200],
+               'more_inspected_files': max(0, len(inspected) - 200),
+               'guidance': 'Read each uninspected cited file with read_source({"path":...}) before '
+               'answering. Preserve the evidence needed for the judgment and return the complete envelope.'
+               + packet_citation_note(sources, invalid)}
+    return [AdmissionIssue(code, diagnostic_message('cites files not yet read', details), (*location, 'sources'))]
+
+
+def _length_issues(location: tuple[str | int, ...], record: dict[str, Any], envelope: str) -> list[AdmissionIssue]:
+    issues = []
+    bounded_fields = (('rationale',) if envelope == 'scope_assessment' else ()) if len(location) == 1 else (
+        ('issue',) if location[1] == 'findings' else ('rationale',))
+    for field in bounded_fields:
+        value = record.get(field)
+        if not isinstance(value, str):
+            continue
+        try:
+            byte_length = len(value.encode('utf-8'))
+        except UnicodeEncodeError:
+            issues.append(AdmissionIssue('response_utf8_invalid', 'Use valid Unicode text.', (*location, field)))
+            continue
+        maximum, target = text_bound(field)
+        if byte_length > maximum:
+            excess = byte_length - maximum
+            cut = cut_point(value, target)
+            details = {'max_utf8_bytes': maximum, 'actual_utf8_bytes': byte_length,
+                       'actual_characters': len(value), 'remove_at_least_utf8_bytes': excess,
+                       'target_utf8_bytes': target,
+                       'passage_past_target': cut,
+                       'guidance': f'Shorten this summary by at least {excess} UTF-8 bytes, and aim for '
+                       f'{target} bytes or fewer (about '
+                       f'{target // UTF8_BYTES_PER_WORD} words) so one rewrite is enough: '
+                       'trimming a few words at a time spends a correction each. The target is reached at the '
+                       'passage quoted in passage_past_target: end the summary before it, folding anything '
+                       'essential from that passage and what follows into the text before it. Keep findings, '
+                       'decisions, sources and all other fields unchanged.'}
+            issues.append(AdmissionIssue('response_utf8_limit',
+                                         diagnostic_message(f'exceeds {maximum} UTF-8 bytes',
+                                                            details), (*location, field)))
+    return issues
+
+
+class ReviewAssignment(TypedDict, total=False):
+    """What the daemon assigned the reviewer, where the phase has it. Each defaults to None."""
+
+    approval_requirements: ApprovalRequirements | None
+    command_text: Mapping[str, str] | None
+    permitted_manifest_ids: Sequence[str] | None
+
+
+def review_response_diagnostics(candidate: object, *, envelope: str, inspected: Mapping[str, str],
+                                **assignment: Unpack[ReviewAssignment]) -> list[AdmissionIssue]:
     """Report independent citation, length, verdict and evidence faults without normalizing a model.
 
     Wrong-shaped values belong to the strict schema. No arbitrary candidate text
     is returned: diagnostics carry trusted field paths, indices, and counts.
     """
+    approval_requirements = assignment.get('approval_requirements')
+    permitted_manifest_ids = assignment.get('permitted_manifest_ids')
     if envelope not in REVIEW_ENVELOPES or not isinstance(candidate, dict):
         return []
     assessment = candidate.get(envelope)
@@ -212,87 +320,13 @@ def review_response_diagnostics(candidate: object, *, envelope: str,
     # A schema error elsewhere in the reply would otherwise hide missing observations until
     # the next turn. The domain still checks the commands, excerpts and outcomes on admission.
     if envelope == 'assessment' and accepting and approval_requirements:
-        evidence = assessment.get('outcome_evidence', {})
-        if isinstance(evidence, dict):
-            mismatches = []
-            for key, expected in approval_requirements['observation_counts'].items():
-                observations = evidence.get(key, [])
-                if isinstance(observations, list) and len(observations) != expected:
-                    mismatches.append(f'{key} expected {expected}, received {len(observations)}')
-            if mismatches:
-                issues.append(AdmissionIssue('review_outcome_count',
-                    diagnostic_message('incomplete outcome_evidence', {
-                        'code': 'review_outcome_count', 'counts': mismatches[:16],
-                        'guidance': 'For acceptance, give one observation for usability followed by one per runtime '
-                                    'need in order. Repeat the command with a separate explanation for each outcome '
-                                    'it proves. If evidence is insufficient, revise with findings.'}),
-                    ('assessment', 'outcome_evidence')))
-            issues.extend(_command_issues(evidence, approval_requirements, command_text))
-        issues.extend(_root_issues(assessment.get('root_fixes', {}), approval_requirements['root_changes']))
-        rulings = assessment.get('criterion_rulings')
-        if isinstance(rulings, list):
-            for index, ruling in enumerate(rulings):
-                if isinstance(ruling, dict) and ruling.get('verdict') == 'revise':
-                    issues.append(AdmissionIssue('review_verdict_conflict',
-                        'Preserve unresolved criterion rulings and request revision.',
-                        ('assessment', 'criterion_rulings', index, 'verdict')))
-                    break
+        issues.extend(_acceptance_issues(assessment, approval_requirements, assignment.get('command_text')))
     permitted = set(permitted_manifest_ids) if envelope == 'assessment' and permitted_manifest_ids is not None else None
     for location, record in records:
         if permitted is not None and len(location) > 1 and location[1] == 'findings':
-            ids = record.get('affected_ids')
-            invalid_ids = ([index for index, key in enumerate(ids) if isinstance(key, str) and key not in permitted]
-                           if isinstance(ids, list) else [])
-            if invalid_ids:
-                issues.append(AdmissionIssue('review_unknown_manifest_id',
-                    diagnostic_message('affected_ids must reference permitted manifest records', {
-                        'code': 'review_unknown_manifest_id', 'invalid_indices': invalid_ids[:16],
-                        'remaining_invalid': max(0, len(invalid_ids) - 16),
-                        'guidance': 'Keep the finding and valid references. At the listed zero-based indices, '
-                                    'remove criterion IDs, finding IDs and other unlisted values. For a defective '
-                                    'check use its candidate id from permitted_manifest_ids. Use [] only when '
-                                    'no record applies.'}), (*location, 'affected_ids')))
-        sources = record.get('sources')
-        if isinstance(sources, list):
-            invalid = [index for index, path in enumerate(sources) if isinstance(path, str) and path not in inspected]
-            if invalid:
-                code = 'scope_citations_invalid' if envelope == 'scope_assessment' else 'review_citations_invalid'
-                details = {'code': code, 'invalid_source_indices': invalid, 'inspected_files': sorted(inspected)[:200],
-                           'more_inspected_files': max(0, len(inspected) - 200),
-                           'guidance': 'Read each uninspected cited file with read_source({"path":...}) before '
-                           'answering. Preserve the evidence needed for the judgment and return the complete envelope.'
-                           + packet_citation_note(sources, invalid)}
-                issues.append(AdmissionIssue(code, diagnostic_message('cites files not yet read', details),
-                                             (*location, 'sources')))
-        bounded_fields = (('rationale',) if envelope == 'scope_assessment' else ()) if len(location) == 1 else (
-            ('issue',) if location[1] == 'findings' else ('rationale',))
-        for field in bounded_fields:
-            value = record.get(field)
-            if not isinstance(value, str):
-                continue
-            try:
-                byte_length = len(value.encode('utf-8'))
-            except UnicodeEncodeError:
-                issues.append(AdmissionIssue('response_utf8_invalid', 'Use valid Unicode text.', (*location, field)))
-                continue
-            maximum, target = text_bound(field)
-            if byte_length > maximum:
-                excess = byte_length - maximum
-                cut = cut_point(value, target)
-                details = {'max_utf8_bytes': maximum, 'actual_utf8_bytes': byte_length,
-                           'actual_characters': len(value), 'remove_at_least_utf8_bytes': excess,
-                           'target_utf8_bytes': target,
-                           'passage_past_target': cut,
-                           'guidance': f'Shorten this summary by at least {excess} UTF-8 bytes, and aim for '
-                           f'{target} bytes or fewer (about '
-                           f'{target // UTF8_BYTES_PER_WORD} words) so one rewrite is enough: '
-                           'trimming a few words at a time spends a correction each. The target is reached at the '
-                           'passage quoted in passage_past_target: end the summary before it, folding anything '
-                           'essential from that passage and what follows into the text before it. Keep findings, '
-                           'decisions, sources and all other fields unchanged.'}
-                issues.append(AdmissionIssue('response_utf8_limit',
-                                             diagnostic_message(f'exceeds {maximum} UTF-8 bytes',
-                                                                details), (*location, field)))
+            issues.extend(_manifest_id_issues(location, record, permitted))
+        issues.extend(_citation_issues(location, record, envelope, inspected))
+        issues.extend(_length_issues(location, record, envelope))
     return issues
 
 

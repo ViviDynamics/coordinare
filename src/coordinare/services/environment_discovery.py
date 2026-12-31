@@ -279,6 +279,7 @@ __all__ = ["DiscoveryLimits", "EnvironmentDiscoveryError", "discover_and_review"
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
 
+    from coordinare_service_inference.environment.findings import FindingRecord
     from coordinare_service_inference.environment.inventory import InventoryEntry
     from coordinare_service_inference.environment.scope import ScopeContract
 
@@ -3551,7 +3552,6 @@ def review_part_messages(system: str, shared: Mapping[str, Any], own: Mapping[st
 def _current_review_part(validate: Callable[[dict[str, Any]], tuple[_CoverageProposal, dict[str, str]]],
                          data: dict[str, Any], *, candidate: Mapping[str, Any],
                          history: Sequence[Mapping[str, Any]],
-                         requirements: ReviewRequirements | None = None,
                          operator_edit: Mapping[str, Any] | None = None) -> tuple[_CoverageProposal, dict[str, str]]:
     """A part review, refused for correction while a new finding quotes a rejected generation's command the candidate
     no longer contains (maintainer ruling 2026-12-04), or only asks to undo a debug resume's operator edit (maintainer
@@ -3559,9 +3559,52 @@ def _current_review_part(validate: Callable[[dict[str, Any]], tuple[_CoveragePro
     proposal, inputs = validate(data)
     require_current_quotes(proposal, candidate, history)
     require_operator_scope(proposal, candidate, operator_edit)
+    return proposal, inputs
+
+
+def _required_review_part(validate: Callable[[dict[str, Any]], tuple[_CoverageProposal, dict[str, str]]],
+                          requirements: ReviewRequirements | None,
+                          data: dict[str, Any]) -> tuple[_CoverageProposal, dict[str, str]]:
+    """A part review that passed its own rules, then held to its reviewer's evidence requirements."""
+    proposal, inputs = validate(data)
     if requirements:
         requirements.validate(proposal)
     return proposal, inputs
+
+
+def _part_citations(group: CheckGroup | None, manifest: EnvironmentManifest,
+                    assigned: Sequence[FindingRecord]) -> set[str]:
+    cited = ({path for criterion in group.criteria for path in criterion.sources} if group is not None
+             else set(manifest.inputs))
+    if group and group.check_reviews:
+        cited.update(path for record in assigned for path in record.proposal.sources)
+    return cited
+
+
+def _require_rulings(own: dict[str, Any], scope: dict[str, Any] | None) -> list[str] | None:
+    """Tell a repair's reviewer which criteria to rule on. None, and nothing added, when its part is unchanged."""
+    if scope is None:
+        return None
+    rulings = sorted({*scope['criteria'], *scope['touched_criteria']})
+    own['repair_scope'] = scope
+    own['required_criterion_ids'] = rulings
+    own['repair_rule'] = ('This is a repair. Rule on every record named in repair_scope: give exactly one criterion_rulings '
+                          'entry per required_criterion_ids id and no others. An unchanged record keeps its standing.')
+    return rulings
+
+
+def _visible_checks(group: CheckGroup | None, part: Mapping[str, Any]) -> frozenset[str] | None:
+    if group and group.check_reviews:
+        return frozenset(check['id'] for check in part['checks'] if group.author_owns(check['id']))
+    return None
+
+
+def _carry_review(budget: AttemptBudget, owner: str, saved: dict[str, Any], key: str, carry_key: str) -> None:
+    """An acceptance reused under a changed brief is saved under the new key and noted as carried."""
+    if saved.get('key') != key:
+        save_part(budget, 'reviews', owner, key, data=saved['data'], inputs=saved['inputs'], cited=carry_key,
+                  evidence_digest=saved.get('evidence_digest'), carried=True)
+        note_carried(budget, 'coverage', owner, carry_key)
 
 
 async def _divided_review(build: DividedConstruction | _ReviewPlan, attempt: _Attempt, manifest: EnvironmentManifest,
@@ -3590,10 +3633,7 @@ async def _divided_review(build: DividedConstruction | _ReviewPlan, attempt: _At
         # The coordinator already verified every manifest input; a part reviewer is not charged to verify them again.
         inspection.inputs.update(reviewer.inputs)
         assigned = [record for record in ledger.records if record.id in owned.get(owner, [])]
-        cited = ({path for criterion in group.criteria for path in criterion.sources} if group is not None
-                 else set(manifest.inputs))
-        if group and group.check_reviews:
-            cited.update(path for record in assigned for path in record.proposal.sources)
+        cited = _part_citations(group, manifest, assigned)
         index = await inspection.bind_verified({path: digest for path, digest in manifest.inputs.items() if path in cited},
                                                phase='review', cited_by=scope_citations(build.scope))
         # A criteria part's reviewer is delivered the files its own criteria cite. They are few, its answer must cite
@@ -3623,27 +3663,18 @@ async def _divided_review(build: DividedConstruction | _ReviewPlan, attempt: _At
         # Install commands are the global part's: it alone is told which of their URLs the daemon found missing.
         if group is None:
             own.update(url_check_evidence(missing))
-        rulings: list[str] | None = None
-        if (scope := _declared_scope(attempt.delta, manifest, group, groups)) is not None:
-            rulings = sorted({*scope['criteria'], *scope['touched_criteria']})
-            own['repair_scope'] = scope
-            own['required_criterion_ids'] = rulings
-            own['repair_rule'] = ('This is a repair. Rule on every record named in repair_scope: give exactly one criterion_rulings '
-                                  'entry per required_criterion_ids id and no others. An unchanged record keeps its standing.')
+        rulings = _require_rulings(own, _declared_scope(attempt.delta, manifest, group, groups))
         requirements = _review_requirements(attempt, manifest, groups=groups, group=group)
         if requirements:
             own.update(requirements.packet())
         messages = review_part_messages(system, shared, own)
-        visible = None
-        if group and group.check_reviews:
-            visible = frozenset(check['id'] for check in part['checks'] if group.author_owns(check['id']))
-        validate = partial(_current_review_part, partial(
+        validate = partial(_required_review_part, partial(_current_review_part, partial(
             validate_review_part, inspection=inspection, owned=owned.get(owner, []), capacity=capacities[owner],
             known=ReviewIds(obligations, [record.id for record in ledger.records], rulings,
                             missing if group is None else (), ledger.records, owner=group.prefix if group else GLOBAL_OWNER,
-                            groups=groups, visible_checks=visible, release_checks=release_checks)),
+                            groups=groups, visible_checks=_visible_checks(group, part), release_checks=release_checks)),
             candidate=manifest.model_dump(mode='json'), history=budget.execution_review_evidence,
-            operator_edit=budget.operator_edit, requirements=requirements)
+            operator_edit=budget.operator_edit), requirements)
         # A matching brief is necessary but insufficient. A reviewer can cite installer commands
         # outside the dependency closure of its own checks.
         key = hashlib.sha256((_json(review_part_messages(system, standing_view(shared), own)) + identity).encode()).hexdigest()
@@ -3651,10 +3682,7 @@ async def _divided_review(build: DividedConstruction | _ReviewPlan, attempt: _At
         saved = _saved_review(budget, owner, key, carry_key)
         if saved is not None and (reused := await _revalidate_review(saved, manifest, inspection, validate)) is not None:
             proposal, inputs = reused
-            if saved.get('key') != key:
-                save_part(budget, 'reviews', owner, key, data=saved['data'], inputs=saved['inputs'], cited=carry_key,
-                          evidence_digest=saved.get('evidence_digest'), carried=True)
-                note_carried(budget, 'coverage', owner, carry_key)
+            _carry_review(budget, owner, saved, key, carry_key)
             return owner, proposal, inputs
         proposal, inputs = await run_agent(build.context, inspection, messages,
             AgentTask('assessment', validate, decision_ids=owned.get(owner, []), review_requirements=requirements))

@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
@@ -1367,15 +1368,19 @@ def repair_feedback(rejected_digest: str, results: list[dict[str, Any]], *,
             continue
         # Still over with every output and context empty: the least informative result goes, even an owner's last.
         selected.pop()
-    # Supplementary path comparisons must never displace a failure or shorten its traceback.
     if manifest is not None:
-        paths = python_import_paths(manifest, results)
-        for item in selected:
-            if item['id'] in paths:
-                item['python_import_paths'] = paths[item['id']]
-                if size() > FEEDBACK_MAX_BYTES:
-                    del item['python_import_paths']
+        _add_import_paths(feedback, manifest, results)
     return feedback
+
+
+def _add_import_paths(feedback: dict[str, Any], manifest: EnvironmentManifest, results: list[dict[str, Any]]) -> None:
+    """Supplementary path comparisons must never displace a failure or shorten its traceback."""
+    paths = python_import_paths(manifest, results)
+    for item in feedback['results']:
+        if item['id'] in paths:
+            item['python_import_paths'] = paths[item['id']]
+            if len(json.dumps(feedback).encode()) > FEEDBACK_MAX_BYTES:
+                del item['python_import_paths']
 
 
 def _feedback_projection(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -1525,16 +1530,25 @@ def fallback_time_estimate(journal: RepairJournal) -> float | None:
     return float(fallbacks[-1]['fallback_seconds']) + max(reserved, execution) + _time_margin(journal)
 
 
-def _time_gate(cache: EnvCacheState, journal: RepairJournal, *, install_only: bool, delta: bool, now: float,
-               reuse_planned: bool | None) -> None:
+@dataclass(frozen=True)
+class _RepairKind:
+    """What the next generation runs, as far as its time estimate depends on it."""
+
+    install_only: bool
+    delta: bool
+    reuse_planned: bool | None
+
+
+def _time_gate(cache: EnvCacheState, journal: RepairJournal, kind: _RepairKind, *, now: float) -> None:
     """Hold early, with the measurements, rather than start a generation that cannot finish.
 
     An install-only repair (no rediscovery, a smaller closure) is estimated from earlier install-only repairs, so it can
     still fit when a full repair would not.
     """
+    install_only, delta = kind.install_only, kind.delta
     margin = _time_margin(journal)
     estimate = repair_time_estimate(journal.rejected, install_only=install_only, delta=delta, margin=margin,
-                                    reuse_planned=reuse_planned)
+                                    reuse_planned=kind.reuse_planned)
     remaining = journal.expires_at - now
     if estimate is None:
         journal.execution_reserve_seconds = 0
@@ -1546,8 +1560,8 @@ def _time_gate(cache: EnvCacheState, journal: RepairJournal, *, install_only: bo
     journal.diagnostics = {**journal.diagnostics, 'time_gate': {**estimate, 'remaining_seconds': round(remaining, 1),
                                                                 'install_only': install_only, 'delta': delta}}
     _publish(cache, journal)
-    kind = 'install-only repair' if install_only else 'repair'
-    _refuse(f'stopped early: {round(remaining)} s remain, but the next {kind} needs about '
+    name = 'install-only repair' if install_only else 'repair'
+    _refuse(f'stopped early: {round(remaining)} s remain, but the next {name} needs about '
             f'{round(estimate["discovery_seconds"])} s of discovery and review, {round(estimate["execution_seconds"])} s '
             f'for a clean install, {round(estimate["reuse_seconds"])} s for reuse, '
             f'{round(estimate["consumer_seconds"])} s for verification and a {round(margin)} s margin', code='attempt_time_insufficient')
@@ -1566,8 +1580,8 @@ def prepare_repair(cache: EnvCacheState, *, now: float | None = None,
     triage = _triage_or_none(entry)
     install_only = triage is not None and install_only_failure(triage, previous)
     # A repair with a triage starts as a delta; one without runs the full repair.
-    _time_gate(cache, journal, install_only=install_only, delta=triage is not None,
-               reuse_planned=reuse_planned, now=time.time() if now is None else now)
+    _time_gate(cache, journal, _RepairKind(install_only=install_only, delta=triage is not None, reuse_planned=reuse_planned),
+               now=time.time() if now is None else now)
     journal.generation = len(journal.rejected)
     journal.generation_nonce = uuid.uuid4().hex[:12]
     journal.generation_started_at = time.time() if now is None else now
