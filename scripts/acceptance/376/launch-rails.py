@@ -87,9 +87,11 @@ require(int(space.stdout.strip()) >= (8+16+16+10)*1024**3, 'need 50 GiB free: th
 route = json.loads((STATE/'376-route.json').read_text())
 # The gateway URL lives in the untracked route file, never in a tracked copy (no internal hostnames in the repo).
 require(isinstance(route.get('base_url'), str) and route['base_url'].startswith('https://'), 'route base_url missing')
-route['model'] = 'gateway/glm-5.3-flash'
+# The model route comes from the untracked route file.
+require(isinstance(route.get('model'), str) and route['model'], 'route model missing')
 require(route['validated'] is True, 'route smoke test must have passed')
-key = dotenv_values(Path.home()/'.config/coordinare/gateway.env').get('LITELLM_MASTER_KEY')
+# The tracked copy names no private checkout: the operator points this at the file holding the gateway credential.
+key = dotenv_values(os.environ['COORDINARE_GATEWAY_ENV_FILE']).get('LITELLM_MASTER_KEY')
 require(key, 'LiteLLM credential missing')
 os.environ[route['api_key_env']] = key
 del key

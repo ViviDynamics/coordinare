@@ -71,8 +71,7 @@ parser.add_argument('--resume-mode', choices=['debug', 'reviewed'], default='deb
                     help='debug (default, never gate evidence): no review. reviewed: gate evidence only after a fresh '
                          'independent review of the rebound contract accepts it in this run')
 parser.add_argument('--resume-attempt', type=int, default=None, help='the source attempt-00N (default: the last accepted)')
-parser.add_argument('--model', default='gateway/glm-5.3-flash',
-                    help='gateway model route for every author and reviewer (default gateway/glm-5.3-flash)')
+parser.add_argument('--model', required=True, help='gateway model route for every author and reviewer')
 parser.add_argument('--context-tokens', type=int, default=262144, help='model context window the harness plans for')
 parser.add_argument('--resume-edit', type=Path, default=None,
                     help='debug resume only: JSON {reason, replace: [command records]} replacing existing commands by id')
@@ -179,7 +178,8 @@ route = json.loads((STATE/'376-route.json').read_text())
 require(isinstance(route.get('base_url'), str) and route['base_url'].startswith('https://'), 'route base_url missing')
 route['model'] = args.model
 require(route['validated'] is True, 'route smoke test must have passed')
-key = dotenv_values(Path.home()/'.config/coordinare/gateway.env').get('LITELLM_MASTER_KEY')
+# The tracked copy names no private checkout: the operator points this at the file holding the gateway credential.
+key = dotenv_values(os.environ['COORDINARE_GATEWAY_ENV_FILE']).get('LITELLM_MASTER_KEY')
 require(key, 'LiteLLM credential missing')
 os.environ[route['api_key_env']] = key
 del key
