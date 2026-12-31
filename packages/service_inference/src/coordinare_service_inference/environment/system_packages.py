@@ -109,8 +109,11 @@ DATA_PATH_NOTE = ("unpacked programs still look for their own data files (fonts,
 
 
 def _links(root: Path) -> Iterator[Path]:
-    """Every symbolic link under ``root``, files and directories alike, without following any."""
+    """Every symbolic link under ``root``, files and directories alike, without following any, in path order."""
     for directory, dirs, files in os.walk(root):
+        # Directories are walked in name order too: the order a filesystem lists them in differs by host, and the
+        # reports built from these links did with it.
+        dirs.sort()
         for name in sorted([*dirs, *files]):
             if (path := Path(directory) / name).is_symlink():
                 yield path
