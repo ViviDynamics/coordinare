@@ -120,6 +120,8 @@ class Profile:
     max_tokens: int = 32768
     effort: str | None = None
     request_timeout: float | None = None
+    # A second model at the same gateway for the independent review seats; None seats `model` everywhere.
+    reviewer_model: str | None = None
     # The native agent runtime's transport: openai (Chat Completions at base_url) or anthropic (the Messages API at
     # the same gateway's root). The chat route is OpenAI-compatible either way.
     native_provider: str = "openai"
@@ -192,7 +194,7 @@ def env_cache_settings(profile: Profile) -> EnvCacheConfig:
 
 
 def native_conducting(profile: Profile) -> ConductingConfig:
-    """The conductor selection the native runtime binds. The openai route is built exactly as it always was.
+    """Bind the native runtime to the requested model and answer encoding.
 
     The anthropic route reaches the same gateway through its Anthropic Messages endpoint, which the Anthropic client
     addresses as <root>/v1/messages, so base_url (the OpenAI-compatible <root>/v1) loses its /v1. Its answers are
@@ -203,10 +205,11 @@ def native_conducting(profile: Profile) -> ConductingConfig:
         return ConductingConfig(backend="anthropic_api", model=profile.model,
             base_url=profile.base_url.rstrip("/").removesuffix("/v1"), api_key_env=profile.api_key_env,
             max_tokens=profile.max_tokens, effort=None, request_timeout=profile.request_timeout,
-            structured_transport="tool_call")
+            structured_transport="tool_call", reviewer_model=profile.reviewer_model)
     return ConductingConfig(backend='openai_api',
         model=profile.model, base_url=profile.base_url, api_key_env=profile.api_key_env,
-        max_tokens=profile.max_tokens, effort=profile.effort, request_timeout=profile.request_timeout)
+        max_tokens=profile.max_tokens, effort=profile.effort, request_timeout=profile.request_timeout,
+        structured_transport=profile.structured_transport, reviewer_model=profile.reviewer_model)
 
 
 def load_runtime_policy(path: Path) -> dict[str, Any]:
@@ -495,6 +498,18 @@ async def _clone_pinned(snapshot: Snapshot, workspace: Path, time_left: Callable
         raise RuntimeError("private installer snapshot checkout failed")
 
 
+def _carrier_report(output: bytes, diagnostics: bytes, log: Path) -> bytes:
+    """Only stdout can supply a report. A carrier warning on stderr must not corrupt its JSON."""
+    if not diagnostics:
+        return output
+    from coordinare.lib.redaction import redact_command_text
+
+    detail = redact_command_text(diagnostics.decode(errors="replace"))[-INSTALLER_TAIL_BYTES:]
+    log.write_text(detail)
+    # Retain a useful crash tail without ever accepting JSON from the diagnostic channel.
+    return output if output.strip() else b"No report on stdout\n" + detail.encode()
+
+
 async def _install(
     snapshot: Snapshot, cache: EnvCacheState, image: str, target: Path, timeout: float, *,
     carried: CarriedInstall | None = None, reuse: dict[str, Any] | None = None, keep_carry: bool = False,
@@ -575,14 +590,15 @@ async def _install(
         "--install",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
+        stderr=asyncio.subprocess.PIPE,
     )
     try:
-        output, _ = await asyncio.wait_for(
+        output, diagnostics = await asyncio.wait_for(
             process.communicate(json.dumps(contract, ensure_ascii=False).encode()), remaining,
         )
         assert process.returncode is not None
-        return process.returncode, output
+        stem = "installer-reuse" if carried is not None else "installer"
+        return process.returncode, _carrier_report(output, diagnostics, target / f"{stem}-stderr.log")
     finally:
         try:
             removed = await _remove_container(name)
@@ -651,12 +667,13 @@ async def run_repair_trial(snapshot: Snapshot, kept: KeptGeneration, image: str,
             "--entrypoint", "/usr/local/bin/python", image, "-I", "-m",
             "coordinare_service_inference.environment.execution_source_trial",
             "--cache", kept.mount, "--repo", "/repo", "--scratch", "/tmp",
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         payload = {"base": kept.manifest.model_dump(mode="json"), "request": request.model_dump(mode="json"),
                    "execution_source": kept.execution_source, "trial": kept.receipt.model_dump(mode="json")}
         try:
-            output, _ = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), time_left())
+            output, diagnostics = await asyncio.wait_for(process.communicate(json.dumps(payload).encode()), time_left())
+            output = _carrier_report(output, diagnostics, root / "trial-stderr.log")
         except TimeoutError:
             timed_out = True
     finally:
@@ -674,12 +691,12 @@ async def run_repair_trial(snapshot: Snapshot, kept: KeptGeneration, image: str,
     # author instead of leaving its reservation pending (dettmore-native-017).
     if timed_out:
         raise TrialUnavailable("it ran out of time")
-    lines = [line for line in output.decode(errors="replace").splitlines() if line.strip()]
     try:
-        data = json.loads(lines[-1])
+        data = json.loads(output)
         data.pop("passed", None)  # recomputed, never trusted
         return VerificationReport.model_validate(data)
-    except (IndexError, ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError):
+        lines = [line for line in output.decode(errors="replace").splitlines() if line.strip()]
         raise TrialUnavailable(trial_failure_reason(lines)) from None
 
 
@@ -1376,7 +1393,7 @@ async def validate_repository(
         # One generation per execution repair the daemon's budget allows, plus the first; the journal's status ends it.
         # Dettmore e2e-47 stopped after a fixed three with one configured repair unused.
         for generation in range(1 + profile.max_execution_repairs):
-            service.prepare_bootstrap_generation(cache)
+            service.prepare_bootstrap_generation(cache, carried is not None)
             attempt_target = output / f"attempt-{generation:03}"
             new_profile_directory(attempt_target)
             result["stage"] = "repair_discovery" if generation else "discovery"
@@ -1472,6 +1489,8 @@ async def validate_repository(
             review_starts = sum(identity.get('role') == 'reviewer' and not str(identity.get('phase', '')).startswith('scope_')
                                 for identity in identities)
             result['agent_runtime'] = 'nare'
+            if profile.reviewer_model:
+                result['reviewer_model'] = profile.reviewer_model
             _write(output / 'agent-activity.json', state['activity_log'].snapshot())
         with contextlib.suppress(RuntimeError):  # an unconfirmed removal already holds the result
             await _release_kept(service, snapshot.name, kept, image, result)
@@ -1592,6 +1611,8 @@ def main(argv: list[str] | None = None) -> int:
     images.add_argument("--image")
     images.add_argument("--base-image")
     parser.add_argument("--model", required=True)
+    parser.add_argument("--reviewer-model", default=None,
+                        help="model at the same --base-url for every independent review; authors keep --model")
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY")
     parser.add_argument("--max-tokens", type=int, default=32768)
@@ -1607,6 +1628,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repair-phase-timeout", type=float, default=None,
                         help="phase timeout once an execution repair is under way (default: --phase-timeout)")
     parser.add_argument("--attempt-timeout", type=float, default=None)
+    parser.add_argument("--installer-timeout", type=int, default=900,
+                        help="seconds per installer execution, including its checks (1 to 7200, default 900)")
     parser.add_argument("--max-schema-repairs", type=int, choices=range(REPAIR_LIMITS["schema"] + 1), default=2)
     parser.add_argument("--max-coverage-revisions", type=int, choices=range(REPAIR_LIMITS["coverage"] + 1), default=2,
                         help="executable review revisions")
@@ -1649,6 +1672,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="debug resume only: JSON {reason, replace: [command records]} replacing existing commands "
                              "by id before execution; recorded in result.json, never reviewed, never gate evidence")
     args = parser.parse_args(argv)
+    if not 1 <= args.installer_timeout <= 7200:
+        parser.error("--installer-timeout must be between 1 and 7200 seconds")
     if args.unattended and not args.execute:
         parser.error("--unattended requires --execute")
     if args.native_provider == "anthropic":
@@ -1679,6 +1704,7 @@ def main(argv: list[str] | None = None) -> int:
         max_tokens=args.max_tokens,
         effort=args.effort,
         request_timeout=args.request_timeout,
+        reviewer_model=args.reviewer_model,
         native_provider=args.native_provider,
         structured_transport=args.structured_transport,
         phase_timeout=args.phase_timeout,
@@ -1687,6 +1713,7 @@ def main(argv: list[str] | None = None) -> int:
         execute=args.execute,
         unattended=args.unattended,
         approval_timeout=args.approval_timeout,
+        installer_timeout=args.installer_timeout,
         save_transcripts=args.save_transcripts,
         keep_caches=args.keep_caches,
         install_reuse=args.install_reuse,

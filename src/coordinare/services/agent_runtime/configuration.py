@@ -27,12 +27,16 @@ class AgentModelConfig:
     structured_transport: Literal['json_schema', 'tool_call', 'json_object'] = 'json_schema'
     request_timeout: float | None = None
     effort_ladder: bool = False
+    # A second model, at the same endpoint and credential, for the independent review seats. None seats `model`.
+    reviewer_model: str | None = None
 
     def for_phase(self, phase: str, *, role: str | None = None, repair: bool = False) -> AgentModelConfig:
         """This model for one phase: at LADDER_EFFORT where the ladder raises it (laddered), and otherwise with
         max_tokens lowered to the phase's output cap, the one the chat route applies, at an effort the caps were
         measured at. A capped reply that reaches the limit stops with max_tokens, the same cutoff path the configured
-        maximum takes."""
+        maximum takes. A reviewer is seated on reviewer_model when one is configured."""
+        if role == REVIEWER and self.reviewer_model:
+            return replace(self, model=self.reviewer_model, reviewer_model=None).for_phase(phase, role=role, repair=repair)
         if laddered(self, phase, role=role, repair=repair):
             return replace(self, effort=LADDER_EFFORT)
         cap = phase_output_cap(phase)
@@ -61,6 +65,9 @@ class AgentModelConfig:
                               temperature=self.temperature, effort=self.effort, system=instructions,
                               request_timeout=self.request_timeout)
 
+
+# The role every independent review runs under (scope, shard, merge and executable reviews).
+REVIEWER = 'reviewer'
 
 # Maintainer ruling 2026-12-14: medium, not high. Dettmore native-023's second repair spent 109 minutes on seven
 # high-effort calls of up to 25,350 output tokens and nine more hit the 30-minute request timeout, so the three-hour
@@ -114,4 +121,5 @@ def resolve_conducting(config: ConductingConfig, *, environ: Mapping[str, str]) 
         structured_transport=config.structured_transport,
         request_timeout=config.request_timeout,
         effort_ladder=config.effort_ladder and not anthropic,
+        reviewer_model=config.reviewer_model,
     )

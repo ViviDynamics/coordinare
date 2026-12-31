@@ -58,3 +58,26 @@ def test_unsupported_anthropic_sampling_fails_at_configuration() -> None:
         resolve_conducting(ConductingConfig(backend='anthropic_api', temperature=0.4),
                           environ={'ANTHROPIC_API_KEY': 'fixture'})
     assert caught.value.code == 'agent_parameters_unsupported'
+
+
+def test_a_reviewer_model_seats_only_the_independent_reviews():
+    """Effort test 051: one model authored, a second judged. Authors, the endpoint and the credential stay as configured."""
+    from coordinare.services.agent_runtime.configuration import AgentModelConfig, resolve_conducting
+
+    config = resolve_conducting(ConductingConfig(backend='openai_api', model='author-model', base_url='https://gateway/v1',
+                                                 reviewer_model='judge-model', max_tokens=32768),
+                                environ={'OPENAI_API_KEY': 'key'})
+    assert isinstance(config, AgentModelConfig)
+    for phase in ('review', 'scope_shard_review', 'scope_merge_review'):
+        seated = config.for_phase(phase, role='reviewer')
+        assert (seated.model, seated.base_url, seated.api_key, seated.effort) == ('judge-model', 'https://gateway/v1', 'key', 'low')
+    for phase, repair in (('discovery', False), ('discovery', True), ('scope_shard_author', False)):
+        assert config.for_phase(phase, role='author', repair=repair).model == 'author-model'
+    assert config.for_phase('review').model == 'author-model'  # a phase with no declared role is never re-seated
+
+
+def test_without_a_reviewer_model_one_model_fills_every_seat():
+    from coordinare.services.agent_runtime.configuration import resolve_conducting
+
+    config = resolve_conducting(ConductingConfig(backend='openai_api', model='only-model'), environ={'OPENAI_API_KEY': 'key'})
+    assert config.for_phase('review', role='reviewer').model == 'only-model'

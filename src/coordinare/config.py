@@ -445,6 +445,11 @@ class ConductingConfig(BaseModel):
     # reviews at high effort in the reviewer bake-off).
     # Issue 376 (research item 5, ruling 2026-12-09): laddering beat a uniform effort in the only study measuring it.
     effort_ladder: bool = True
+    # Environment bootstrap's native route seats this model, at the same endpoint and credential, in every independent
+    # review (scope and executable). Authors keep `model`. Unset, one model does both.
+    # Issue 376, effort test 051 (2026-12-30): GLM-5.3-Flash authored well and accepted one manifest in six with a
+    # known defect, where a second open-weight model refused the same contract both times.
+    reviewer_model: str | None = None
     # Per-request read timeout (seconds) for the native API transport; None keeps the transport's default (600 s).
     # nare-native-048: at medium effort 26 calls outlasted the default on a slow self-hosted model.
     request_timeout: float | None = Field(default=None, gt=0, le=3600)
