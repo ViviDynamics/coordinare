@@ -69,6 +69,7 @@ from coordinare.services.environment_attempt import (
 from coordinare.services.environment_failure_class import (
     environment_failures,
     failed_commands,
+    python_import_paths,
     timed_out_checks,
 )
 from coordinare.services.environment_narrow_repair import MAX_REPAIR_ROUNDS
@@ -303,6 +304,8 @@ class RepairJournal(BaseModel):
     generation_started_at: float | None = None
     executing_started_at: float | None = None
     generation_install_only: bool = False
+    # Taken out of authoring time only. Restarting the repair must not give the reserve back to the model.
+    execution_reserve_seconds: float = Field(default=0, ge=0, le=MAX_SHARDED_ATTEMPT_SECONDS)
 
 
 def _refuse(message: str, *, code: str = 'execution_repair_held') -> NoReturn:
@@ -800,6 +803,12 @@ def begin_attempt(cache: EnvCacheState, limits: DiscoveryLimits, *, outer_second
         journal.max_scope_revisions = min(journal.max_scope_revisions, limits.max_scope_revisions)
         journal.max_execution_repairs = min(journal.max_execution_repairs, limits.max_execution_repairs)
     budget = _budget(journal, now)
+    if journal.status == 'discovering' and journal.execution_reserve_seconds:
+        if now >= journal.expires_at - journal.execution_reserve_seconds:
+            _refuse('Only the reserved execution time remains.', code='attempt_time_insufficient')
+        budget.timeout_seconds -= journal.execution_reserve_seconds
+        if budget.fallback_estimate_seconds is not None:
+            budget.fallback_estimate_seconds = max(0, budget.fallback_estimate_seconds - journal.execution_reserve_seconds)
     _publish(cache, journal)
     return budget
 
@@ -1296,6 +1305,7 @@ def _failure_causes(results: Sequence[Mapping[str, Any]], install_ids: Collectio
 
 
 def repair_feedback(rejected_digest: str, results: list[dict[str, Any]], *,
+                    manifest: EnvironmentManifest | None = None,
                     install_ids: Collection[str] = (), repeated: Sequence[RepeatedFailure] = ()) -> dict[str, Any]:
     """The bounded failures a repair's authors see: failed first, then indeterminate, then not_run, shared fairly
     between the parts that own them, and within the serialized byte bound.
@@ -1319,6 +1329,8 @@ def repair_feedback(rejected_digest: str, results: list[dict[str, Any]], *,
     chosen = sorted(chosen[:MAX_FEEDBACK_RESULTS], key=lambda entry: entry[:2])
     # Copies of a fixed projection, so the journal's rejected report is never altered and every field but the output
     # is bounded: the feedback already names the rejected manifest, so each result's digest is left out.
+    if manifest is not None:
+        install_ids = {command.id for command in manifest.install}
     causes = _failure_causes(results, install_ids)
     selected = [{**_feedback_projection(entry[2]), **causes.get(str(entry[2]['id']), {})} for entry in chosen]
     feedback: dict[str, Any] = {'rejected_manifest_digest': rejected_digest, 'results': selected}
@@ -1355,6 +1367,14 @@ def repair_feedback(rejected_digest: str, results: list[dict[str, Any]], *,
             continue
         # Still over with every output and context empty: the least informative result goes, even an owner's last.
         selected.pop()
+    # Supplementary path comparisons must never displace a failure or shorten its traceback.
+    if manifest is not None:
+        paths = python_import_paths(manifest, results)
+        for item in selected:
+            if item['id'] in paths:
+                item['python_import_paths'] = paths[item['id']]
+                if size() > FEEDBACK_MAX_BYTES:
+                    del item['python_import_paths']
     return feedback
 
 
@@ -1439,8 +1459,20 @@ def _reused(entry: Mapping[str, Any]) -> bool:
     return bool(report.get('reused_installs')) if isinstance(report, dict) else False
 
 
+def _consumer_estimate(entry: Mapping[str, Any]) -> float:
+    """Estimate a clean verifier from the last run minus install commands, retaining guest startup and teardown."""
+    report = entry.get('report') or {}
+    if report.get('runtime_phase') != 'installer':
+        return 0.0
+    elapsed = float(entry['timing']['execution_seconds'])
+    installs = {item['id'] for item in entry.get('manifest', {}).get('install', [])}
+    install_seconds = sum(float(item.get('duration_seconds', 0)) for item in report.get('results', [])
+                          if item['id'] in installs)
+    return max(0.0, elapsed - install_seconds)
+
+
 def repair_time_estimate(rejected: Sequence[Mapping[str, Any]], *, install_only: bool, delta: bool = False,
-                         margin: float = REPAIR_TIME_MARGIN_SECONDS) -> dict[str, float] | None:
+                         reuse_planned: bool | None = None, margin: float = REPAIR_TIME_MARGIN_SECONDS) -> dict[str, float] | None:
     """Seconds the next repair generation is expected to need, from this attempt's own measured generations.
 
     Discovery: the latest measured repair of the same kind (install-only or not), else the latest repair, else the
@@ -1450,18 +1482,28 @@ def repair_time_estimate(rejected: Sequence[Mapping[str, Any]], *, install_only:
     a clean full run (maintainer ruling 2026-12-05), so it is used only when no full execution was measured. None
     without any measurement.
     """
-    timings = [entry['timing'] for entry in rejected if isinstance(entry.get('timing'), dict)]
-    if not timings:
+    measured = [entry for entry in rejected if isinstance(entry.get('timing'), dict)]
+    if not measured:
         return None
-    full = [entry['timing'] for entry in rejected if isinstance(entry.get('timing'), dict) and not _reused(entry)]
+    timings = [entry['timing'] for entry in measured]
+    full = [entry['timing'] for entry in measured if not _reused(entry)]
     repairs = [timing for timing in timings if timing.get('generation')]
     same = [timing for timing in repairs if bool(timing.get('install_only')) == install_only]
     source = (same or repairs or [None])[-1]
     discovery = (_discovery_seconds(source, delta=delta) if source is not None
                  else min(float(timings[0]['discovery_seconds']), FIRST_REPAIR_DISCOVERY_SECONDS))
     execution = float((full or timings)[-1]['execution_seconds'])
+    consumer = _consumer_estimate(measured[-1])
+    reuse = 0.0
+    if reuse_planned is None:
+        reuse_planned = _reused(measured[-1])
+    if reuse_planned:
+        # Before the first reuse, services, checks and VM overhead are the best available lower bound.
+        reuse = next((float(entry['timing']['execution_seconds']) for entry in reversed(measured)
+                      if _reused(entry)), consumer)
     return {'discovery_seconds': discovery, 'execution_seconds': execution, 'margin_seconds': margin,
-            'total_seconds': discovery + execution + margin}
+            'consumer_seconds': consumer, 'reuse_seconds': reuse,
+            'total_seconds': discovery + execution + reuse + consumer + margin}
 
 
 def _time_margin(journal: RepairJournal) -> float:
@@ -1478,19 +1520,27 @@ def fallback_time_estimate(journal: RepairJournal) -> float | None:
         return None
     full = [entry['timing'] for entry in journal.rejected
             if isinstance(entry.get('timing'), dict) and not _reused(entry)]
-    return float(fallbacks[-1]['fallback_seconds']) + float((full or timings)[-1]['execution_seconds']) + _time_margin(journal)
+    execution = float((full or timings)[-1]['execution_seconds'])
+    reserved = getattr(journal, 'execution_reserve_seconds', 0)
+    return float(fallbacks[-1]['fallback_seconds']) + max(reserved, execution) + _time_margin(journal)
 
 
-def _time_gate(cache: EnvCacheState, journal: RepairJournal, *, install_only: bool, delta: bool, now: float) -> None:
+def _time_gate(cache: EnvCacheState, journal: RepairJournal, *, install_only: bool, delta: bool, now: float,
+               reuse_planned: bool | None) -> None:
     """Hold early, with the measurements, rather than start a generation that cannot finish.
 
     An install-only repair (no rediscovery, a smaller closure) is estimated from earlier install-only repairs, so it can
     still fit when a full repair would not.
     """
     margin = _time_margin(journal)
-    estimate = repair_time_estimate(journal.rejected, install_only=install_only, delta=delta, margin=margin)
+    estimate = repair_time_estimate(journal.rejected, install_only=install_only, delta=delta, margin=margin,
+                                    reuse_planned=reuse_planned)
     remaining = journal.expires_at - now
-    if estimate is None or remaining >= estimate['total_seconds']:
+    if estimate is None:
+        journal.execution_reserve_seconds = 0
+        return
+    if remaining >= estimate['total_seconds']:
+        journal.execution_reserve_seconds = sum(estimate[k] for k in ('execution_seconds', 'reuse_seconds', 'consumer_seconds'))
         return
     journal.status, journal.last_error = 'held', 'attempt_time_insufficient'
     journal.diagnostics = {**journal.diagnostics, 'time_gate': {**estimate, 'remaining_seconds': round(remaining, 1),
@@ -1499,10 +1549,12 @@ def _time_gate(cache: EnvCacheState, journal: RepairJournal, *, install_only: bo
     kind = 'install-only repair' if install_only else 'repair'
     _refuse(f'stopped early: {round(remaining)} s remain, but the next {kind} needs about '
             f'{round(estimate["discovery_seconds"])} s of discovery and review, {round(estimate["execution_seconds"])} s '
-            f'of execution and a {round(margin)} s margin', code='attempt_time_insufficient')
+            f'for a clean install, {round(estimate["reuse_seconds"])} s for reuse, '
+            f'{round(estimate["consumer_seconds"])} s for verification and a {round(margin)} s margin', code='attempt_time_insufficient')
 
 
-def prepare_repair(cache: EnvCacheState, *, now: float | None = None) -> tuple[EnvironmentManifest, dict[str, Any]]:
+def prepare_repair(cache: EnvCacheState, *, now: float | None = None,
+                   reuse_planned: bool | None = None) -> tuple[EnvironmentManifest, dict[str, Any]]:
     """Move a pending repair to a never-used cache generation, retaining rejected proof."""
     journal = journal_for(cache)
     if journal.status != 'repair_pending' or not journal.rejected:
@@ -1515,7 +1567,7 @@ def prepare_repair(cache: EnvCacheState, *, now: float | None = None) -> tuple[E
     install_only = triage is not None and install_only_failure(triage, previous)
     # A repair with a triage starts as a delta; one without runs the full repair.
     _time_gate(cache, journal, install_only=install_only, delta=triage is not None,
-               now=time.time() if now is None else now)
+               reuse_planned=reuse_planned, now=time.time() if now is None else now)
     journal.generation = len(journal.rejected)
     journal.generation_nonce = uuid.uuid4().hex[:12]
     journal.generation_started_at = time.time() if now is None else now
@@ -1552,8 +1604,7 @@ def prepare_repair(cache: EnvCacheState, *, now: float | None = None) -> tuple[E
     cache.rendered_activate_sh = cache.rendered_verify_sh = None
     cache.provenance_digest = None
     cache.cache_dir_ready = False
-    feedback = repair_feedback(previous.digest(), entry['report']['results'],
-                               install_ids={command.id for command in previous.install},
+    feedback = repair_feedback(previous.digest(), entry['report']['results'], manifest=previous,
                                repeated=repeated_failures(journal.rejected))
     if len(json.dumps(feedback).encode()) > FEEDBACK_MAX_BYTES:
         _refuse('environment repair feedback exceeds its bound')
@@ -1588,8 +1639,7 @@ def repair_context(cache: EnvCacheState) -> tuple[EnvironmentManifest | None, di
         _refuse('environment repair requires a prepared fresh cache generation')
     entry = journal.rejected[-1]
     previous = EnvironmentManifest.model_validate(entry['manifest'])
-    return previous, repair_feedback(previous.digest(), entry['report']['results'],
-                                     install_ids={command.id for command in previous.install},
+    return previous, repair_feedback(previous.digest(), entry['report']['results'], manifest=previous,
                                      repeated=repeated_failures(journal.rejected))
 
 

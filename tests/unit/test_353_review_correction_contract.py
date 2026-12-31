@@ -93,6 +93,8 @@ def test_provider_schema_refuses_open_duplicate_and_preserves_valid_open_survivo
     options = {'review_decision_ids': ['F0001', 'F0002']}
     schema = response_schema(phase, **options)
     data = _wire_assessment(phase)
+    if phase == 'assessment':
+        data.update(outcome_evidence=[], root_fixes=[])
     open_decision = data['decisions'][1]
     data['decisions'][1] = {**open_decision, 'duplicate_of': 'F0001'}
     if phase == 'scope_assessment':
@@ -110,7 +112,8 @@ def test_provider_schema_refuses_open_duplicate_and_preserves_valid_open_survivo
     data['decisions'][1] = _duplicate(phase, open_decision, 'F0001')
     wire = {'response': {phase: data}}
     jsonschema.validate(wire, wire_schema(schema))
-    assert json.loads(decode_wire(json.dumps(wire), schema)) == {phase: data}
+    expected = dict(data, outcome_evidence={}, root_fixes={}) if phase == 'assessment' else data
+    assert json.loads(decode_wire(json.dumps(wire), schema)) == {phase: expected}
     data['decisions'][1]['duplicate_of'] = 'F0099'
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({'response': {phase: data}}, wire_schema(schema))

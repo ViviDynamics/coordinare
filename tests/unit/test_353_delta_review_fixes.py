@@ -66,7 +66,7 @@ async def test_a_delta_that_changes_nothing_is_a_delta_failure_and_never_proceed
         return plan.base_proposal()
 
     monkeypatch.setattr(discovery_module, "_delta_candidate", unchanged)
-    attempt = SimpleNamespace(delta=plan, budget=AttemptBudget())
+    attempt = SimpleNamespace(delta=plan, budget=AttemptBudget(), prior_manifests=[manifest])
 
     with pytest.raises(EnvironmentDiscoveryError) as caught:
         await discovery_module._author_candidate(attempt, None, lambda data: data)

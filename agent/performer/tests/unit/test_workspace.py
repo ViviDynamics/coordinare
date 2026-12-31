@@ -1208,15 +1208,11 @@ class TestServicesStartFailureVisibility:
         services = tmp_path / "services"
         services.mkdir()
         start = services / "services-start.sh"
-        start.write_text("#!/usr/bin/env bash\nexit 0\n")
+        # Keep the process alive until the real deadline. Signalling an
+        # already-exited, unreaped process group can raise EPERM on macOS.
+        start.write_text("#!/usr/bin/env bash\nexec sleep 30\n")
         start.chmod(0o755)
-
-        async def fake_wait_for(awaitable: object, timeout: float) -> None:
-            if hasattr(awaitable, "close"):
-                awaitable.close()
-            raise TimeoutError()
-
-        monkeypatch.setattr("performer.workspace.asyncio.wait_for", fake_wait_for)
+        monkeypatch.setattr("performer.workspace._SERVICES_START_TIMEOUT_S", 0.05)
 
         await _start_env_cache_services(str(tmp_path), {})
 

@@ -133,7 +133,7 @@ def test_default_route_is_built_exactly_as_before() -> None:
     from nare.transport.openai import OpenAITransport
 
     profile = Profile(model='gateway/fixture', base_url='https://gateway.example/v1', api_key_env='FIXTURE_GATEWAY_KEY',
-                      max_tokens=32768, effort='low', request_timeout=900, structured_transport='json_object')
+                      max_tokens=32768, effort='low', request_timeout=900)
     assert profile.native_provider == 'openai'
     # The construction the harness used before --native-provider existed, field for field.
     assert native_conducting(profile) == ConductingConfig(backend='openai_api', model='gateway/fixture',

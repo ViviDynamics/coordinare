@@ -90,11 +90,14 @@ async def test_installer_uses_original_deadline_policy_limits_and_private_host_s
         returncode = 0
         async def communicate(self, input):
             seen['input'] = input
-            return b'{}', b''
+            warning = b'coordinare: no network namespace ([Errno 28] No space left on device)\n'
+            report = b'{"results":[{"output":"SECRET_KEY_BASE_DUMMY=example"}],"runtime_cleanup":true}'
+            return (report, warning) if seen['stderr'] == asyncio.subprocess.PIPE else (warning + report, None)
     async def spawn(*args, **kwargs):
         if args[0] != 'docker':
             return await real_spawn(*args, **kwargs)
         seen['command'] = args
+        seen['stderr'] = kwargs['stderr']
         return Process()
     monkeypatch.setattr(harness.asyncio, 'create_subprocess_exec', spawn)
     monkeypatch.setattr(harness, '_remove_container', AsyncMock(return_value=True))
@@ -104,7 +107,10 @@ async def test_installer_uses_original_deadline_policy_limits_and_private_host_s
         assert 'command' not in seen
         assert not (target/'installer-source/payload').exists()
         return
-    await harness._install(snapshot, cache, cache.environment_capabilities['image_ref'], target, 900)
+    _, output = await harness._install(snapshot, cache, cache.environment_capabilities['image_ref'], target, 900)
+    assert json.loads(output)['runtime_cleanup'] is True
+    assert json.loads(harness._redact_report_detail(output))['results'][0]['output'].endswith('[REDACTED]')
+    assert 'no network namespace' in (target/'installer-stderr.log').read_text()
     command = seen['command']
     # The guest stops a grace before the parent's own deadline (1120.0), so its partial report can still arrive.
     assert 'COORDINARE_ENV_RUNTIME_EXPIRES_AT=1060.5' in command
@@ -116,6 +122,18 @@ async def test_installer_uses_original_deadline_policy_limits_and_private_host_s
     assert command[command.index('--mount')+1] == 'type=volume,target=/tmp'
     assert not any('COORDINARE_ENV_RUNTIME_ARTIFACTS=' in item for item in command)
     assert 0 < waits[-1] <= 99
+
+
+def test_stderr_alone_is_never_a_report_and_the_saved_diagnostic_is_redacted(tmp_path):
+    fake = b'{"runtime_cleanup":true,"message":"token=ghp_' + b'a' * 36 + b'"}'
+    log = tmp_path / 'installer-stderr.log'
+    output = harness._carrier_report(b'', fake, log)
+    with pytest.raises(ValueError):
+        json.loads(output)
+    assert b'ghp_' not in output and 'ghp_' not in log.read_text()
+    assert '[REDACTED]' in log.read_text()
+    assert harness._carrier_report(b'{}', b'', tmp_path / 'clean.log') == b'{}'
+    assert not (tmp_path / 'clean.log').exists()
 
 
 @pytest.mark.parametrize('problem', [None, 'mutable_image', 'oversized', 'unknown_field'])

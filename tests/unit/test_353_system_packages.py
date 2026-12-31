@@ -6,6 +6,7 @@ libcrypto.a and failed on ZSTD and zlib symbols; the repair then chased those sy
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 
@@ -90,6 +91,35 @@ def test_the_environment_file_sets_build_paths_and_keeps_what_was_set(tmp_path):
     assert shown[4].endswith(f':{usr}/bin')
 
 
+@pytest.mark.parametrize('triplet', [TRIPLET, 'x86_64-linux-gnu'])
+def test_unpacked_libc_headers_follow_cxx_wrappers_in_preprocessor_search(tmp_path, triplet):
+    include = tmp_path / 'usr/include'
+    (include / triplet).mkdir(parents=True)
+    (include / 'math.h').touch()
+    # A partial include tree must not change normal -I precedence.
+    assert '-idirafter' not in packages.environment_file(tmp_path, triplet)
+    (include / 'stdlib.h').touch()
+    script = packages.environment_file(tmp_path, triplet) + 'printf "%s" "$CPPFLAGS"'
+    flags = subprocess.check_output(['sh', '-c', script], env={'CPPFLAGS': '-DKEEP'}, text=True)
+    assert flags.split() == ['-idirafter', str(include / triplet), '-idirafter', str(include), '-DKEEP']
+
+
+@pytest.mark.skipif(not shutil.which('c++') or os.name != 'posix', reason='requires a POSIX C++ compiler')
+def test_cppflags_and_cpath_together_allow_include_next_without_host_headers(tmp_path):
+    wrappers, headers = tmp_path / 'cxx', tmp_path / 'usr/include'
+    wrappers.mkdir()
+    headers.mkdir(parents=True)
+    for name in ('math', 'stdlib'):
+        (wrappers / f'c{name}').write_text(f'#include_next <{name}.h>\n')
+        (headers / f'{name}.h').write_text(f'#define FOUND_{name} 1\n')
+    script = packages.environment_file(tmp_path, TRIPLET)
+    subprocess.run(
+        ['sh', '-ec', script + 'exec c++ -nostdinc -isystem "$1" $CPPFLAGS -x c++ -fsyntax-only -', '_', str(wrappers)],
+        input='#include <cmath>\n#include <cstdlib>\n#if !FOUND_math || !FOUND_stdlib\n#error missing C headers\n#endif\n',
+        env={'PATH': os.environ['PATH']}, text=True, check=True,
+    )
+
+
 @pytest.mark.parametrize(('names', 'into'), [([], 'deps'), (['libssl-dev;rm'], 'deps'), (['-oFoo=1'], 'deps'),
                                               (['libssl-dev'], '/usr/local/deps')])
 def test_bad_package_names_and_system_directories_are_refused(tmp_path, names, into):
@@ -130,6 +160,7 @@ def test_the_correction_and_the_guidance_give_the_command_and_say_to_disable_mis
     resources = SimpleNamespace(max_seconds=7200, cpus=8)
     guidance = carrier_process_policy(SimpleNamespace(runtime=SimpleNamespace(resources=resources)))['installation_guidance']
     assert packages.COMMAND in guidance and packages.ENV_FILE in guidance
+    assert 'xz-utils' in guidance and 'tar -xJ' in guidance and 'native extensions' in guidance
     assert 'Never put LD_LIBRARY_PATH in activation' in guidance
     # Dettmore e2e-57: PGXS called clang-19, and the repair faked it rather than turning the feature off.
     assert 'with_llvm=no' in guidance and 'faking the tool' in guidance
@@ -197,3 +228,55 @@ def test_fetch_reports_escaping_links_and_the_command_warns_about_them_and_data_
     shown = capsys.readouterr()
     assert 'usr/lib/host-only -> /etc/not-unpacked leaves the cache' in shown.err
     assert 'look for their own data files' in shown.out and 'search-path variables' in shown.out
+
+
+@pytest.mark.parametrize('triplet', ['x86_64-linux-gnu', 'aarch64-linux-gnu'])
+def test_fetch_relocates_the_libc_group_archive_without_replacing_the_runtime(tmp_path, triplet):
+    into = tmp_path / 'deps'
+    lib = into / 'usr/lib' / triplet
+    script = lib / 'libc.so'
+    prefix = f'/* GNU ld script */\nGROUP ( /lib/{triplet}/libc.so.6 '
+    suffix = '  AS_NEEDED ( /lib64/ld-linux.so.2 ) )\n'
+
+    def unpack(argv):
+        if argv[0] == 'apt-get' and 'install' in argv:
+            (into / '.apt/cache/archives/libc6-dev.deb').touch()
+        if argv[0] == 'dpkg-deb':
+            lib.mkdir(parents=True)
+            script.write_text(prefix + f'/usr/lib/{triplet}/libc_nonshared.a' + suffix)
+            (lib / 'libc_nonshared.a').write_bytes(b'!<arch>\n')
+        return 0
+
+    summary = packages.fetch(['libc6-dev'], into, run=unpack, triplet_name=triplet, library_root=tmp_path / 'base')
+    assert script.read_text() == prefix + '-l:libc_nonshared.a' + suffix
+    assert summary['linker_scripts_relocated'] == [f'usr/lib/{triplet}/libc.so']
+    assert packages.relocate_libc_script(into, triplet) == []
+
+
+@pytest.mark.parametrize('case', ['absent', 'elf', 'symlink', 'external-directory', 'archive-link', 'unrelated'])
+def test_relocating_libc_leaves_ambiguous_or_external_files_untouched(tmp_path, case):
+    into = tmp_path / 'deps'
+    lib = into / 'usr/lib' / TRIPLET
+    lib.parent.mkdir(parents=True)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    if case == 'external-directory':
+        lib.symlink_to(outside, target_is_directory=True)
+    else:
+        lib.mkdir()
+    script = lib / 'libc.so'
+    archive = lib / 'libc_nonshared.a'
+    payload = f'/* GNU ld script */\nGROUP ( /lib/{TRIPLET}/libc.so.6 /usr/lib/{TRIPLET}/libc_nonshared.a )\n'.encode()
+    if case == 'elf':
+        payload = b'\x7fELF\0' + payload
+    elif case == 'unrelated':
+        payload = payload.replace(b'libc.so.6', b'libother.so.6')
+    if case == 'symlink':
+        script.symlink_to(outside / 'original')
+    if case == 'archive-link':
+        archive.symlink_to(outside / 'archive')
+    if case != 'absent':
+        archive.write_bytes(b'!<arch>\n')
+    script.write_bytes(payload)
+    assert packages.relocate_libc_script(into, TRIPLET) == []
+    assert script.read_bytes() == payload

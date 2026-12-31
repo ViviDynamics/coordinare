@@ -321,6 +321,8 @@ def test_repair_schemas_offer_complete_declarations_to_both_structured_transport
         encoded["manifest"]["criterion_checks"] = []
         for command in encoded["manifest"]["checks"]:
             command["env"] = []
+    else:
+        encoded["assessment"].update(outcome_evidence=[], root_fixes=[])
     wire = {"response": encoded}
     jsonschema.validate(wire, wire_schema(schema))
     assert json.loads(decode_wire(json.dumps(wire), schema)) == logical

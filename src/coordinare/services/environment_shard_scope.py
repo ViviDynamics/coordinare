@@ -68,7 +68,11 @@ from coordinare.services.environment_evidence import (
     prepare_mandatory_evidence,
     source_evidence_refs,
 )
-from coordinare.services.environment_findings import MAX_FINDINGS, FindingValidationError
+from coordinare.services.environment_findings import (
+    MAX_FINDINGS,
+    RELEASE_CATEGORIES,
+    FindingValidationError,
+)
 from coordinare.services.environment_inspection import SourceInspection
 from coordinare.services.environment_obligations import REPAIR_CORRECTABLE
 from coordinare.services.environment_response_schema import (
@@ -86,7 +90,6 @@ from coordinare.services.environment_review_memory import (
 from coordinare.services.environment_scope import (
     GRANULARITY_GUIDANCE,
     PHASE_CONTRACT,
-    RELEASE_CATEGORIES,
     REVIEW_INSTRUCTIONS,
     REVISION_INSTRUCTIONS,
     _criterion_citation_errors,
@@ -159,6 +162,7 @@ if TYPE_CHECKING:
 
     from coordinare.services.environment_attempt import AttemptBudget
     from coordinare.services.environment_discovery import ChatJson, DiscoveryLimits, Fetch
+    from coordinare.services.environment_review_evidence import ReviewRequirements
     from coordinare.services.environment_scope import ScopeRunOptions
 
 SHARD_SCHEMA_REPAIRS = 2
@@ -330,7 +334,9 @@ MERGE_REVIEW_PREAMBLE = (
     'exclusions lists areas left unread because two independent listing triages judged them unrelated to the '
     'environment, and unread_unsure lists areas nobody named as environment and nobody judged unrelated. If any '
     'could define environment obligations, raise an unread_source finding requesting the relevant files. '
-    'criterion_index names every current criterion with its citations. Judge cross-shard omissions, conflicts and '
+    'criterion_index summarizes every current criterion. The evidence catalog includes a bounded selection of '
+    'files referenced by in-scope operations. If a needed file is missing from the catalog, use read_file to '
+    'inspect its repository path before reporting an evidence gap. Judge cross-shard omissions, conflicts and '
     'applicability that no single shard can see, reading any repository file you need. required_decision_ids are the '
     'retained findings assigned to you. '
 )
@@ -439,6 +445,33 @@ class Assignment(NamedTuple):
     bindings: Sequence[ScopeInspectionBinding]
 
 
+class RevisionBatch(NamedTuple):
+    """Findings that share a writable target must stay together even on context overflow."""
+
+    owner: str
+    units: tuple[tuple[str, ...], ...]
+
+    def split(self, _overflow: ShardOverflowError) -> list[RevisionBatch]:
+        if len(self.units) < MIN_SPLIT:
+            return [self]
+        middle = len(self.units) // 2
+        return [RevisionBatch(self.owner, self.units[:middle]), RevisionBatch(self.owner, self.units[middle:])]
+
+
+def _linked_findings(targets: Mapping[str, set[str]]) -> list[tuple[str, ...]]:
+    """Connect overlapping target sets transitively, preserving the ledger order."""
+    components: dict[str, frozenset[str]] = {}
+    by_target: dict[str, str] = {}
+    for key, editable in targets.items():
+        linked = {by_target[target] for target in editable if target in by_target}
+        unit = frozenset({key}).union(*(components[other] for other in linked))
+        for member in unit:
+            components[member] = unit
+        for target in editable:
+            by_target[target] = key
+    return [tuple(k for k in targets if k in unit) for unit in dict.fromkeys(components.values())]
+
+
 @dataclass(frozen=True)
 class AgentTask:
     envelope: Envelope
@@ -449,6 +482,7 @@ class AgentTask:
     instance_id: str = ''
     # An author's identity across this attempt's passes; a later pass is not made to re-read what it already read.
     read_key: str | None = None
+    review_requirements: ReviewRequirements | None = None
 
     def schema(self, *, final: bool) -> dict[str, Any]:
         """Source tools only until the agent holds evidence, as in the single-conversation path."""
@@ -506,7 +540,7 @@ async def run_agent(context: AgentContext, inspection: SourceInspection, message
                 role='reviewer' if task.envelope in {'assessment', 'scope_assessment', 'listing_triage'} else 'author',
                 listing_only=task.listing_only, shard_corrections=SHARD_SCHEMA_REPAIRS * (AGENT_RESTARTS + 1),
                 instance_id=task.instance_id, rejection_errors=lambda exc: _rejection_errors(exc, task.envelope),
-                read_key=task.read_key))
+                read_key=task.read_key, review_requirements=task.review_requirements))
         except EnvironmentDiscoveryError as exc:
             if exc.code.endswith('_context_limit'):
                 raise ShardOverflowError(None) from None
@@ -1180,12 +1214,33 @@ class ShardedScope:
         messages = self._review_messages(inspection, preamble=SHARD_REVIEW_PREAMBLE, definition=definition, material=material)
         return await self._judge(inspection, messages, definition=definition, material=material)
 
+    def _merge_references(self, definition: ScopeDefinition) -> list[str]:
+        """Pair shared lockfiles with small scripts and configuration that determine an operation's behavior.
+
+        Only supplement the merge review with pinned inputs. Leave room for navigation and keep each
+        shard's independent review of the complete files.
+        """
+        paths = {path for op in definition.operations if op.decision == 'in_scope' for path in op.references
+                 if path in definition.inputs and path not in self.plan.spine}
+        limits = self.request.limits
+        candidates = [self.entries[path] for path in paths if path in self.entries
+                      and readable(self.entries[path], max_file_bytes=limits.max_file_bytes)]
+        remaining = self.plan.share // SPINE_FRACTION
+        count = limits.max_reads // 2 - len(self.plan.spine)
+        selected: list[str] = []
+        for entry in sorted(candidates, key=lambda item: (shard_weight(item), item.path)):
+            remaining -= shard_weight(entry)
+            if remaining < 0 or len(selected) >= count:
+                break
+            selected.append(entry.path)
+        return selected
+
     async def review_merge(self, *, definition: ScopeDefinition,
                            material: ReviewMaterial) -> tuple[ScopeAssessmentProposal, dict[str, str]]:
         """Repository-wide consistency, and full judgment of criteria no shard owns (root-level obligations)."""
         inspection = self.view(name='scope_merge_review')
-        # Inputs no authored shard owns (files read through references) are reviewed here.
-        evidence = await self._review_evidence(inspection, definition, paths=(), owned=material.owned)
+        evidence = await self._review_evidence(inspection, definition, paths=self._merge_references(definition),
+                                               owned=material.owned)
         criteria = [c for c in definition.criteria if criterion_owner(c, self.work) == MERGE_OWNER]
         material = material._replace(criteria=criteria, evidence=evidence)
         messages = self._review_messages(inspection, preamble=MERGE_REVIEW_PREAMBLE, definition=definition, material=material)
@@ -1328,13 +1383,33 @@ class ShardedScope:
         return [criterion for criterion in base.criteria if criterion.id in named
                 or (criterion.applicability != 'required' and paths.intersection(criterion.sources))]
 
-    async def revise_group(self, item: tuple[str, tuple[str, ...]], *, base: ScopeDefinition,
+    def revision_batches(self, base: ScopeDefinition, ledger: FindingLedger) -> list[RevisionBatch]:
+        open_ids = set(ledger.open_ids())
+        editable = released_criteria(ledger, finding_ids=open_ids) | source_conflict_reopenings(self.budget, base)
+        owners = {c.id: criterion_owner(c, self.work) for c in base.criteria
+                  if c.applicability != 'required' or c.id in editable}
+        records = {r.id: r for r in ledger.records if r.id in open_ids}
+        targets = {key: {c.id for c in self.revision_criteria([record], base) if c.id in owners}
+                   for key, record in records.items()}
+        groups: dict[str, list[tuple[str, ...]]] = {}
+        for unit in _linked_findings(targets):
+            authors = {finding_owner(records[key], base, self.work) for key in unit}
+            authors.update(owners[target] for key in unit for target in targets[key])
+            owner = next(iter(authors)) if len(authors) == 1 else MERGE_OWNER
+            groups.setdefault(owner, []).append(unit)
+        order = [shard.id for shard in self.work.shards] + [MERGE_OWNER]
+        return [RevisionBatch(owner, tuple(groups[owner])) for owner in order if owner in groups]
+
+    async def revise_group(self, item: RevisionBatch, *, base: ScopeDefinition,
                            investigator: SourceInspection) -> tuple[ScopeRevision, list[FindingResponse]]:
-        owner, ids = item
+        owner = item.owner
         budget = self.budget
         ledger = budget.scope_findings
         if ledger is None:
             _fail('scope_source_identity')
+        assigned = {key for unit in item.units for key in unit}
+        records = [record for record in ledger.records if record.id in assigned]
+        ids = [record.id for record in records]
         inspection = self.view(name='scope_revision')
         spine = self.admit_spine(inspection)
         bindings = [binding for binding in _current_investigations(budget) if binding.finding_id in ids]
@@ -1342,9 +1417,9 @@ class ShardedScope:
             path = binding.request.path
             if binding.request.operation == 'read_file' and path in investigator.source_files:
                 inspection.admit_content(path, investigator.source_files[path], fetched=False)
-        records = [record for record in ledger.records if record.id in ids]
         conflicts = current_source_conflicts(budget, base, finding_ids=ids)
         concerned = self.revision_criteria(records, base)
+        releases = released_criteria(ledger, finding_ids=ids)
         needed = {path for record in records for path in record.proposal.sources}
         needed.update(path for conflict in conflicts.values() for path in conflict.sources)
         needed.update(path for criterion in concerned for path in criterion.sources)
@@ -1361,6 +1436,7 @@ class ShardedScope:
                          'scope_base_digest': base.digest(), 'criterion_index': [_compact(c) for c in base.criteria],
                          'spine_evidence': source_evidence_refs(inspection, spine)}, {'root_directory': inspection.list_directory(),
                         'scope_criteria': [c.model_dump(mode='json') for c in concerned],
+                        'releasable_criterion_ids': sorted(c.id for c in concerned if c.applicability == 'required' and c.id in releases),
                         'reopened_criterion_ids': sorted(source_conflict_reopenings(budget, base, finding_ids=ids)),
                         'current_source_conflicts': {identifier: conflict.model_dump(mode='json')
                                                      for identifier, conflict in conflicts.items()},
@@ -1385,13 +1461,13 @@ class ShardedScope:
         if errors:
             raise _ResponseReferenceError(errors)
         reopenings = source_conflict_reopenings(self.budget, base, finding_ids=ids)
+        releases = released_criteria(self.budget.scope_findings, finding_ids=ids)
         try:
             definition = apply_scope_revision(base, revision, inspected_inputs=dict(self.budget.scope_inputs),
-                                              releasable=released_criteria(self.budget.scope_findings),
-                                              reassessable=reopenings)
+                                              releasable=releases, reassessable=reopenings)
         except PydanticCustomError as exc:
             if exc.type == 'scope_revision_target' and (target_errors := _reassessment_target_errors(
-                    base, revision, reassessable=reopenings)):
+                    base, revision, reassessable=reopenings, releasable=releases)):
                 raise _ResponseReferenceError(target_errors) from None
             raise
         errors.extend(_release_not_applied(revision, base=base, definition=definition, ledger=self.budget.scope_findings,
@@ -1410,7 +1486,8 @@ class ShardedScope:
                                                      code='scope_response_ids_invalid', budget=inspection.budget))
             if not set(response.affected_ids) <= current:
                 errors.append({'code': 'scope_response_ids_invalid', 'location': ['finding_responses', str(index), 'affected_ids'],
-                               'guidance': 'Use current criterion IDs, or [] for new or reassessed criteria.'})
+                               'guidance': 'Keep the valid scope_revision. Use "affected_ids":[] for new or reassessed '
+                                           'criteria. Remove replaced IDs from the response, keeping them in reassess.'})
         if errors:
             raise _ResponseReferenceError(errors)
         validate_investigation_responses(bindings=bindings, results=self.budget.scope_investigation_results,
@@ -1458,30 +1535,10 @@ class ShardedScope:
         if budget.scope_phase == 'investigation':
             budget.scope_phase = 'revision'
             await budget.flush()
-        groups: dict[str, list[str]] = {}
         reopenings = source_conflict_reopenings(budget, base)
-        conflicts = current_source_conflicts(budget, base)
-        for record in ledger.records:
-            if record.id in ledger.open_ids():
-                owner = finding_owner(record, base, self.work)
-                current_targets = set(conflicts[record.id].affected_ids) if record.id in conflicts else set()
-                # A conflict spanning owners needs the existing global reassessment authority.
-                if any((criterion.id not in record.proposal.affected_ids or criterion.id in current_targets)
-                       and criterion_owner(criterion, self.work) != owner
-                       for criterion in self.revision_criteria([record], base)):
-                    owner = MERGE_OWNER
-                groups.setdefault(owner, []).append(record.id)
-        order = {shard.id: index for index, shard in enumerate(self.work.shards)} | {MERGE_OWNER: len(self.work.shards)}
-        work = [(owner, tuple(ids)) for owner, ids in sorted(groups.items(), key=lambda item: order[item[0]])]
-
-        def halves(item: tuple[str, tuple[str, ...]], _overflow: ShardOverflowError) -> list[tuple[str, tuple[str, ...]]]:
-            owner, ids = item
-            if len(ids) < MIN_SPLIT:
-                return [item]
-            return [(owner, ids[:len(ids) // 2]), (owner, ids[len(ids) // 2:])]
-
+        work = self.revision_batches(base, ledger)
         results = await run_pool(work, partial(self.revise_group, base=base, investigator=investigator),
-                                 budget=budget, split=halves, concurrency=self.concurrency)
+                                 budget=budget, split=RevisionBatch.split, concurrency=self.concurrency)
         definition, responses = combine_revisions(base, results, inputs=budget.scope_inputs,
                                                   releasable=released_criteria(budget.scope_findings),
                                                   reassessable=reopenings)

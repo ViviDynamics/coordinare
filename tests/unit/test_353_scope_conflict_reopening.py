@@ -434,3 +434,94 @@ async def test_current_nonrequired_conflict_target_is_delivered_across_owners():
     corrected = await scope.revision_round(base)
     assert corrected.criteria[0].id != current.id and corrected.criteria[1] == base.criteria[1]
     assert budget.scope_findings.open_ids() == ['F0001'] and budget.scope_contract is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('cross_owner', ['spine', 'second'])
+async def test_overlapping_releases_revise_foreign_and_local_targets_once(cross_owner):
+    from coordinare.services.environment_shard_scope import ShardedScope, ShardPlan, build_plan
+    from coordinare.services.environment_shards import Shard
+
+    budget, original, local, foreign, reviewer = fixture()
+    protected = full('new/retirement', 'Verify the separate local service')
+    base = ScopeDefinition.model_validate({**original.model_dump(), 'criteria': [local, foreign, protected]})
+    findings = [{'category': kind, 'gap_kind': kind, 'issue': issue, 'sources': ['nested/operations'],
+                 'affected_ids': ids, 'inspection_requests': []} for kind, issue, ids in [
+        ('runtime_network', 'The scan always contacts the external service', [local.id]),
+        ('remote_state', 'Both operations require a remote account', [local.id, foreign.id]),
+    ]]
+    _, ledger, record = _validate_review({'scope_assessment': {'verdict': 'revise',
+        'rationale': 'Remote operations cannot run offline', 'sources': ['nested/operations'],
+        'findings': findings, 'decisions': []}}, reviewer=reviewer, definition=base,
+        ledger=FindingLedger(source_commit=COMMIT), commit=COMMIT)
+    budget.scope_definition, budget.scope_findings, budget.scope_assessment = base, ledger, record
+    budget.scope_revision_base_digest = base.digest()
+    packets = []
+
+    async def chat(messages, *, response_schema):
+        context = json.loads(messages[1]['content'])
+        packets.append(context)
+        assert context['required_response_ids'] == ['F0001', 'F0002']
+        return json.dumps({'scope_revision': {'base_digest': base.digest(), 'add': [], 'reassess': [
+            {'criterion_id': item.id, 'criterion': {**item.model_dump(exclude={'id'}),
+             'applicability': 'not_applicable', 'rationale': 'Requires a remote account'}}
+            for item in (local, foreign)]}, 'finding_responses': [
+                {'finding_id': key, 'sources': ['nested/operations'], 'affected_ids': [],
+                 'rationale': 'Reassessed the remote operation in place'} for key in context['required_response_ids']]})
+
+    plan = build_plan(ENTRIES, context_tokens=4096, max_file_bytes=4096)
+    scope = ShardedScope(_Request(list(FILES), fetch, chat, COMMIT, DiscoveryLimits(), budget, entries=ENTRIES),
+                         ENTRIES, plan, 2)
+    owners = {'nested/operations': 'first', 'new/retirement': 'second'}
+    if cross_owner == 'second':
+        owners['other/operations'] = 'second'
+    scope._work = ShardPlan(tuple(Shard(key, tuple(p for p in owners if owners[p] == key), 128, 0)
+                                  for key in ('first', 'second')), (), 8192, owners)
+    corrected = await scope.revision_round(base)
+    packet, = packets
+    assert packet['releasable_criterion_ids'] == sorted([local.id, foreign.id])
+    assert packet['reopened_criterion_ids'] == []
+    assert [c.applicability for c in corrected.criteria] == ['not_applicable', 'not_applicable', 'required']
+    assert corrected.criteria[2] == protected and corrected.replacements == {}
+    assert [r['finding_id'] for r in budget.scope_responses] == ['F0001', 'F0002']
+    assert budget.scope_phase == 'review' and budget.scope_findings.open_ids() == ['F0001', 'F0002']
+    assert budget.scope_contract is None
+
+
+def test_mixed_target_diagnostics_keep_release_authority_separate_from_source_correction():
+    from coordinare.services.environment_scope import _ResponseReferenceError
+
+    budget, base, target, frozen, reviewer = fixture()
+    finding = {'category': 'runtime_network', 'gap_kind': 'runtime_network', 'issue': 'External call on every run',
+               'sources': ['nested/operations'], 'affected_ids': [target.id], 'inspection_requests': []}
+    _, budget.scope_findings, budget.scope_assessment = _validate_review({'scope_assessment': {
+        'verdict': 'revise', 'rationale': 'The scan needs the network', 'sources': ['nested/operations'],
+        'findings': [finding], 'decisions': []}}, reviewer=reviewer, definition=base,
+        ledger=FindingLedger(source_commit=COMMIT), commit=COMMIT)
+    data = revision(base, target)
+    data['scope_revision']['reassess'].extend(revision(base, frozen)['scope_revision']['reassess'])
+    with pytest.raises(_ResponseReferenceError) as error:
+        _validate_revision(data, author=reviewer, commit=COMMIT, budget=budget)
+    failure, = error.value.errors
+    assert failure['location'][2] == '1' and failure['allowed_reassessment_ids'] == [target.id]
+    with pytest.raises(_ResponseReferenceError) as error:
+        _validate_revision(revision(base, target, 'required'), author=reviewer, commit=COMMIT, budget=budget)
+    assert error.value.errors[0]['reason'] == 'release_only'
+    assert 'not_applicable' in error.value.errors[0]['guidance']
+
+
+def test_scope_overflow_keeps_transitively_linked_targets_in_one_revision():
+    from coordinare.services.environment_agent_pool import ShardOverflowError
+    from coordinare.services.environment_shard_scope import (
+        MERGE_OWNER,
+        RevisionBatch,
+        _linked_findings,
+    )
+
+    units = _linked_findings({'F0001': {'one'}, 'F0002': set(), 'F0003': {'two'},
+                              'F0004': {'one', 'two'}, 'F0005': {'three'}})
+    assert units == [('F0001', 'F0003', 'F0004'), ('F0002',), ('F0005',)]
+    batch = RevisionBatch(MERGE_OWNER, tuple(units))
+    linked, other = batch.split(ShardOverflowError(None))
+    assert linked.units == (units[0],) and other.units == tuple(units[1:])
+    assert linked.split(ShardOverflowError(None)) == [linked]

@@ -19,6 +19,8 @@ from coordinare.services.agent_runtime.evidence import EvidenceRead, EvidenceSou
 MIB = 1024 * 1024
 PAGING_MS = 100
 PEAK_BYTES = 20 * MIB
+COLD_START_PAIRS = 5
+IMPORT_TIMEOUT_SECONDS = 30
 
 
 async def page_packet(content: str) -> int:
@@ -77,7 +79,10 @@ def baseline_source(repo: Path, destination: Path) -> tuple[Path, str]:
     return source, revision
 
 
+# Pytest's default timeout covers only one import. Allow one interval for
+# baseline setup and two fresh interpreters per pair, keeping each import bounded.
 @pytest.mark.benchmark
+@pytest.mark.timeout((1 + 2 * COLD_START_PAIRS) * IMPORT_TIMEOUT_SECONDS)
 def test_native_cold_start_against_same_runner_base(tmp_path: Path) -> None:
     import sys
 
@@ -87,11 +92,14 @@ def test_native_cold_start_against_same_runner_base(tmp_path: Path) -> None:
     samples: dict[str, list[float]] = {'base': [], 'candidate': []}
     code = ('import sys;from pathlib import Path;sys.path.insert(0,sys.argv[1]);import coordinare.daemon;'
             'assert Path(coordinare.daemon.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve())')
-    for repeat in range(5):
+    for repeat in range(COLD_START_PAIRS):
         paths = [('base', base_source), ('candidate', candidate_source)]
         for name, path in paths if repeat % 2 == 0 else reversed(paths):
             started = time.perf_counter()
-            subprocess.run([sys.executable, '-I', '-c', code, str(path)], check=True, capture_output=True, timeout=30)
+            subprocess.run(
+                [sys.executable, '-I', '-c', code, str(path)],
+                check=True, capture_output=True, timeout=IMPORT_TIMEOUT_SECONDS,
+            )
             samples[name].append(time.perf_counter() - started)
     base, candidate = median(samples['base']), median(samples['candidate'])
     print(json.dumps({'baseline_revision': baseline_revision, 'cold_start_base_seconds': base, 'cold_start_candidate_seconds': candidate, 'samples': samples}))

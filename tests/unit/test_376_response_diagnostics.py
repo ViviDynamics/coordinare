@@ -23,6 +23,221 @@ def diagnose_candidate(candidate: object, envelope: str = 'scope_assessment') ->
     return review_response_diagnostics(candidate, envelope=envelope, inspected={'README.md': 'a' * 64})
 
 
+@pytest.mark.parametrize(('envelope', 'blocker'), [
+    ('scope_assessment', {'findings': [{'issue': 'private concern'}]}),
+    ('scope_assessment', {'decisions': [{'disposition': 'source_gap'}]}),
+    ('assessment', {'findings': [{'issue': 'private concern'}]}),
+    ('assessment', {'decisions': [{'status': 'open'}]}),
+])
+def test_review_verdict_conflicts_are_correctable_without_erasing_objections(envelope, blocker):
+    review = {'findings': [], 'decisions': [], **blocker}
+    candidate = {envelope: dict(review, verdict='accept')}
+    before = deepcopy(candidate)
+    issue, = diagnose_candidate(candidate, envelope)
+    assert candidate == before
+    assert issue.code == 'review_verdict_conflict'
+    assert issue.location == (envelope, 'verdict')
+    assert 'revise' in issue.message and 'private concern' not in issue.message
+    # A real objection is a judgment, never grounds to request another answer.
+    assert diagnose_candidate({envelope: dict(review, verdict='revise')}, envelope) == []
+    assert diagnose_candidate({envelope: dict(review, verdict='indeterminate')}, envelope) == []
+
+
+def test_outcome_feedback_uses_only_assigned_ids_and_preserves_revision():
+    from coordinare.services.environment_response_diagnostics import review_response_diagnostics
+    from coordinare.services.environment_review_evidence import ApprovalRequirements
+
+    requirements: ApprovalRequirements = {
+        'observation_counts': {'stack': 3}, 'root_changes': {}, 'instruction': '',
+        'image_build_positions': {'stack': [3]}, 'image_build_commands': [], 'compose_positions': {}, 'compose_commands': [],
+        'eligible_commands': {'stack': [
+            {'positions': [1], 'command_ids': ['submit']},
+            {'positions': [2], 'command_ids': ['health', 'submit']},
+            {'positions': [3], 'command_ids': []},
+        ]},
+    }
+    evidence = {'stack': [{'command_id': 'health'}, {'command_id': 'health'}, {'command_id': 'untrusted-id'}]}
+    def issues(verdict):
+        return review_response_diagnostics({'assessment': {'verdict': verdict, 'outcome_evidence': evidence}},
+                                           envelope='assessment', inspected={}, approval_requirements=requirements)
+    first, third = issues('accept')
+    assert first.location == ('assessment', 'outcome_evidence', 'stack', 0, 'command_id')
+    assert diagnostic_details(first.message)['eligible_command_ids'] == ['submit']
+    assert 'command_id, excerpt and demonstrates' in first.message
+    assert 'root_fixes' in first.message and 'complete assessment' in first.message
+    assert third.location == ('assessment', 'outcome_evidence', 'stack', 2, 'command_id')
+    assert diagnostic_details(third.message)['eligible_command_ids'] == []
+    assert 'untrusted-id' not in third.message
+    assert issues('revise') == []
+    evidence['stack'] = [None, {'command_id': []}, {}]
+    assert issues('accept') == []  # The schema handles wrongly shaped observations.
+    evidence.update(root_fixes={}, rationale='private-value')
+    misplaced, = issues('accept')
+    assert misplaced.code == 'review_unassigned_criterion'
+    assert 'root_fixes' in misplaced.message and 'rationale' in misplaced.message
+    assert 'Omit root_fixes' in misplaced.message
+    assert 'private-value' not in misplaced.message
+    requirements['root_changes'] = {'setup': ['prepare']}
+    misplaced, *_ = issues('accept')
+    assert 'assessment.root_fixes' in misplaced.message and 'Omit root_fixes' not in misplaced.message
+    assert issues('revise') == []
+
+
+def test_shortened_criterion_id_points_to_the_omitted_repeat_without_assigning_evidence():
+    from coordinare.services.environment_response_diagnostics import review_response_diagnostics
+
+    assigned = 'S123abcabc4567890'
+    shortened = 'S123abc4567890'
+    counts = {'other': 1, assigned: 1}
+    requirements = {'observation_counts': counts, 'eligible_commands': {}, 'root_changes': {},
+                    'image_build_positions': {}, 'image_build_commands': [], 'compose_positions': {}, 'compose_commands': [], 'instruction': ''}
+    evidence = {'other': [{}], shortened: [{'excerpt': 'private-value'}]}
+    answer = {'assessment': {'verdict': 'accept', 'outcome_evidence': evidence}}
+
+    def diagnose():
+        return review_response_diagnostics(answer, envelope='assessment', inspected={}, approval_requirements=requirements)
+
+    before = deepcopy(answer)
+    missing, wrong = diagnose()
+    assert answer == before and missing.code == 'review_outcome_count'
+    assert wrong.code == 'review_unassigned_criterion' and wrong.location == ('assessment', 'outcome_evidence')
+    details = diagnostic_details(wrong.message)
+    assert details['criterion_id'] == assigned and details['key_position'] == 2
+    assert 'Insert "abc" after the first 7 characters' in details['guidance']
+    assert 'revise' in details['guidance'] and shortened not in repr(wrong) and 'private-value' not in repr(wrong)
+
+    # Never suggest rekeying when more than one assignment could be missing or another key is misplaced.
+    counts['S0000000000000000'] = 1
+    assert 'Insert' not in repr(diagnose())
+    del counts['S0000000000000000']
+    evidence['Saaaaaaaaaaaaaaaa'] = []
+    assert 'Insert' not in repr(diagnose())
+    del evidence['Saaaaaaaaaaaaaaaa']
+    evidence['Sfffffffffffff'] = evidence.pop(shortened)
+    assert 'Insert' not in repr(diagnose()) and 'Sfffffffffffff' not in repr(diagnose())
+    answer['assessment']['verdict'] = 'revise'
+    assert diagnose() == []
+
+
+def test_excerpt_checks_are_exact_private_and_independent_of_other_review_faults():
+    from coordinare.services.environment_response_diagnostics import review_response_diagnostics
+
+    requirements = {
+        'observation_counts': {'search': 5}, 'root_changes': {'setup': ['prepare']}, 'instruction': '',
+        'image_build_positions': {}, 'image_build_commands': [], 'compose_positions': {}, 'compose_commands': [],
+        'eligible_commands': {'search': [{'positions': [1, 2, 3, 4, 5], 'command_ids': ['lookup']}]},
+    }
+    answer = {'assessment': {
+        'verdict': 'accept', 'criterion_rulings': [{'sources': ['private-guide']}],
+        'outcome_evidence': {'search': [
+            {'command_id': 'lookup', 'excerpt': 'red fox', 'demonstrates': 'Checks the match.'},
+            {'command_id': 'lookup', 'excerpt': "query 'red fox'", 'demonstrates': ' '},
+            {'command_id': 'lookup', 'excerpt': '  '},
+            {'command_id': 'invented-command', 'excerpt': 'private-draft'},
+        ]},
+        'root_fixes': {'setup': {'changed_id': 'invented-change', 'reason': ' '}},
+    }}
+    before = deepcopy(answer)
+    def diagnose():
+        return review_response_diagnostics(answer, envelope='assessment', inspected={},
+            approval_requirements=requirements, command_text={'lookup': 'private-program query red fox'})
+
+    issues = diagnose()
+    assert answer == before
+    assert {issue.code for issue in issues} >= {
+        'review_outcome_count', 'review_ineligible_command', 'review_excerpt_mismatch',
+        'review_empty_explanation', 'review_root_change', 'review_root_reason',
+    }
+    assert [item.location[-2] for item in issues if item.code == 'review_excerpt_mismatch'] == [1, 2]
+    for issue in issues:
+        if issue.code == 'review_excerpt_mismatch':
+            guidance = diagnostic_details(issue.message)['guidance']
+            assert 'reconsider the verdict' in guidance and 'revise' in guidance
+            assert 'permitted_manifest_ids' in guidance and 'shell quotes' in guidance
+    rendered = repr(issues)
+    assert all(token not in rendered for token in ['private-', 'invented-', 'red fox'])
+    answer['assessment']['verdict'] = 'revise'
+    assert not diagnose()
+
+
+def test_an_observation_may_quote_a_commands_own_env_entry_but_nothing_the_command_lacks():
+    from coordinare_service_inference.environment.models import Command
+
+    from coordinare.services.environment_response_diagnostics import exact_command_excerpt
+    from coordinare.services.environment_review_evidence import quotable_command
+
+    command = Command(id='suite', argv=['bash', '-c', 'bin/rails db:prepare && bundle exec rspec'], cwd='{repo}',
+                      env={'RAILS_ENV': 'test', 'APP_HOST': '${RAILS_ENV}.local'})
+    text = quotable_command(command)
+    assert text == 'RAILS_ENV=test APP_HOST=${RAILS_ENV}.local bash -c bin/rails db:prepare && bundle exec rspec'
+    assert exact_command_excerpt('RAILS_ENV=test', text)
+    assert exact_command_excerpt('bundle exec rspec', text)
+    # Still exact: a setting the command does not carry, or a script it only runs, is not a quotation of it.
+    assert not exact_command_excerpt('RAILS_ENV=production', text)
+    assert not exact_command_excerpt('git rev-parse --show-toplevel', text)
+    assert quotable_command(Command(id='plain', argv=['true'], cwd='{repo}')) == 'true'
+
+
+def test_review_never_requests_a_change_from_an_empty_list():
+    from coordinare.services.environment_response_diagnostics import review_response_diagnostics
+
+    requirements = {'observation_counts': {}, 'eligible_commands': {}, 'root_changes': {'check': []},
+                    'image_build_positions': {}, 'image_build_commands': [], 'compose_positions': {}, 'compose_commands': [], 'instruction': ''}
+    assessment = {'verdict': 'accept', 'root_fixes': {}}
+
+    def diagnose():
+        return review_response_diagnostics({'assessment': assessment}, envelope='assessment', inspected={},
+                                           approval_requirements=requirements)
+
+    for fixes in ({}, {'check': {'changed_id': 'invented-change', 'reason': 'private-text'}}):
+        assessment['root_fixes'] = fixes
+        issue, = diagnose()
+        assert issue.code == 'review_root_unchanged'
+        assert issue.location == ('assessment', 'root_fixes', 'check')
+        assert 'revise' in issue.message and 'finding' in issue.message
+        assert 'invented' not in repr(issue) and 'private-text' not in repr(issue)
+    requirements['root_changes']['check'] = ['start']
+    issue, = diagnose()
+    assert issue.code == 'review_root_change'
+    assert diagnostic_details(issue.message)['eligible_changed_ids'] == ['start']
+    assert 'invented' not in repr(issue)
+    assessment['verdict'] = 'revise'
+    assert not diagnose()
+
+
+def test_review_diagnostics_do_not_echo_unknown_ids_or_arbitrary_shapes():
+    from coordinare.services.environment_response_diagnostics import review_response_diagnostics
+
+    candidate = {'assessment': {'verdict': 'revise', 'root_fixes': [], 'findings': [
+        {'affected_ids': ['read', 'private-id']}, {'affected_ids': [None, {}]}, {'affected_ids': None},
+    ]}}
+    issue, = review_response_diagnostics(candidate, envelope='assessment', inspected={},
+                                         permitted_manifest_ids=['read'])
+    assert issue.location == ('assessment', 'findings', 0, 'affected_ids')
+    assert 'permitted_manifest_ids' in issue.message
+    assert 'private-id' not in repr(issue)
+    assert diagnostic_details(issue.message)['invalid_indices'] == [1]
+
+
+def test_review_reference_feedback_bounds_indices_and_respects_the_exact_permitted_set():
+    from coordinare.services.environment_response_diagnostics import review_response_diagnostics
+
+    # Membership in the permitted set determines whether a reference is valid.
+    candidate = {'assessment': {'verdict': 'revise', 'findings': [
+        {'affected_ids': ['S1234', *[f'untrusted-{i}' for i in range(23)]]}, {'affected_ids': []},
+    ]}}
+    before = deepcopy(candidate)
+    issue, = review_response_diagnostics(candidate, envelope='assessment', inspected={},
+                                         permitted_manifest_ids=['S1234'])
+    details = diagnostic_details(issue.message)
+    assert details['invalid_indices'] == list(range(1, 17))
+    assert details['remaining_invalid'] == 7
+    assert 'criterion IDs' in details['guidance'] and 'untrusted-' not in issue.message
+    assert candidate == before
+    scope = {'scope_assessment': candidate['assessment']}
+    assert not review_response_diagnostics(scope, envelope='scope_assessment', inspected={}, permitted_manifest_ids=[])
+
+
 @pytest.mark.parametrize('envelope', ['scope_assessment', 'assessment'])
 def test_unicode_bounds_and_nested_citations_are_reported_without_mutation(envelope: str) -> None:
     candidate = {envelope: {'rationale': 'é' * 2049, 'sources': ['README.md'],
@@ -170,6 +385,11 @@ async def test_phase_diagnostics_are_pure_and_policy_is_checkpoint_bound(monkeyp
     assert len(validations) == 2
     assert identities[0].policy_digest != identities[1].policy_digest
     assert identities[0].schema_digest == identities[1].schema_digest
+    for policy in ('first', 'second'):
+        extra = adapter.ResponseDiagnostics(policy, lambda _answer: [])
+        await adapter.run_environment_phase(replace(phase, additional_diagnostics=extra))
+    assert len({identity.policy_digest for identity in identities}) == 4
+    assert len({identity.schema_digest for identity in identities}) == 1
 
 
 def test_invalid_unicode_is_diagnostic_without_rewriting_candidate() -> None:

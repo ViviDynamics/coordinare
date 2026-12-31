@@ -9,6 +9,9 @@ catalog.
 For configuration, limits and recovery, read the
 [reviewed environment operator guide](../operators/reviewed-environment-manifest.md).
 
+For local regressions and single-request GLM checks, see
+[testing bootstrap stages in isolation](../operators/bootstrap-stage-tests.md).
+
 ## Bootstrap and readiness
 
 ```mermaid

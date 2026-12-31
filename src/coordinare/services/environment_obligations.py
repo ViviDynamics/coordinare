@@ -831,20 +831,55 @@ def repeated_roots(before: RecordSet, after: RecordSet, triage: RepairTriage, vi
     return found
 
 
+def service_repairs(before: RecordSet, after: RecordSet) -> dict[str, set[str]]:
+    """Changes that can explain each lifecycle failure, including an earlier step on the same service.
+
+    Dropping nonexistent PATH directories cannot make a service load a missing dependency. A new search
+    directory, reordered search path, referenced variable or rebuilt install can, subject to independent review.
+    """
+    changed = {key for key, command in after.commands.items() if before.commands.get(key) != command}
+    environment = changed & set(after.install_ids)
+    variables: set[str] = set()
+    if before.activation and after.activation:
+        retained = [path for path in before.activation.path if path in after.activation.path]
+        variables = {key for key in before.activation.env.keys() | after.activation.env.keys()
+                     if before.activation.env.get(key) != after.activation.env.get(key)}
+        if retained != after.activation.path:
+            environment.add(ACTIVATION)
+    repairs: dict[str, set[str]] = {}
+    old_services = {service.id: service for service in before.services}
+    for service in after.services:
+        earlier = set(environment)
+        old = old_services.get(service.id)
+        if old and _service_shape(old) != _service_shape(service):
+            earlier.add(service.id)
+        for phase in _PHASES:
+            command = getattr(service, phase)
+            if command is not None:
+                if variables:
+                    references = ' '.join([*command.argv, *command.env.values()])
+                    if variables.intersection(re.findall(r'\$(?:\{)?([A-Za-z_][A-Za-z0-9_]*)', references)):
+                        earlier.add(ACTIVATION)
+                earlier.update(changed & {command.id, *command.depends_on})
+                repairs[command.id] = earlier.copy()
+    return repairs
+
+
 def _unchanged_roots(before: RecordSet, after: RecordSet, triage: RepairTriage, view: PartView) -> list[str]:
     """Failed commands a repair part leaves exactly as they ran while nothing they could rely on changes.
 
-    Nothing is judged when an install is added, activation changes, or the view says something outside the part may
-    change. A failed install is also excused by a change to
-    what it depends on; a failed check or service command by that, or by any install or service change, since it may
-    rely on one without naming it.
+    Service steps have their own lifecycle dependencies. For ordinary commands, an install or activation
+    change may supply a missing prerequisite. A check group cannot judge work still in progress outside it.
     """
+    fixes = service_repairs(before, after)
+    unresolved = {key for key, kind in triage.roots.items() if kind == 'service' and key in fixes
+                  and not fixes[key] and key in before.commands and before.commands[key].required}
     changed = {identifier for identifier, command in before.commands.items() if identifier not in after.commands
                or after.commands[identifier].model_dump(mode="json") != command.model_dump(mode="json")}
     installs = view.installs
     if (view.environment_changed or view.candidate_installs - installs
             or (after.activation is not None and after.activation != before.activation)):
-        return []
+        return sorted(unresolved)
     services = ([service.model_dump(mode="json") for service in before.services]
                 != [service.model_dump(mode="json") for service in after.services])
     environment = services or bool(changed & installs)
@@ -852,11 +887,11 @@ def _unchanged_roots(before: RecordSet, after: RecordSet, triage: RepairTriage, 
     # only legal form is the retired record as it ran (retire_edited puts any rewrite back to exactly that), so every
     # reply read as unchanged and fourteen corrections spent the delta's schema budget. A retired command obliges
     # nothing: only a required one is judged.
-    return sorted(identifier for identifier, root in triage.roots.items()
+    return sorted(unresolved | {identifier for identifier, root in triage.roots.items()
                   if root == "command" and identifier in before.commands and before.commands[identifier].required
                   and identifier not in changed
                   and not set(before.commands[identifier].depends_on) & changed
-                  and (identifier in installs or not environment))
+                  and (identifier in installs or not environment)})
 
 
 def refuse_unrepaired_roots(before: RecordSet, after: RecordSet, triage: RepairTriage, view: PartView) -> None:
@@ -867,9 +902,10 @@ def refuse_unrepaired_roots(before: RecordSet, after: RecordSet, triage: RepairT
     if unchanged:
         parts.append(f"repair leaves failed commands exactly as they ran, and nothing they rely on changed: "
                      f"{_ids(unchanged)}. Each would fail the same way again: change it, or what it relies on, to "
-                     "address its failure in the execution feedback (a timeout that expired may only be increased, up to "
+                     "address its failure in the execution feedback. For an implicit service dependency, make the "
+                     "environment binding explicit on its command. A timeout that expired may only be increased, up to "
                      f"the {int(CHECK_TIMEOUT_CEILING)} second check ceiling; a failed check, or one stopped at that "
-                     "ceiling, is retired and replaced by rewriting it).")
+                     "ceiling, is retired and replaced by rewriting it.")
     if repeated:
         parts.append(_repeated_message(repeated))
     if parts:

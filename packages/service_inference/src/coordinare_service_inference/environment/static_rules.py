@@ -19,7 +19,7 @@ from .system_packages import COMMAND as SYSTEM_PACKAGES_COMMAND
 from .system_packages import ENV_FILE as SYSTEM_PACKAGES_ENV_FILE
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Iterable, Sequence
+    from collections.abc import Collection, Iterable, Iterator, Sequence
 
     from .models import Activation, Command
 
@@ -212,6 +212,45 @@ def _program(words: list[str]) -> list[str]:
     while words and (words[0] in _PREFIXES or _ASSIGNMENT.match(words[0])):
         words = words[1:]
     return words
+
+
+_COMPOSE_VALUE_OPTIONS = frozenset({'-f', '--file', '-p', '--project-name', '--project-directory', '--profile',
+                                    '--env-file', '--ansi', '--progress', '--parallel', '--log-level'})
+_COMPOSE_FLAGS = frozenset({'--compatibility', '--dry-run', '--all-resources', '--verbose', '--no-ansi'})
+
+
+def split_compose_options(words: list[str]) -> tuple[list[tuple[str, str]], list[str]] | None:
+    """Separate Compose global options from the action. An unknown option may consume the next word."""
+    options = []
+    position = 0
+    while position < len(words) and words[position].startswith('-'):
+        option, _, value = words[position].partition('=')
+        if option in _COMPOSE_VALUE_OPTIONS:
+            if not value:
+                position += 1
+                value = words[position] if position < len(words) else ''
+        elif option not in _COMPOSE_FLAGS:
+            return None
+        options.append((option, value))
+        position += 1
+    return options, words[position:]
+
+
+def docker_compose_commands(command: Command) -> Iterator[tuple[list[tuple[str, str]], list[str]]]:
+    """Direct Docker Compose invocations only, excluding help and dry runs."""
+    for segment in _segments(command):
+        words = _program(segment)
+        if (len(words) < 3 or words[0].rsplit('/', 1)[-1] != 'docker' or words[1] != 'compose'
+                or any(word.split('=', 1)[0] in {'--help', '-h', '--dry-run'} for word in words)):
+            continue
+        if (parsed := split_compose_options(words[2:])) and parsed[1]:
+            yield parsed
+
+
+def compose_down_force(command: Command) -> bool:
+    """A file flag with no filename used as a force switch on the down subcommand."""
+    return any(action[:2] == ['down', '-f'] and (len(action) == 2 or action[2].startswith('-'))
+               for _, action in docker_compose_commands(command))
 
 
 # Requests that only simulate, download or describe an install, and need no installation capability.
@@ -582,6 +621,44 @@ def _ruby_programs(words: list[str]) -> list[str]:
     return programs
 
 
+_SINGLE_QUOTED_RUBY = re.compile(r"(?<!\S)-e\s*'((?:[^']|'')*)'(?=$|[\s;&|])")
+_DOUBLED_SQL_LITERAL = re.compile(
+    r"""\.exec\s*\(\s*"\s*SELECT\b[^"\\]*?(?:\bcurrent_setting\s*\(|=)\s*''[a-z_][\w.]*''""", re.IGNORECASE,
+)
+
+
+def ruby_shell_quote(command: Command) -> bool:
+    """A shell escape reached Ruby literally, or the shell removed quotes from an inline SQL value."""
+    script = _script(command.argv)
+    for words in _segments(command):
+        for code in _ruby_programs(words):
+            if any(marker in code for marker in ('#', '%q', '%Q', '<<')):
+                continue
+            if r"'\''" in _without_ruby_strings(code):
+                return True
+            # Inside a single-quoted shell argument two adjacent quotes close and reopen it. Check
+            # against the parsed Ruby argument so a string printed by another command cannot match.
+            if "''" in script and any(raw.replace("''", "") == code and _DOUBLED_SQL_LITERAL.search(raw)
+                                      for raw in _SINGLE_QUOTED_RUBY.findall(script)):
+                return True
+    return False
+
+
+# Only match a straight-line script. A conditional, pipeline, status guard or
+# change in shell options can make the status read reachable.
+_EXIT_BEFORE_STATUS = re.compile(
+    r'\s*set\s+-[eux]*e[eux]*(?:o\s+pipefail)?\s*;\s*'
+    r'(?:(?:bin/|\./|/)[\w./: -]+;\s*)*'
+    r'(?:/usr/bin/)?timeout\s+\d+[smh]?\s+[\w./: -]+;\s*'
+    r'([a-zA-Z_]\w*)=\$\?\s*;\s*(?:if\s+)?(?:\[|test)\s+"?\$\1"?\s+-eq\s+124\b',
+)
+
+
+def unreachable_timeout_status(command: Command) -> bool:
+    """A timeout would exit the shell before the check could handle status 124."""
+    return bool(_EXIT_BEFORE_STATUS.match(_script(command.argv)))
+
+
 def dashed_ruby_symbols(command: Command) -> list[str]:
     """Bare symbol literals with a dash in the command's ruby -e programs, such as puts :bundle-ok.
 
@@ -688,6 +765,15 @@ def validate_static_rules(install: Sequence[Command], activation: Activation, pl
         raise _graph_error("ruby_dashed_symbol", "a ruby -e program writes a symbol with a dash, which Ruby reads "
                            "as subtraction", next(iter(dashed)), {symbol for symbols in dashed.values()
                                                                    for symbol in symbols}, list(dashed))
+    if bad_quotes := [cmd.id for cmd in checks if ruby_shell_quote(cmd)]:
+        raise _graph_error("ruby_shell_quote", "shell quoting corrupts the inline Ruby program or its SQL literals",
+                           bad_quotes[0], set(), bad_quotes)
+    if bad_down := [cmd.id for cmd in checks if compose_down_force(cmd)]:
+        raise _graph_error("compose_down_force", "docker compose down has no -f force switch",
+                           bad_down[0], set(), bad_down)
+    if unreachable := [cmd.id for cmd in checks if unreachable_timeout_status(cmd)]:
+        raise _graph_error("unreachable_timeout_status", "errexit exits before the timeout status can be handled",
+                           unreachable[0], set(), unreachable)
     if not system_packages:
         for command in install:
             if system_package_install(command) or package_fetch(command):

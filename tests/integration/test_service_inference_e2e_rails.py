@@ -130,6 +130,10 @@ def _score_json_for_real_postgres(
                 "external_required": False,
                 "required_env_vars": [],
                 "start_args": ["bash", "-c", init_then_run],
+                "health_command": [
+                    "psql", "-X", "-w", "-h", "127.0.0.1", "-p", str(port),
+                    "-U", "postgres", "-d", "postgres", "-tA", "-c", "SELECT 1",
+                ],
             },
         ],
         "cache_inputs": ["Gemfile", "config/database.yml", ".coordinare/score.json"],
@@ -239,7 +243,7 @@ def test_rails_skeleton_real_postgres_end_to_end(tmp_path: Path) -> None:
             f"services-health.sh failed rc={health.returncode}\n"
             f"stdout:\n{health.stdout}\nstderr:\n{health.stderr}"
         )
-        assert f"listening on {pg_port}" in health.stdout
+        assert "ok: postgres health_command exit 0" in health.stdout
 
     finally:
         # Tear down even on assertion failure so we don't leak a postgres

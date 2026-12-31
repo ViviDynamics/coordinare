@@ -26,10 +26,11 @@ from coordinare.services.environment_agent import EnvironmentAgentContext
 from coordinare.services.environment_attempt import AttemptBudget, EnvironmentDiscoveryError
 from tests.unit.scope_chat_fixture import FixtureAssertionError
 from tests.unit.test_353_delta_repair import delta_run
-from tests.unit.test_353_discovery_repair import PATH, assessment, candidate
+from tests.unit.test_353_discovery_repair import PATH, candidate
 from tests.unit.test_353_scope_contract import criterion, proposal, review
 from tests.unit.test_376_agent_runtime import ScriptedTransport, request
 from tests.unit.test_376_bootstrap_phases import PhaseTransport
+from tests.unit.test_376_native_repair import repair_assessment
 
 S9F138 = json.dumps({'code': 'scope_required_check_mapping', 'location': ['criterion_checks'],
                      'invalid_criteria': ['S9f138e018ef62d8a'], 'invalid_check_ids': ['c00-bundle-check'],
@@ -148,7 +149,7 @@ def _native_repair(tmp_path: Any, budget: AttemptBudget, authored: list[str], *,
                     elif req.identity.phase == 'scope_review':
                         answer = review(sources=[PATH])
                     elif req.identity.role == 'reviewer':
-                        answer = assessment(candidate())
+                        answer = repair_assessment(context)
                     else:
                         criteria = [c.id for c in budget.scope_contract.definition.criteria]
                         refused = {identifier: ['missing-check'] for identifier in criteria}

@@ -12,12 +12,14 @@ SHELL := /bin/bash
 # convention), so it lives in ONE place and every test target reuses it — no
 # target can accidentally omit it. `make ci` uses bin/build for exact CI parity.
 PYTEST := env -u COORDINARE_INFERENCE_MAX_TOKENS -u HERMES_CONTEXT_WINDOW .venv/bin/pytest
+TEST_PYTHON := $(subst .venv/bin/pytest,.venv/bin/python,$(PYTEST))
 RUFF   := .venv/bin/ruff
 MYPY   := .venv/bin/mypy
 
 .PHONY: help \
         lint fmt lint-fix typecheck \
-        test test-unit test-contract test-all test-js require-node \
+        test test-unit test-contract test-all test-js test-bootstrap test-bootstrap-glm test-bootstrap-glm-exec \
+        test-bootstrap-glm-dependency require-node \
         build e2e docker ci build-all \
         run start stop performer-logs \
         install uninstall \
@@ -70,6 +72,18 @@ test: test-unit ## alias for `test-unit`
 
 test-unit: require-venv ## run the unit test suite
 	$(PYTEST) tests/unit -q
+
+test-bootstrap: require-venv ## offline environment bootstrap tests (STAGE=list for stage names)
+	$(TEST_PYTHON) -m scripts.bootstrap_stages
+
+test-bootstrap-glm: require-venv ## synthetic GLM test on an explicit gateway (e.g. STAGE=checks GLM_FIXTURE=lantern)
+	$(TEST_PYTHON) -m scripts.bootstrap_glm
+
+test-bootstrap-glm-exec: require-venv ## GLM authoring with offline Docker execution (STAGE=install, services or combined)
+	$(TEST_PYTHON) -m scripts.bootstrap_execution
+
+test-bootstrap-glm-dependency: require-venv ## GLM repairs an offline install (FAULT=path or GLM_FIXTURE=orchard, reed, kiln or lantern)
+	$(TEST_PYTHON) -m scripts.bootstrap_dependency_repair
 
 test-contract: require-venv ## run the contract test suite
 	$(PYTEST) tests/contract -q

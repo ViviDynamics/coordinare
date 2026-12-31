@@ -18,7 +18,7 @@ from tests.unit.test_376_agent_evidence import source
 
 async def invoke(tool: Tool, arguments: dict[str, Any]) -> dict[str, Any]:
     policy = Policy(tools=frozenset({tool.name}), pending=frozenset({tool.name}),
-                    external=external_tools((tool,)))
+                    external=external_tools((tool,), 'session-1'))
     return await dispatch(ToolCall('call-1', tool.name, arguments), policy)
 
 

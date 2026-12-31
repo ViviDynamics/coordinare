@@ -68,6 +68,9 @@ def as_manifest(proposal: dict[str, Any], base: env.EnvironmentManifest) -> env.
 
 
 class FakeCriterion(SimpleNamespace):
+    usability = "Fixture succeeds"
+    runtime_needs: tuple[str, ...] = ()
+
     def model_dump(self, **_kwargs: Any) -> dict[str, Any]:
         return {"id": self.id, "description": self.description, "applicability": self.applicability, "sources": self.sources}
 

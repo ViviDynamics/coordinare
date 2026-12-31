@@ -2613,14 +2613,14 @@ class EnvCacheService:
             )
         return services
 
-    def prepare_bootstrap_generation(self, cache_state: EnvCacheState) -> None:
+    def prepare_bootstrap_generation(self, cache_state: EnvCacheState, reuse_planned: bool = False) -> None:
         """Prepare rejected execution's fresh generation before computing mount paths."""
         if cache_state.environment_attempt is None:
             return
 
         journal = journal_for(cache_state)
         if journal.source_commit == cache_state.bootstrap_commit_sha and journal.status == "repair_pending":
-            prepare_repair(cache_state)
+            prepare_repair(cache_state, reuse_planned=reuse_planned)
 
     async def _checkpoint_environment_attempt(self, cache_state: EnvCacheState, budget: Any) -> None:
         """Await durable reservations; a failed state write prevents external work."""

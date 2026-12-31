@@ -312,7 +312,30 @@ async def test_failed_consumer_preflight_removes_clone(tmp_path, monkeypatch):
     assert not clone.exists()
 
 
+@pytest.fixture
+def wait_for_marker_start(monkeypatch):
+    """The fixture's start command creates a file and exits. Only the file stays live."""
+    import sys
+
+    from coordinare_service_inference.environment import runner
+
+    if sys.platform == "linux":
+        return  # Exercise the real service supervisor where it is available.
+
+    # A slow child can still be exiting at the runner's 100 ms background check.
+    # Await its real exit status through the foreground command path.
+    execute = runner._execute
+
+    async def run_command(command, **options):
+        if command.id == "start":
+            options["background"] = False
+        return await execute(command, **options)
+
+    monkeypatch.setattr(runner, "_execute", run_command)
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("wait_for_marker_start")
 async def test_consumer_holds_declared_service_until_job_cleanup(tmp_path):
 
     from performer.environment_contract import close_environment, prepare_environment
@@ -465,6 +488,7 @@ async def test_installer_requires_actual_complete_source_before_commands(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("wait_for_marker_start")
 async def test_ordinary_service_stop_failure_is_rejected_after_cleanup(tmp_path):
     import sys
 
@@ -485,12 +509,17 @@ async def test_ordinary_service_stop_failure_is_rejected_after_cleanup(tmp_path)
         {**score.environment_assessment, "manifest_digest": manifest.digest()})
     stand = Stand(path=tmp_path, branch="main")
     await prepare_environment(score, stand)
-    assert (tmp_path / 'stop-count').read_text() == '1'
-    assert marker.exists()
-    with pytest.raises(EnvironmentReadinessError, match="required service failed"):
-        await close_environment(stand)
+    try:
+        assert (tmp_path / 'stop-count').read_text() == '1'
+        assert marker.exists()
+    finally:
+        with pytest.raises(EnvironmentReadinessError, match="required service failed"):
+            await close_environment(stand)
     assert not marker.exists()
     assert (tmp_path / 'stop-count').read_text() == '2'
+    stop, = (result for result in stand.environment_service_results if result.id == "stop")
+    assert (stop.status, stop.exit_code) == ("fail", 1)
+    assert stand.environment_lifecycle is None
     assert stand.environment_runtime is None
 
 

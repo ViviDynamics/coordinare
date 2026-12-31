@@ -113,6 +113,9 @@ function renderState(s) {
   }
   phaseEl.className = 'phase ' + phaseClass(effectivePhase);
   renderStatusStrip(s, activeSess);
+  // Render the countdown with the snapshot so its first tick cannot wrap
+  // the status strip and move the panels underneath a click.
+  refreshFreshness();
 
   // Flowchart (async)
   updateFlowChart(s.phase);

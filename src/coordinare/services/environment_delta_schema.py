@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import copy
+import re
 from typing import TYPE_CHECKING, Any
 
-from coordinare_service_inference.environment.findings import FindingResponse
-from coordinare_service_inference.environment.models import (  # noqa: TC002 - pydantic resolves field types at runtime
+from coordinare_service_inference.environment.findings import (
+    FindingResponse,  # noqa: TC002 - Pydantic resolves this field
+)
+from coordinare_service_inference.environment.models import (
     Activation,
     Command,
     LocalCredential,
     Requirement,
     Service,
 )
-from pydantic import BaseModel, ConfigDict, Field, create_model
+from coordinare_service_inference.environment.runtime import RuntimeEndpoint
+from pydantic import BaseModel, ConfigDict, Field
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -36,10 +40,14 @@ class ManifestDelta(BaseModel):
     local_credentials: list[LocalCredential] = Field(default_factory=list, max_length=64)
 
 
-MANIFEST_DELTA_ENVELOPE = create_model(
-    "ManifestDeltaEnvelope", manifest_delta=(ManifestDelta, ...), finding_responses=(list[FindingResponse], ...),
-    __config__=ConfigDict(extra="forbid", strict=True),
-)
+class ManifestDeltaEnvelope(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    manifest_delta: ManifestDelta
+    finding_responses: list[FindingResponse]
+
+
+MANIFEST_DELTA_ENVELOPE = ManifestDeltaEnvelope
 
 
 def _merge(base: list[Any], changes: list[Any]) -> list[Any]:
@@ -89,3 +97,45 @@ def apply_group_delta(base_part: Mapping[str, Any] | None, delta: Mapping[str, A
     base = dict(base_part or {"checks": [], "criterion_checks": {}})
     return {"checks": _merge(list(base.get("checks") or []), list(delta.get("checks") or [])),
             "criterion_checks": {**(base.get("criterion_checks") or {}), **(delta.get("criterion_checks") or {})}}
+
+
+def repair_record_ids(answer: object, envelope: str) -> set[str]:
+    """Identify independently well-formed changes in a malformed repair. Never execute a rejected draft.
+
+    Only identities survive the correction. The author must send the complete corrected records, and normal
+    admission still judges the entire proposal, including whether those changes are inside the repair closure.
+    """
+    if not isinstance(answer, dict) or not isinstance(data := answer.get(envelope), dict):
+        return set()
+    ids: set[str] = set()
+    groups = ('checks',) if envelope == 'shard_checks' else (*RECORD_GROUPS, 'local_credentials')
+    for key in groups:
+        records = data.get(key)
+        if not isinstance(records, list):
+            continue
+        for record in records[:256]:
+            try:
+                ManifestDelta.model_validate({key: [record]})
+            except ValueError:
+                continue
+            name = record['name' if key == 'local_credentials' else 'id']
+            if re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', name):
+                ids.add(f'{key}/{name}')
+    if envelope == 'manifest' and isinstance(endpoints := data.get('runtime_endpoints'), list):
+        for endpoint in endpoints[:32]:
+            try:
+                ids.add('runtime_endpoints/' + RuntimeEndpoint.model_validate(endpoint).id)
+            except ValueError:
+                continue
+    if envelope != 'shard_checks' and data.get('activation'):
+        try:
+            Activation.model_validate(data['activation'])
+        except ValueError:
+            pass
+        else:
+            ids.add('activation')
+    if isinstance(mapping := data.get('criterion_checks'), dict):
+        ids.update(f'criterion_checks/{key}' for key, checks in mapping.items()
+                   if isinstance(key, str) and re.fullmatch(r'[A-Za-z0-9_.:-]{1,128}', key)
+                   and isinstance(checks, list) and checks and all(isinstance(v, str) and v for v in checks))
+    return ids

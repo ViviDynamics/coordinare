@@ -28,16 +28,18 @@ from coordinare.services.environment_shard_construction import (
     combine_review,
     divided,
     finding_parts,
+    global_summary,
     merge_parts,
     validate_global,
     validate_group,
 )
 
 
-def make_criterion(index: int, *, applicability: str = 'required') -> ScopeCriterion:
+def make_criterion(index: int, *, applicability: str = 'required', needs: int = 0) -> ScopeCriterion:
     proposal = ScopeCriterionProposal.model_validate({
         'description': f'Obligation {index}', 'sources': [f'src/{index:03d}.md'], 'applicability': applicability,
-        'rationale': 'Cited source obligation', 'usability': f'{index} succeeds', 'runtime_needs': []})
+        'rationale': 'Cited source obligation', 'usability': f'{index} succeeds',
+        'runtime_needs': [f'Worker {worker} responds' for worker in range(needs)]})
     return ScopeCriterion.model_validate({**proposal.model_dump(), 'id': criterion_id(proposal)})
 
 
@@ -89,6 +91,16 @@ def test_a_group_part_is_accepted_with_its_prefix_and_its_whole_mapping():
     group = CheckGroup('c00-', tuple(make_criterion(index) for index in range(3)))
     part = validate_group(group_reply(group), group=group, summary=SUMMARY)
     assert {check.id for check in part.checks} == {'c00-0', 'c00-1', 'c00-2'}
+
+
+def test_a_version_requirement_can_still_use_a_global_version_check():
+    criterion = make_criterion(1).model_copy(update={'usability': 'The tool reports release 3.'})
+    group = CheckGroup('c00-', (criterion,))
+    summary = global_summary(global_part(checks=[{'id': 'release', 'argv': ['tool', '--version']}]))
+    assert summary['diagnostic_check_ids'] == ['release']
+    mapping = {criterion.id: ['release']}
+    part = validate_group(group_reply(group, checks=[], criterion_checks=mapping), group=group, summary=summary)
+    assert part.criterion_checks == mapping
 
 
 @pytest.mark.parametrize(('mutate', 'code'), [
@@ -288,6 +300,7 @@ async def test_a_divided_review_gives_each_part_a_fresh_reviewer_and_only_its_ow
     class FreshInspection:
         def __init__(self, *_args):
             self.inputs: dict[str, str] = {}
+            self.bound_inputs: dict[str, str] = {}
 
         async def bind_verified(self, expected, **_kwargs):
             self.inputs.update(expected)
@@ -297,7 +310,7 @@ async def test_a_divided_review_gives_each_part_a_fresh_reviewer_and_only_its_ow
         document = json.loads(messages[1]['content'])
         shared, own = document['shared'], document['own']
         seen.append({'owned': list(task.decision_ids), 'part': own['part'], 'evidence': own['mandatory_evidence'],
-                     'history': 'untrusted_execution_history' in shared})
+                     'history': 'untrusted_execution_history' in shared, 'on_demand': dict(inspection.bound_inputs)})
         verdict = 'revise' if task.decision_ids == ['F001'] else 'accept'
         return assessment(verdict), {**inspection.inputs, f'read-{len(seen)}.md': 'e' * 64}
 
@@ -306,7 +319,9 @@ async def test_a_divided_review_gives_each_part_a_fresh_reviewer_and_only_its_ow
     monkeypatch.setattr(discovery_module, 'manifest_obligation_ids', lambda _manifest: set())
     # The fake manifest carries plain check dicts, not command records; the dependency digest has its own tests.
     monkeypatch.setattr(discovery_module, 'dependency_digest', lambda _manifest, _ids: 'x' * 64)
-    build = SimpleNamespace(groups=groups, scope=SimpleNamespace(definition=SimpleNamespace(criteria=[first, second])),
+    scope_read = {first.sources[0]: 'a' * 64, second.sources[0]: 'b' * 64}
+    build = SimpleNamespace(groups=groups, scope=SimpleNamespace(definition=SimpleNamespace(criteria=[first, second]),
+                                                                 review_inputs=scope_read),
                             context=None, concurrency=4)
     manifest = FakeManifest(inputs={first.sources[0]: 'a' * 64, second.sources[0]: 'b' * 64, 'Makefile': 'c' * 64},
                             checks=[{'id': 'toolchain'}, {'id': 'c00-0'}, {'id': 'c01-0'}],
@@ -321,6 +336,9 @@ async def test_a_divided_review_gives_each_part_a_fresh_reviewer_and_only_its_ow
     assert [check['id'] for check in seen[2]['part']['checks']] == ['toolchain']
     assert [item['path'] for item in seen[0]['evidence']] == [first.sources[0]]
     assert len(seen[2]['evidence']) == 3
+    # A criteria part must read the files its own criteria cite, though the scope review read them: it has to cite
+    # one it read itself. Only the global part, which binds every manifest input, keeps them on demand.
+    assert [entry['on_demand'] for entry in seen] == [{}, {}, scope_read]
     assert all(entry['history'] for entry in seen)
     assert combined['verdict'] == 'revise'
     assert set(reads) >= set(manifest.inputs)
@@ -339,6 +357,147 @@ class BindingInspection:
         self.bound.append(dict(expected))
         self.inputs.update(expected)
         return [{'path': path} for path in expected]
+
+
+@pytest.mark.asyncio
+async def test_native_reviews_budget_each_observation_and_keep_whole_criteria_and_repairs(monkeypatch):
+    from coordinare_service_inference.environment.models import Command, EnvironmentManifest
+
+    from coordinare.services.environment_shard_construction import DividedConstruction
+    from tests.unit.env_manifest_fixture import reviewed_metadata
+
+    # The second criterion exactly fills a review. Oversized criteria keep all of their observations.
+    first, second, third, large = criteria = [make_criterion(i, needs=n) for i, n in enumerate([12, 11, 3, 32])]
+    original = EnvironmentManifest.model_validate(reviewed_metadata()['environment_manifest'])
+    scope = original.scope_contract
+    definition = scope.definition.model_copy(update={'criteria': list(reversed(criteria))})
+    scope = scope.model_copy(update={'definition': definition})
+    mapping = {first.id: ['c00-shared'], second.id: ['c00-two'], third.id: ['c00a-three', 'c00-shared'],
+               large.id: ['c00-four']}
+    names = ['c00-shared', 'c00-two', 'c00a-three', 'c00-four', 'c00-unmapped', 'global-check']
+    manifest = original.model_copy(update={'scope_contract': scope, 'criterion_checks': mapping,
+        'checks': [Command(id=name, argv=['verify', name]) for name in names],
+        'inputs': {item.sources[0]: 'a' * 64 for item in criteria}})
+    build = DividedConstruction(None, [], None, scope, 1)
+    assert [group.prefix for group in build.groups] == ['c00-']
+    budget = AttemptBudget(max_calls=64, max_reads=64, max_coverage_revisions=4)
+    budget.agent_context = SimpleNamespace()
+    failed = manifest.model_copy(update={'checks': [
+        Command(id=name, argv=['verify', '--old', name]) for name in [*names, 'c00-old']]})
+    budget.repair_triage = SimpleNamespace(manifest_digest=failed.digest(),
+        roots={'c00a-three': 'command', 'c00-old': 'command', 'global-check': 'command'})
+    budget.finding_ledger = SimpleNamespace(records=[
+        FakeRecord(id='F0001', proposal=SimpleNamespace(affected_ids=['c00a-three'], sources=first.sources)),
+        FakeRecord(id='F0002', proposal=SimpleNamespace(affected_ids=['c00-shared', 'c00-four'], sources=large.sources)),
+        FakeRecord(id='F0003', proposal=SimpleNamespace(affected_ids=['global-check']))])
+    attempt = SimpleNamespace(budget=budget, delta=None, identity={}, prior_manifests=[manifest],
+                              options=SimpleNamespace(previous_manifest=failed),
+                              discovery=SimpleNamespace(finding_responses=[]))
+    reviewer = SimpleNamespace(entries=None, paths=[], fetch=None, limits=None, inputs={})
+    seen = []
+
+    async def agent(_context, inspection, messages, task):
+        own = json.loads(messages[1]['content'])['own']
+        rules = own['approval_requirements']
+        assert set(rules['observation_counts']) == set(own['part'].get('criterion_checks', {}))
+        for root in ('c00a-three', 'global-check'):
+            if root in rules['root_changes']:
+                assert rules['root_changes'][root] == [root]
+        if task.decision_ids == ['F0001']:
+            assert {item['path'] for item in own['mandatory_evidence']} == {first.sources[0], third.sources[0]}
+        seen.append((rules['observation_counts'], task.decision_ids, sorted(rules['root_changes']),
+                     [check['id'] for check in own['part']['checks']]))
+        return assessment('accept'), inspection.inputs
+
+    monkeypatch.setattr(discovery_module, '_Inspection', BindingInspection)
+    monkeypatch.setattr(discovery_module, 'run_agent', agent)
+    await discovery_module._divided_review(build, attempt, manifest, reviewer)
+    assert seen == [
+        ({first.id: 13}, ['F0002'], ['c00-old'], ['c00-shared', 'c00-four', 'c00-unmapped']),
+        ({second.id: 12}, [], [], ['c00-two']),
+        ({third.id: 4}, ['F0001'], ['c00a-three'], ['c00-shared', 'c00a-three']),
+        ({large.id: 33}, [], [], ['c00-four']),
+        ({}, ['F0003'], ['global-check'], ['global-check']),
+    ]
+    assert len(budget.executable_parts['reviews']) == 5
+
+
+@pytest.mark.asyncio
+async def test_a_dense_single_author_manifest_can_split_review_without_adding_check_prefixes(monkeypatch):
+    from coordinare_service_inference.environment.models import Command, EnvironmentManifest
+
+    from tests.unit.env_manifest_fixture import reviewed_metadata
+
+    original = EnvironmentManifest.model_validate(reviewed_metadata()['environment_manifest'])
+    criteria = [make_criterion(1, needs=12), make_criterion(2, needs=12), make_criterion(3, applicability='not_applicable')]
+    scope = original.scope_contract
+    definition = scope.definition.model_copy(update={'criteria': criteria})
+    scope = scope.model_copy(update={'definition': definition})
+    manifest = original.model_copy(update={'scope_contract': scope,
+        'checks': [Command(id=name, argv=['verify', name]) for name in ['first', 'second', 'extra']],
+        'criterion_checks': {criteria[0].id: ['first'], criteria[1].id: ['second']},
+        'inputs': {item.sources[0]: 'a' * 64 for item in criteria}})
+    budget = AttemptBudget(max_calls=64, max_reads=64, max_coverage_revisions=4)
+    budget.agent_context = SimpleNamespace()
+    budget.scope_contract = scope
+    finding = FakeRecord(id='F0001', proposal=SimpleNamespace(affected_ids=['second'], sources=criteria[1].sources))
+    budget.finding_ledger = SimpleNamespace(records=[finding])
+    seen = []
+
+    async def prepare(*_args):
+        return SimpleNamespace(entries=None, paths=[], fetch=None, limits=None, inputs=manifest.inputs), []
+
+    async def observe(_inputs):
+        pass
+
+    async def agent(_context, inspection, messages, task):
+        own = json.loads(messages[1]['content'])['own']
+        seen.append((own['approval_requirements']['observation_counts'], list(task.decision_ids),
+                     [check['id'] for check in own['part']['checks']]))
+        return assessment('accept'), inspection.inputs
+
+    attempt = SimpleNamespace(budget=budget, delta=None, identity={}, discovery=SimpleNamespace(finding_responses=[]),
+        construction=SimpleNamespace(observe_sources=observe), options=SimpleNamespace(entries=None, declared_services=[]),
+        inventory=[], fetch=None, chat=None, bounds=SimpleNamespace(agent_concurrency=1), missing_urls=[])
+    monkeypatch.setattr(discovery_module, '_prepare_reviewer', prepare)
+    monkeypatch.setattr(discovery_module, '_Inspection', BindingInspection)
+    monkeypatch.setattr(discovery_module, 'run_agent', agent)
+    await discovery_module._review(attempt, None, manifest)
+    assert seen == [({criteria[0].id: 13}, [], ['first']), ({criteria[1].id: 13}, ['F0001'], ['second']),
+                    ({}, [], ['extra'])]
+
+
+@pytest.mark.asyncio
+async def test_check_author_gets_the_required_result_and_only_simple_diagnostics_are_marked(monkeypatch):
+    from coordinare.services import environment_shard_construction as construction
+    from coordinare.services.environment_discovery_prompts import OUTCOME_CHECK_GUIDANCE
+    from coordinare.services.environment_shard_scope import AgentContext
+
+    criterion = make_criterion(1).model_copy(update={'usability': 'Load a sample record.',
+                                                     'runtime_needs': ['local storage']})
+    group = CheckGroup('c00-', (criterion,))
+    summary = global_summary(global_part(checks=[
+        {'id': 'version', 'argv': ['tool', '--version']},
+        {'id': 'help', 'argv': ['other', '--help']},
+        {'id': 'real', 'argv': ['tool', 'test', '--version', '3']},
+        {'id': 'script', 'argv': ['sh', '-c', 'tool --version && tool verify']},
+    ]))
+
+    async def agent(_context, _inspection, messages, task):
+        assert OUTCOME_CHECK_GUIDANCE in messages[0]['content']
+        assert 'diagnostic_check_ids' in messages[0]['content']
+        packet = json.loads(messages[1]['content'])
+        assert packet['assigned_criteria'] == [criterion.model_dump(mode='json')]
+        assert packet['global_part']['diagnostic_check_ids'] == ['help', 'version']
+        return task.validate(group_reply(group))
+
+    monkeypatch.setattr(construction, 'SourceInspection', BindingInspection)
+    monkeypatch.setattr(construction, 'run_agent', agent)
+    scope = SimpleNamespace(all_inputs={'src/001.md': 'b' * 64}, definition=SimpleNamespace(criteria=[criterion]))
+    context = AgentContext(AttemptBudget(max_calls=1), None, None)
+    build = construction.DividedConstruction(context, [], None, scope, 4)
+    part = await build.author(group, summary=summary, probes=[])
+    assert part.criterion_checks == {criterion.id: ['c00-0']}
 
 
 @pytest.mark.asyncio
@@ -610,7 +769,8 @@ def test_divided_agents_get_a_compact_scope_not_the_whole_contract():
         {'scope_contract': {'huge': 'x' * 10000}, 'scope_contract_digest': 'd' * 64, 'symphony_name': 's'}, scope)
     assert 'scope_contract' not in compact and compact['scope_contract_digest'] == 'd' * 64
     assert [entry['id'] for entry in compact['scope_criteria_index']] == [first.id, second.id]
-    assert 'sources' not in compact['scope_criteria_index'][0]
+    assert compact['scope_criteria_index'][0]['sources'] == first.sources
+    assert compact['scope_criteria_index'][0]['usability'] == first.usability
 
 
 def test_a_divided_revision_restarts_from_the_global_part_alone():
@@ -818,6 +978,90 @@ def test_the_global_author_hears_of_a_criterion_id_and_a_dropped_obligation_in_i
     kept = global_part(services=[{'id': 'billingvendor-mock', 'start': {'id': 'm-start', 'argv': ['true']},
                                   'health': {'id': 'm-health', 'argv': ['true']}, 'stop': {'id': 'm-stop', 'argv': ['true']}}])
     assert check(kept) == kept
+
+
+def _response_author(count):
+    from tests.unit.test_353_review_correction_contract import ledger
+
+    merge = discovery_module._CandidateValidator.__new__(discovery_module._CandidateValidator)
+    merge.budget = AttemptBudget()
+    merge.budget.finding_ledger = ledger(count)
+    merge.discovery = cast('Any', BindingInspection())
+    merge.discovery.name = 'discovery'
+    merge.discovery.delta = False
+    merge.construction = SimpleNamespace(budget=merge.budget,
+                                         capabilities=SimpleNamespace(runtime=None, platform='linux/aarch64'))
+    merge.required_ids = {}
+    merge.obligation_ledger = discovery_module._ObligationLedger()
+    return merge
+
+
+def test_global_author_corrects_credential_and_environment_references_before_check_groups_run():
+    from coordinare_service_inference.environment.models import EnvironmentManifest
+
+    from coordinare.services.environment_findings import (
+        FindingValidationError,
+        validate_finding_responses,
+    )
+    from tests.unit.env_manifest_fixture import reviewed_metadata
+
+    merge = _response_author(3)
+    validate = discovery_module._global_rules(merge)
+    manifest = global_part(activation={'env': {'WAREHOUSE_HOST': 'localhost', 'toolchain': 'enabled'}},
+        local_credentials=[{'name': 'WAREHOUSE_TOKEN', 'service': 'store', 'purpose': 'Local access'}],
+        services=[{'id': 'store', 'start': {'id': 'launch', 'argv': ['start']},
+                   'health': {'id': 'ready', 'argv': ['ping']}, 'stop': {'id': 'halt', 'argv': ['stop']}}])
+    targets = [['c00-query', 'WAREHOUSE_TOKEN', 'store'], ['ready', 'toolchain'],
+               ['c101ab-load', 'WAREHOUSE_TOKEN', 'WAREHOUSE_HOST']]
+    responses = [{'finding_id': f'F{i:04}', 'rationale': 'Configured the store', 'sources': ['guide'],
+                  'affected_ids': ids} for i, ids in enumerate(targets, 1)]
+    reply = {'manifest': manifest, 'finding_responses': responses}
+    with pytest.raises(FindingValidationError) as caught:
+        discovery_module._validate_phase_declaration(merge.discovery, reply, validate)
+    [error] = discovery_module._declaration_feedback(caught.value, merge.discovery, merge.budget)
+    assert error['code'] == 'review_findings_invalid'
+    assert error['location'] == ['finding_responses', '0', 'affected_ids']
+    assert all(name in error['guidance'] for name in ('F0001', 'F0003', 'WAREHOUSE_TOKEN', 'WAREHOUSE_HOST'))
+    assert all(name not in error['guidance'] for name in ('F0002', 'c00-query', 'c101ab-load'))
+    assert caught.value.global_owned and 'credential' in error['guidance']
+    assert targets[0] == ['c00-query', 'WAREHOUSE_TOKEN', 'store']
+    responses[0]['affected_ids'] = ['c00-query', 'store', 'c101ab-load']
+    responses[2]['affected_ids'] = []
+    discovery_module._validate_phase_declaration(merge.discovery, reply, validate)
+    # Group checks and citations can arrive later. The merge must still verify both.
+    def combined(checks):
+        data = reviewed_metadata(checks=manifest['checks'] + checks, services=manifest['services'])
+        return EnvironmentManifest.model_validate(data['environment_manifest'])
+
+    with pytest.raises(FindingValidationError) as final:
+        validate_finding_responses(merge.discovery.finding_responses, ledger=merge.budget.finding_ledger,
+                                   inspected={}, manifest=combined([]))
+    assert 'unread sources guide' in str(final.value) and 'c101ab-load' in str(final.value)
+    groups = [{'id': 'c00-query', 'argv': ['query']}, {'id': 'c101ab-load', 'argv': ['load']}]
+    validate_finding_responses(merge.discovery.finding_responses, ledger=merge.budget.finding_ledger,
+                               inspected={'guide': 'a' * 64}, manifest=combined(groups))
+
+
+@pytest.mark.asyncio
+async def test_restart_replaces_only_the_global_part_with_obsolete_response_targets(monkeypatch):
+    merge = _response_author(1)
+    attempt = SimpleNamespace(budget=merge.budget, discovery=merge.discovery, chat=None, messages=[])
+    phases = []
+
+    async def phase(*, inspection, validate, **_kwargs):
+        phases.append(1)
+        reply = {'manifest': global_part(), 'finding_responses': [
+            {'finding_id': 'F0001', 'sources': ['guide'], 'rationale': 'Checked', 'affected_ids': ['toolchain']}]}
+        discovery_module._validate_phase_declaration(inspection, reply, validate)
+        return reply['manifest'], {}
+
+    monkeypatch.setattr(discovery_module, '_phase', phase)
+    await discovery_module._global_part(attempt, merge)
+    merge.budget.executable_parts['global']['global']['finding_responses'][0]['affected_ids'] = ['APP_KEY']
+    for _ in range(2):
+        assert await discovery_module._global_part(attempt, merge) == global_part()
+        assert merge.discovery.finding_responses[0].affected_ids == ['toolchain']
+    assert phases == [1, 1]
 
 
 def test_without_the_attempt_validator_the_global_part_keeps_only_its_own_rules():

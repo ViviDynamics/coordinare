@@ -13,7 +13,8 @@ Dettmore e2e-57's authors were given the steps as a recipe and left out the reli
 3. A ``-dev`` package's ``lib<name>.so`` link that dangles because the runtime library was not fetched (the carrier
    already has it) gets a copy of the carrier's own library beside it, linked relatively, so the cache stays
    self-contained (Dettmore e2e-92: a link to the carrier's /usr/lib copy was refused at the provenance freeze).
-4. Each unpacked pkg-config file's ``/usr`` paths are moved under ``--into``.
+4. Unpacked pkg-config files point under ``--into``. The glibc linker script finds its static
+   archive through the same library search path, while the loader and shared libc stay on the carrier.
 5. Each unpacked command-line program gets a launcher in ``--into``/bin that finds its unpacked libraries for that
    process only (an unpacked executable has no rpath to them, and a relocated wrapper script such as Debian's
    pg_wrapper cannot find its own modules, so the launcher runs the package's ELF binary of the same name).
@@ -221,6 +222,32 @@ def relocate_pkg_config(into: Path) -> list[str]:
     return changed
 
 
+def relocate_libc_script(into: Path, triplet_name: str) -> list[str]:
+    """Make Debian's glibc GROUP find the unpacked archive on a carrier without libc6-dev.
+
+    A bare absolute archive name bypasses the compiler's -L paths. GNU ld's -l: form looks up that exact
+    file there, even if the cache is mounted elsewhere. Leave the runtime libraries and loader alone.
+    """
+    if not re.fullmatch(r"[\w-]+", triplet_name):
+        return []
+    directory = into / "usr" / "lib" / triplet_name
+    script, archive = directory / "libc.so", directory / "libc_nonshared.a"
+    if (not directory.is_dir() or directory.resolve() != into.resolve() / "usr" / "lib" / triplet_name
+            or any(f.is_symlink() or not f.is_file() for f in (script, archive))
+            or script.stat().st_nlink != 1 or script.stat().st_size > 4096):
+        return []
+    data = script.read_bytes()
+    if not data.startswith(b"/* GNU ld script") or b"\x00" in data:
+        return []
+    reference = re.escape(f"/usr/lib/{triplet_name}/libc_nonshared.a".encode())
+    updated = re.sub(rb"(?m)^([ \t]*GROUP\s*\(\s*/\S+/libc\.so\.6\s+)" + reference + rb"(?=\s|\))",
+                     rb"\g<1>-l:libc_nonshared.a", data)
+    if updated == data:
+        return []
+    script.write_bytes(updated)
+    return [str(script.relative_to(into))]
+
+
 def _is_elf(path: Path) -> bool:
     try:
         with path.open("rb") as handle:
@@ -262,12 +289,17 @@ def environment_file(into: Path, triplet_name: str) -> str:
     usr = shlex.quote(str(into / "usr"))
     lib = f"{usr}/lib/{triplet_name}"
     include = f"{usr}/include"
+    # libstdc++'s cmath and cstdlib use #include_next. With libc6-dev in the cache,
+    # -I and CPATH would put their only C headers before the C++ wrappers.
+    # GCC treats -idirafter paths as system directories even when repeated in CPATH.
+    libc = all((into / "usr/include" / name).is_file() for name in ("math.h", "stdlib.h"))
+    search = "-idirafter " if libc else "-I"
     return "\n".join([
         "# Written by coordinare_service_inference.environment.system_packages. Source it in each command that",
         "# builds against these packages. Libraries load through the rpath, so nothing is needed at run time.",
         f'export CPATH="{include}/{triplet_name}:{include}${{CPATH:+:$CPATH}}"',
         f'export LIBRARY_PATH="{lib}:{usr}/lib${{LIBRARY_PATH:+:$LIBRARY_PATH}}"',
-        f'export CPPFLAGS="-I{include}/{triplet_name} -I{include}${{CPPFLAGS:+ $CPPFLAGS}}"',
+        f'export CPPFLAGS="{search}{include}/{triplet_name} {search}{include}${{CPPFLAGS:+ $CPPFLAGS}}"',
         f'export LDFLAGS="-L{lib} -L{usr}/lib -Wl,-rpath,{lib} -Wl,-rpath,{usr}/lib${{LDFLAGS:+ $LDFLAGS}}"',
         f'export PKG_CONFIG_PATH="{lib}/pkgconfig:{usr}/lib/pkgconfig:{usr}/share/pkgconfig'
         '${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"',
@@ -313,12 +345,14 @@ def fetch(packages: Sequence[str], into: Path, *, run: Callable[[Sequence[str]],
     localized = localize_carrier_files(into, library_root)
     relinked, dangling = relink_dangling(into, library_dirs)
     relocated = relocate_pkg_config(into)
+    linker_scripts = relocate_libc_script(into, name)
     launchers = write_launchers(into, [into / part for part in (f"usr/lib/{name}", f"lib/{name}", "usr/lib", "lib")])
     env_path = into / ENV_FILE
     env_path.write_text(environment_file(into, name))
     return {"fetched": [deb.name for deb in debs], "relinked": relinked, "dangling": dangling,
             "relinked_unpacked": unpacked, "localized": localized, "escaping": escaping_links(into),
-            "pkg_config_relocated": relocated, "launchers": launchers, "environment_file": str(env_path)}
+            "pkg_config_relocated": relocated, "linker_scripts_relocated": linker_scripts,
+            "launchers": launchers, "environment_file": str(env_path)}
 
 
 def main(argv: Sequence[str] | None = None) -> int:

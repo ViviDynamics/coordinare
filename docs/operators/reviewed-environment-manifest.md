@@ -328,6 +328,35 @@ Secret names, keys and fragment counts. Values are restored and transport fragme
 removed after the trusted interpreter starts. Manifests use named
 references; literal credential URLs are refused.
 
+An entry such as `API_KEY: ${API_KEY}` reads a value before the command
+starts. The `verify_runtime_provider` review hint asks who supplies it.
+Confirm that the operator provides the credential or that a started
+service owns it through `local_credentials`. For disposable test data
+used only inside one command, generate and export it in that shell and
+omit the lookup from `env`. A required external credential still needs
+its real provider.
+
+The `verify_service_defaults` hint identifies a container that publishes
+a port used by a configured client account but has no visible initialization
+step or container settings. Confirm the image can create that account from
+empty storage. When a service needs a generated password, pass it explicitly
+to the container and its clients.
+
+For inline Ruby, pass the program as a separate argument and bind SQL
+values with `exec_params`. Inside a single-quoted shell argument, two
+adjacent apostrophes close and reopen the argument. Neither reaches SQL.
+A single Ruby invocation reading a quoted here-document can also qualify
+as a client check. The reviewer must still verify the connection. Shell
+settings must come from the command or activation, outside the Ruby body.
+
+The `verify_compose_project` hint flags a check that changes the project
+name between a Compose build and a launch using the same files. Check
+explicit image tags before relying on a different name. For generated tags,
+use the same project and files for the build, offline `up --no-build` and
+cleanup. Run `docker compose -p NAME -f FILE down -v --remove-orphans`
+on every exit and check its status. The `-f` option selects a file before
+the subcommand. It does not force removal.
+
 Upgrade daemon, performer and trusted verifier images together; they must share
 the environment contract capability. State schema 40 adds the accepted manifest
 and assessment. Restored older caches have no accepted pair and hold consumers
@@ -379,6 +408,27 @@ For example:
   --model <model-id> --base-url <provider-url> --api-key-env <key-env-name> \
   --execute
 ```
+
+`--installer-timeout` sets the budget for a single installer execution,
+including the checks it runs. The default is 900 seconds. For a large native
+build, pass up to `--installer-timeout 7200`. The attempt deadline and any
+shorter guest or command limits still apply.
+
+The harness reads each carrier's JSON report from stdout. When stderr is
+nonempty, the attempt directory keeps its redacted tail in
+`installer-stderr.log`, `installer-reuse-stderr.log` or `trial-stderr.log`.
+Check these files for host warnings such as disabled user namespaces. A
+diagnostic cannot substitute for a missing or malformed report.
+
+For native builds, source the environment file from the system package
+helper in every command that compiles or links, including package managers
+building native extensions. The helper relocates the Debian glibc linker
+script to find the unpacked `libc_nonshared.a`. It puts unpacked C library
+headers after the C++ wrappers so `#include_next` can find them. Include `xz-utils` for
+`.tar.xz` downloads when the carrier lacks `xz`, or use a gzip archive.
+If review flags `relative_input_copies`, check the working directory at
+the copy step. After changing into a download directory, use
+`{repo}/` paths for inputs from the checkout.
 
 Discovery uses the production service, including fresh independent coverage review.
 With `--execute`, an accepted proposal waits for command-scope inspection. Inspect

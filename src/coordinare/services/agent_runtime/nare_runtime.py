@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Literal
 
 from nare import Policy, dumps, loads, new_session, run
 from nare.loop import RetryPolicy, check_structured_output
-from nare.schema import UnsupportedSchema, check_supported, validate
+from nare.schema import UnsupportedSchema, check_supported, extract_json, validate
 
 from coordinare.services.agent_runtime.accounting import (
     BudgetBridge,
@@ -490,6 +490,13 @@ class _Execution:
         if not self.free_reminder and not reconcile:
             self._count_refusal(correction)
             self._stop_cycle(correction)
+            if correction.get('kind') == 'schema' and self.request.schema_refusal is not None:
+                try:
+                    draft = extract_json(self._last_reply())
+                except (ValueError, RecursionError):
+                    pass  # No unambiguous document to remember.
+                else:
+                    self.request.schema_refusal(draft)
         if self.free_reminder:
             self.free_reminder = False
         elif not correction['charged']:

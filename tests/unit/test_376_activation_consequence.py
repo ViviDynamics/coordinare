@@ -30,4 +30,5 @@ async def test_a_missing_activation_path_with_every_install_passed_is_still_a_fa
                         install=[{'id': 'install-env', 'argv': ['true']}], activation={'path': ['{cache}/venv/bin']})
     report = await run_manifest(manifest, cache=tmp_path / 'cache', repo=tmp_path, scratch=tmp_path, install=True)
     activation = next(result for result in report.results if result.id == 'activation')
-    assert activation.status == 'fail' and activation.output == 'declared activation path missing'
+    assert activation.status == 'fail' and 'declared activation path missing' in activation.output
+    assert '{cache}/venv/bin' in activation.output and str(tmp_path) not in activation.output

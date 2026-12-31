@@ -38,8 +38,15 @@ class BootstrapTransport(PhaseTransport):
         elif 'Independently review source-defined scope' in self.instructions:
             answer = review(sources=['guide'])
         elif 'manifest' in context:
+            requirements = context['approval_requirements']
             answer = {'assessment': {'verdict': 'accept', 'rationale': 'Independent fixture coverage review.',
-                'sources': ['guide'], 'findings': [], 'decisions': [], 'capability_unavailable': False}}
+                'sources': ['guide'], 'findings': [], 'decisions': [], 'capability_unavailable': False,
+                'outcome_evidence': {identifier: [{'command_id': 'read-payload', 'excerpt': "read_text()=='ready'",
+                    'demonstrates': 'The consumer verifies the installed payload.'}]
+                    for identifier in requirements['observation_counts']},
+                'root_fixes': {key: {'changed_id': 'write-payload',
+                    'reason': 'The installer now writes the expected payload before the check reads it.'}
+                    for key in requirements['root_changes']}}}
         elif not self.probed:
             self.probed = True
             call = ToolCall('preflight', 'probe', {'commands': [{'id': 'runtime', 'argv': [sys.executable, '--version']}],

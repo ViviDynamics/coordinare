@@ -123,7 +123,10 @@ def qemu_arguments(spec: RuntimeSpec, bundle: RuntimeBundleInputs, *, disk: Path
         # KVM cannot emulate a different CPU model, so a same-architecture guest runs the host's own.
         arguments += ['-M', 'virt', '-cpu', 'host' if kvm else 'cortex-a72']
     for tag, path, readonly in [*_shares(repo, cache, scratch, tmpdir, cache_readonly=not install), ('control', control, True)]:
+        # Database entrypoints chown their data directories. Store guest ownership and modes in
+        # extended attributes on the private, disposable scratch share. The carrier stays unprivileged.
+        security_model = 'mapped-xattr' if tag == 'scratch' else 'none'
         # QEMU's comma-delimited option syntax escapes literal commas by doubling.
         arguments += ['-virtfs', 'local,path=' + str(path).replace(',', ',,')
-                      + f',mount_tag={tag},security_model=none' + (',readonly=on' if readonly else '')]
+                      + f',mount_tag={tag},security_model={security_model}' + (',readonly=on' if readonly else '')]
     return arguments

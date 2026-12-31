@@ -26,7 +26,14 @@ from .runtime_supervisor import (
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Sequence
 
-    from .models import CheckResult, Command, EnvironmentManifest, LocalCredential, Service, VerificationReport
+    from .models import (
+        CheckResult,
+        Command,
+        EnvironmentManifest,
+        LocalCredential,
+        Service,
+        VerificationReport,
+    )
     from .runtime import CarryReceipt, RuntimeArtifactReceipt, TrialReceipt
     from .runtime_supervisor import RuntimeLease
 
@@ -477,7 +484,7 @@ async def execute_with_runtime(
                         lease.installation_passed = False
                         incomplete.append('seal_failed')
                         cause = exc
-                elif install and installs_passed(manifest, report):
+                elif install and trial_eligible(manifest, report):
                     trial = await _seal_trial(lease, manifest, execution_source_digest, deadline)
                 elif install and keep_carry and some_install_passed(manifest, report):
                     carried = await _seal_carry(lease, manifest, execution_source_digest, deadline)
@@ -542,6 +549,20 @@ def installs_passed(manifest: EnvironmentManifest, report: VerificationReport) -
     return bool(manifest.install) and all(
         results.get(command.id) is not None and results[command.id].status == 'pass' for command in manifest.install
     ) and getattr(results.get('activation'), 'status', 'pass') == 'pass'
+
+
+def trial_eligible(manifest: EnvironmentManifest, report: VerificationReport) -> bool:
+    """A missing activation directory blocks checks, but services can still run on a sealed trial disk."""
+    if installs_passed(manifest, report):
+        return True
+    passed = {result.id for result in report.results if result.status == 'pass'}
+    if not manifest.install or any(command.id not in passed for command in manifest.install):
+        return False
+    failed = {result.id for result in report.results if result.required and result.status == 'fail'}
+    return 'activation' in failed and any(
+        step is not None and step.id in failed for service in manifest.services if service.required
+        for step in (service.init, service.start, service.health, service.stop)
+    )
 
 
 def some_install_passed(manifest: EnvironmentManifest, report: VerificationReport) -> bool:

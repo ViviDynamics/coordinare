@@ -125,10 +125,33 @@ def test_a_removed_failed_check_is_told_it_may_be_retired() -> None:
 
 def test_a_removed_check_that_may_not_be_retired_keeps_the_plain_correction() -> None:
     merge = _validator(retirable=frozenset(), required={'env-check-tool'})
+    validate = discovery_module._global_rules(merge)
+    proposal = global_part(checks=[{**_ran('env-check-tool-r1'), 'argv': REWRITE}])
     with pytest.raises(ValidationError) as caught:
-        discovery_module._global_rules(merge)(global_part(checks=[{**_ran('env-check-tool-r1'), 'argv': REWRITE}]))
+        validate(copy.deepcopy(proposal))
     [error] = _validation_feedback(caught.value)
     assert error['guidance'] == GRAPH_GUIDANCE['global_obligation_removed']
+    with pytest.raises(ValidationError):
+        discovery_module._revalidate_global(validate, proposal)
+
+
+def test_global_fallback_keeps_already_retired_checks_outside_required_ids() -> None:
+    # The last reviewed candidate retired the original check. The fallback sees only
+    # its replacement in required_ids, but the executed record must remain declared.
+    merge = _validator(retirable=frozenset({'env-check-tool', 'c00-peer'}), required={'env-check-tool-r1'})
+    merge.obligation_ledger.fixed |= frozenset({'c00-peer'})
+    validate = discovery_module._global_rules(merge)
+    proposal = global_part(checks=[{**_ran('env-check-tool-r1'), 'argv': REWRITE}])
+    with pytest.raises(ValidationError) as caught:
+        validate(copy.deepcopy(proposal))
+    [error] = _validation_feedback(caught.value)
+    assert error['code'] == 'global_obligation_removed'
+    assert error['unavailable'] == ['env-check-tool']
+    assert 'required false' in error['guidance']
+    assert discovery_module._revalidate_global(validate, copy.deepcopy(proposal)) is None
+    proposal['checks'].append({**_ran('env-check-tool'), 'required': False})
+    assert discovery_module._revalidate_global(validate, copy.deepcopy(proposal)) == proposal
+    assert merge.required_ids['checks'] == {'env-check-tool-r1'}
 
 
 def test_the_lock_and_the_global_phase_share_one_retirement_wording() -> None:

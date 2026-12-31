@@ -53,6 +53,7 @@ from coordinare_service_inference.environment.static_rules import (
     _program,
     _script,
     _simple_commands,
+    split_compose_options,
 )
 from pydantic import ValidationError
 from pydantic_core import InitErrorDetails, PydanticCustomError
@@ -74,9 +75,6 @@ _RUN = frozenset({('run',), ('create',), ('container', 'run'), ('container', 'cr
 _PRESENCE = frozenset({('inspect',), ('images',), ('image', 'inspect'), ('image', 'ls'), ('image', 'list')})
 # A build whose result leaves the image store, or whose id is captured, is used in a way this rule does not follow.
 _BUILD_ELSEWHERE = frozenset({'-o', '--output', '--push', '--iidfile', '--metadata-file', '-q', '--quiet'})
-_COMPOSE_VALUE_OPTIONS = frozenset({'-f', '--file', '-p', '--project-name', '--project-directory', '--profile',
-                                    '--env-file', '--ansi', '--progress', '--parallel', '--log-level'})
-_COMPOSE_FLAGS = frozenset({'--compatibility', '--dry-run', '--all-resources', '--verbose', '--no-ansi'})
 # Each starting subcommand's options that take a separate value; any other word after it names a service. Treating an
 # unknown option's value as a service name can only add a use.
 _START_VALUES = {'up': frozenset({'-t', '--timeout', '--scale', '--exit-code-from', '--pull', '--wait-timeout',
@@ -103,8 +101,7 @@ _UNKNOWN_VALUE = re.compile(r'^[^=]*[$`]')
 _UNRESOLVED = re.compile(r'[$`{}]')
 IMAGE_REF = re.compile(r'[A-Za-z0-9][A-Za-z0-9._/:@+-]{0,199}')
 _REPO = '{repo}'
-# sh -c SCRIPT is three words; nested scripts are followed this many levels; cd takes one argument; -tTAG attaches.
-_SHELL_SCRIPT_WORDS = 3
+# Follow nested shell scripts this many levels. cd takes one argument and -tTAG attaches.
 _NESTING = 2
 _CD_WORDS = 2
 _SHORT_OPTION = 2
@@ -125,8 +122,18 @@ def _normal(reference: str) -> str:
     return reference if '@' in reference or ':' in reference.rsplit('/', 1)[-1] else f'{reference}:latest'
 
 
+def _shell_script(program: list[str]) -> str | None:
+    """Read only the shell's command string. Login flags can accompany -c, while -n would disable execution."""
+    if not program or _base(program[0]) not in _SHELLS:
+        return None
+    match program[1:]:
+        case ['-c' | '-lc' | '-cl', script, *_] | ['-l' | '--login', '-c', script, *_]:
+            return script
+    return None
+
+
 def _segments(script: str, depth: int = 0) -> list[list[str]]:
-    """Every simple command, following sh -c scripts two levels deep; _UnreadableError when any part cannot be read."""
+    """Follow shell commands two levels deep and raise _UnreadableError for an unreadable script."""
     if not script.strip():
         return []
     found = _simple_commands(script, nested=False)
@@ -134,14 +141,49 @@ def _segments(script: str, depth: int = 0) -> list[list[str]]:
         raise _UnreadableError
     segments: list[list[str]] = []
     for words in found:
-        program = _program(words)
-        if len(program) >= _SHELL_SCRIPT_WORDS and _base(program[0]) in _SHELLS and program[1] == '-c':
+        if (nested := _shell_script(_program(words))) is not None:
             if depth >= _NESTING:
                 raise _UnreadableError
-            segments.extend(_segments(program[2], depth + 1))
+            segments.extend(_segments(nested, depth + 1))
         else:
             segments.append(words)
     return segments
+
+
+def requires_image_build(need: str) -> bool:
+    """Recognize explicit image builds in a runtime need, leaving ambiguous wording to review."""
+    return bool(re.search(r"\b(?:Dockerfile|Containerfile)\b", need, re.IGNORECASE)
+                and re.search(r"\bimages?\b", need, re.IGNORECASE)
+                and re.search(r"\b(?:pre[- ]?)?buil(?:d|ds|t|ding)\b", need, re.IGNORECASE)
+                and not re.search(r"\b(?:no|not|without|optional|instead)\b", need, re.IGNORECASE))
+
+
+def _preview_option(word: str) -> bool:
+    """Compose accepts both --dry-run and --dry-run=true, and can explicitly disable the flag."""
+    flag, _, value = word.partition('=')
+    return flag in {'--help', '--dry-run', '-h'} and value.lower() not in {'false', 'f', '0'}
+
+
+def invokes_image_build(command: Command) -> bool:
+    """Recognize a direct build, including one requested through compose."""
+    try:
+        for words in _segments(_script(command.argv)):
+            program = _program(words)
+            if not program or _base(program[0]) not in _CLIENTS | _COMPOSE_BINARIES:
+                continue
+            invocation = _invocation(program)
+            if not invocation or any(_preview_option(word) for word in program):
+                continue
+            path, arguments = invocation
+            if path in _BUILD and arguments:
+                return True
+            if path == ('compose',):
+                compose = _compose(arguments, None, False)
+                if compose.subcommand == 'build' or (compose.subcommand == 'up' and '--build' in compose.words):
+                    return True
+    except _UnreadableError:
+        return False
+    return False
 
 
 def _directory(path: str) -> str:
@@ -240,24 +282,13 @@ class _Compose:
 
 
 def _compose(words: list[str], directories: frozenset[str] | None, settings: bool) -> _Compose:
-    files: list[str] = []
-    elsewhere = settings
-    position = 0
-    while position < len(words) and words[position].startswith('-'):
-        option, _, attached = words[position].partition('=')
-        if option in _COMPOSE_VALUE_OPTIONS:
-            value = attached or (words[position + 1] if position + 1 < len(words) else '')
-            files.extend([value] if option in {'-f', '--file'} else [])
-            elsewhere = elsewhere or option in {'--project-directory', '--env-file'}
-            position += 1 if attached else 2
-        elif option in _COMPOSE_FLAGS:
-            position += 1
-        else:
-            raise _UnreadableError
-    if position >= len(words):
-        # A bare docker compose (command -v docker-compose) starts and builds nothing.
-        return _Compose(directories, tuple(files), elsewhere, '', ())
-    return _Compose(directories, tuple(files), elsewhere, words[position], tuple(words[position + 1:]))
+    parsed = split_compose_options(words)
+    if parsed is None:
+        raise _UnreadableError
+    options, action = parsed
+    files = tuple(value for key, value in options if key in {'-f', '--file'})
+    elsewhere = settings or any(key in {'--project-directory', '--env-file'} for key, _ in options)
+    return _Compose(directories, files, elsewhere, action[0] if action else '', tuple(action[1:]))
 
 
 def _started_services(compose: _Compose) -> tuple[str, ...]:

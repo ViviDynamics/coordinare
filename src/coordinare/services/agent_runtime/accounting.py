@@ -388,6 +388,14 @@ class BudgetTransport:
                 # nare ends the run on a transport exception without its code; the domain hold keeps it.
                 self.bridge.failure_code = self.bridge.failure_code or exc.code
                 raise
+            # Nare decides whether to encode the answer before the stage removes runtime-only tools.
+            # Once those reads are done, a stage with no model tools is an answer turn. Use the
+            # configured encoding on the first request, including when there is no correction budget.
+            if (selection.runtime_call is None and not selection.tools and selection.tool_choice is None
+                    and selection.response_schema is None and self.answer_schema is not None
+                    and self.structured_output is not None):
+                selection = replace(selection, response_schema=self.answer_schema,
+                                    response_mode=None if self.structured_output == 'json_schema' else self.structured_output)
             return replace(selection, session_tools=frozenset(str(tool.get('name')) for tool in tools))
         return RequestSelection(tools, schema, mode, choice)
 

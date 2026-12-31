@@ -291,3 +291,140 @@ def test_a_changed_criterion_puts_its_scope_shard_back_under_review():
     # And across an identity change nothing is carried, even with the criteria unchanged.
     moved = SimpleNamespace(**{**vars(definition), 'source_commit': 'e' * 40})
     assert ShardedScope._carryable(SimpleNamespace(budget=budget), moved, ledger) == {}
+
+
+@pytest.fixture
+def runtime_reviews(monkeypatch):
+    from coordinare_service_inference.environment.findings import FindingLedger
+    from coordinare_service_inference.environment.models import Command, EnvironmentManifest
+
+    from tests.unit.env_manifest_fixture import reviewed_metadata
+    from tests.unit.test_353_sharded_executable import BindingInspection
+
+    original = EnvironmentManifest.model_validate(reviewed_metadata()['environment_manifest'])
+    first, second = criteria = [make_criterion(i, needs=1) for i in range(2)]
+    definition = original.scope_contract.definition.model_copy(update={'criteria': criteria})
+    scope = original.scope_contract.model_copy(update={'definition': definition})
+    install = [Command(id='compiler', argv=['get', 'compiler']),
+               Command(id='worker', argv=['setup', '--worker', 'one'], depends_on=['compiler']),
+               Command(id='queue', argv=['setup', '--queue']), Command(id='extra', argv=['setup', '--extra'])]
+    checks = [Command(id=name, argv=['verify', name]) for name in ('c00-work', 'c01-read', 'toolchain')]
+    manifest = original.model_copy(update={'scope_contract': scope, 'install': install, 'checks': checks,
+        'inputs': {item.sources[0]: 'a' * 64 for item in criteria},
+        'criterion_checks': {first.id: ['c00-work'], second.id: ['c01-read']}})
+    groups = [CheckGroup('c00-', (first,)), CheckGroup('c01-', (second,))]
+    build = SimpleNamespace(groups=groups, scope=scope, context=None, concurrency=1)
+    budget = AttemptBudget(max_calls=64)
+    budget.agent_context = SimpleNamespace()
+    budget.finding_ledger = FindingLedger(source_commit=manifest.source_commit)
+    attempt = SimpleNamespace(budget=budget, delta=None, identity={'source_commit': manifest.source_commit},
+                              discovery=SimpleNamespace(finding_responses=[]))
+    reviewer = SimpleNamespace(entries=None, paths=[], fetch=None, limits=None, inputs=manifest.inputs)
+    calls = []
+
+    async def agent(_context, inspection, messages, task):
+        packet = json.loads(messages[1]['content'])
+        commands = {item['id']: item['argv'] for item in packet['shared']['global_part']['install']}
+        part = packet['own']['part']
+        evidence = {}
+        for key, (check,) in part.get('criterion_checks', {}).items():
+            setup = 'worker' if key == first.id else 'queue'
+            evidence[key] = [
+                {'command_id': check, 'excerpt': check, 'demonstrates': 'The check runs the workflow.'},
+                {'command_id': setup, 'excerpt': commands[setup][1], 'demonstrates': 'The service is installed.'}]
+        calls.append(next(iter(evidence), 'global'))
+        return task.validate({'assessment': {**accepted([]).model_dump(mode='json'),
+                              'sources': sorted(inspection.inputs), 'outcome_evidence': evidence}})
+
+    monkeypatch.setattr(discovery_module, '_Inspection', BindingInspection)
+    monkeypatch.setattr(discovery_module, 'run_agent', agent)
+
+    async def review_parts(candidate):
+        calls.clear()
+        result, _ = await discovery_module._divided_review(build, attempt, candidate, reviewer)
+        assert result['verdict'] == 'accept'
+        return list(calls)
+
+    return SimpleNamespace(review=review_parts, manifest=manifest, attempt=attempt, groups=groups)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('carry', [False, True], ids=['same-brief', 'carry'])
+@pytest.mark.parametrize('edit', ['quoted-flag', 'retained-excerpt', 'prerequisite', 'unrelated'])
+async def test_saved_reviews_follow_commands_cited_as_runtime_evidence(runtime_reviews, carry, edit):
+    from coordinare.services.environment_findings import FindingValidationError
+
+    manifest, attempt, groups = runtime_reviews.manifest, runtime_reviews.attempt, runtime_reviews.groups
+    budget, review_parts = attempt.budget, runtime_reviews.review
+    first, second = manifest.scope_contract.definition.criteria
+    assert await review_parts(manifest) == [first.id, second.id, 'global']
+    # Persist and restore the review parts before changing any command. The check mappings do not change.
+    budget.executable_parts = json.loads(json.dumps(budget.executable_parts))
+    assert await review_parts(manifest) == []
+    changed = manifest.model_copy(deep=True)
+    if carry:
+        changed.checks[-1].argv.append('updated')  # Changes the global summary but neither group's checks.
+    if edit == 'quoted-flag':
+        changed.install[1].argv[1] = '--new-worker'
+    elif edit == 'retained-excerpt':
+        changed.install[1].argv[-1] = 'two'
+    elif edit == 'prerequisite':
+        changed.install[0].argv.append('updated')
+    else:
+        changed.install[-1].argv.append('updated')
+    if edit == 'quoted-flag':
+        prior = budget.executable_parts['reviews']['c00-']['data']['assessment']
+        requirements = discovery_module._review_requirements(attempt, changed, groups=groups, group=groups[0])
+        with pytest.raises(FindingValidationError, match='Invalid outcome_evidence'):
+            requirements.validate(CoverageAssessmentProposal.model_validate(prior))
+    assert await review_parts(changed) == (['global'] if edit == 'unrelated' else [first.id, 'global'])
+    saved = budget.executable_parts['reviews']
+    if edit == 'quoted-flag':
+        assert saved['c00-']['data']['assessment']['outcome_evidence'][first.id][1]['excerpt'] == '--new-worker'
+    if carry:
+        assert saved['c01-']['carried'] and bool(saved['c00-'].get('carried')) == (edit == 'unrelated')
+    assert await review_parts(changed) == []
+
+
+@pytest.mark.asyncio
+async def test_legacy_reviews_reestablish_cited_command_evidence_once(runtime_reviews):
+    manifest, review = runtime_reviews.manifest, runtime_reviews.review
+    await review(manifest)
+    for saved in runtime_reviews.attempt.budget.executable_parts['reviews'].values():
+        saved.pop('evidence_digest', None)
+    assert await review(manifest) == [criterion.id for criterion in manifest.scope_contract.definition.criteria]
+    assert await review(manifest) == []
+
+
+@pytest.mark.asyncio
+async def test_refresh_still_refuses_invalid_new_evidence(runtime_reviews, monkeypatch):
+    from coordinare.services.environment_findings import FindingValidationError
+
+    manifest, review = runtime_reviews.manifest, runtime_reviews.review
+    await review(manifest)
+    saved = runtime_reviews.attempt.budget.executable_parts['reviews']['c00-']
+
+    async def repeat_obsolete_answer(_context, _inspection, _messages, task):
+        return task.validate(saved['data'])
+
+    monkeypatch.setattr(discovery_module, 'run_agent', repeat_obsolete_answer)
+    manifest.install[1].argv[1] = '--new-worker'
+    with pytest.raises(FindingValidationError, match='Invalid outcome_evidence'):
+        await review(manifest)
+
+
+@pytest.mark.parametrize('target', ['activation', 'fixture'])
+def test_review_digest_includes_noncommand_root_fixes(target):
+    from coordinare_service_inference.environment.models import RootFix
+
+    from tests.unit.test_353_repair_trial import runtime_manifest
+    from tests.unit.test_376_bootstrap_reliability import service
+
+    manifest = runtime_manifest().model_copy(update={'services': [service()]})
+    response = accepted([])
+    response.root_fixes['health'] = RootFix(changed_id=target, reason='Corrects the service prerequisites.')
+    original = discovery_module._review_evidence_digest(manifest, response)
+    manifest.activation.env['WORKER_HOME'] = '{cache}/worker'
+    assert (discovery_module._review_evidence_digest(manifest, response) != original) == (target == 'activation')
+    manifest.services[0].required = False
+    assert discovery_module._review_evidence_digest(manifest, response) != original

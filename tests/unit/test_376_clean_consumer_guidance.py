@@ -26,3 +26,9 @@ def test_reading_the_cache_and_writing_scratch_are_told_apart() -> None:
     writes go to scratch; no check re-syncs."""
     assert 'they read what the installs persisted in {cache}, which is how they use it' in EXECUTION_RULES
     assert 're-syncs dependencies, not even offline' in EXECUTION_RULES
+
+
+def test_installers_are_told_to_match_the_fresh_checkouts_locked_platform() -> None:
+    assert 'platform variants in the pinned lockfile' in EXECUTION_RULES
+    assert 'bundle config set --local force_ruby_platform' in EXECUTION_RULES
+    assert 'BUNDLE_FROZEN' in EXECUTION_RULES

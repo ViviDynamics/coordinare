@@ -737,6 +737,19 @@ class CriterionRulingProposal(StrictModel):
     rationale: str = Field(min_length=1, max_length=REVIEW_RATIONALE_BYTES)
 
 
+class OutcomeObservation(StrictModel):
+    """A reviewer ties each claimed outcome to a specific part of an executable command."""
+
+    command_id: str = Field(min_length=1, max_length=128)
+    excerpt: str = Field(min_length=1, max_length=256)
+    demonstrates: str = Field(min_length=1, max_length=512)
+
+
+class RootFix(StrictModel):
+    changed_id: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=1, max_length=512)
+
+
 class CoverageAssessmentProposal(StrictModel):
     """A judgment about the exact manifest supplied in this isolated conversation."""
 
@@ -748,6 +761,8 @@ class CoverageAssessmentProposal(StrictModel):
     sources: list[str] = Field(min_length=1)
     # Required, one per daemon-named criterion, only when a repair scope is present (validated by discovery).
     criterion_rulings: list[CriterionRulingProposal] = Field(default_factory=list, max_length=MAX_LEDGER_FINDINGS)
+    outcome_evidence: dict[str, list[OutcomeObservation]] = Field(default_factory=dict)
+    root_fixes: dict[str, RootFix] = Field(default_factory=dict)
 
 
 def validate_current_coverage(manifest: EnvironmentManifest, assessment: CoverageAssessment) -> None:

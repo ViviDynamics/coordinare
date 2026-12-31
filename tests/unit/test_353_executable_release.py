@@ -170,3 +170,49 @@ def test_executable_reviewers_are_told_how_to_release_rather_than_repair():
     for rule in (REMOTE_STATE_RULE, RUNTIME_NETWORK_RULE, DEPLOYMENT_IMAGE_RULE):
         assert rule in EXECUTABLE_REVIEW_INSTRUCTIONS
     assert 'deployment_image' in EXECUTABLE_REVIEW_INSTRUCTIONS
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('category', ['runtime_network', 'remote_state', 'deployment_image'])
+async def test_executable_release_needs_a_mapped_check_even_when_the_issue_names_it(category):
+    from coordinare_service_inference.environment.findings import FindingLedger
+    from coordinare_service_inference.environment.models import CoverageAssessmentProposal
+
+    from coordinare.services.environment_findings import (
+        FindingValidationError,
+        apply_finding_review,
+    )
+
+    data, identifier = await mapped_manifest()
+    candidate = EnvironmentManifest.model_validate(data)
+    ledger = FindingLedger(source_commit=candidate.source_commit)
+
+    def review(*affected):
+        finding = {'category': category, 'issue': f'Check operational for {identifier} needs remote access',
+                   'sources': ['guide'], 'affected_ids': list(affected)}
+        proposal = CoverageAssessmentProposal.model_validate({
+            'findings': [finding], 'decisions': [], 'capability_unavailable': False,
+            'verdict': 'revise', 'rationale': 'offline verification', 'sources': ['guide']})
+        return apply_finding_review(ledger, manifest=candidate, proposal=proposal, reviewer_inputs=candidate.inputs)
+
+    for invalid in ((), ('operational-obligation',)):
+        with pytest.raises(FindingValidationError, match='criterion_checks') as caught:
+            review(*invalid)
+        assert caught.value.location == ('assessment', 'findings', '0', 'affected_ids')
+        assert not ledger.records
+    assert release_requests(review('operational'), candidate, candidate.scope_contract) == [identifier]
+    assert candidate.scope_contract.definition.criteria[0].applicability == 'required'
+
+
+def test_scope_and_executable_reviews_check_the_actual_inputs_to_conditional_audits():
+    from coordinare.services.environment_discovery import (
+        EXECUTABLE_REVIEW_INSTRUCTIONS,
+        native_review_instructions,
+    )
+    from coordinare.services.environment_scope import AUTHOR_INSTRUCTIONS, REVIEW_INSTRUCTIONS
+
+    for instructions in (AUTHOR_INSTRUCTIONS, REVIEW_INSTRUCTIONS, EXECUTABLE_REVIEW_INSTRUCTIONS, native_review_instructions()):
+        assert 'bin/importmap audit' in instructions
+        assert 'config/importmap.rb' in instructions
+        assert 'versioned packages' in instructions
+        assert 'stays required' in instructions

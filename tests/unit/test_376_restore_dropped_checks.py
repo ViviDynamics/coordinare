@@ -7,6 +7,7 @@ is never allowed, so the daemon restores what a compliant answer would have kept
 from __future__ import annotations
 
 import copy
+import json
 from types import SimpleNamespace
 from typing import cast
 
@@ -115,3 +116,70 @@ async def test_the_check_author_returns_a_part_with_the_dropped_fixed_check_rest
     # Restored as fixed_checks shows it: as it ran, still retired.
     assert {check.id: check.required for check in part.checks} == {'c00-lint': True, 'c00-demo-prepared': True,
                                                                   'c00-demo': False}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('explicit', [False, True], ids=['omitted', 'supplied'])
+async def test_reviewed_mapping_follows_a_criterion_across_check_authors(monkeypatch, explicit):
+    from coordinare.services import environment_shard_construction as construction
+    from coordinare.services.environment_attempt import AttemptBudget
+    from coordinare.services.environment_obligations import _preserve_criterion_checks
+    from coordinare.services.environment_shard_scope import AgentContext
+    from tests.unit.test_353_sharded_executable import (
+        BindingInspection,
+        global_part,
+        group_reply,
+        make_criterion,
+    )
+
+    # A new required criterion sorts ahead of the first 25. The last one moves to the second author.
+    criteria = [make_criterion(i) for i in range(1, 27)]
+    moved = criteria[24].id
+    scope = SimpleNamespace(definition=SimpleNamespace(criteria=criteria), finding_ledger=None, all_inputs={})
+    previous = {g.prefix: group_reply(g)['shard_checks'] for g in construction.check_groups(scope)}
+    before = copy.deepcopy(previous)
+    scope.definition.criteria = [make_criterion(0), *criteria]
+    build = construction.DividedConstruction(AgentContext(AttemptBudget(max_calls=64), None, None), [], None,
+                                             scope, 1, previous=previous, obligations=dict(previous))
+    first, second = build.groups
+    assert moved in second.ids
+    packets = {}
+
+    async def agent(_context, _inspection, messages, task):
+        packet = json.loads(messages[1]['content'])
+        prefix = packet['check_id_prefix']
+        packets[prefix] = packet
+        part = copy.deepcopy(previous[prefix])
+        mapping = part['criterion_checks']
+        if prefix == first.prefix:
+            del mapping[moved]
+            mapping[first.criteria[0].id] = ['c00-0']
+        else:
+            part['checks'].append({'id': 'c01-new', 'argv': ['verify', 'worker']})
+            mapping[moved] = ['c01-new', 'c00-24'] if explicit else ['c01-new']
+        return task.validate({'shard_checks': part})
+
+    monkeypatch.setattr(construction, 'SourceInspection', BindingInspection)
+    monkeypatch.setattr(construction, 'run_agent', agent)
+    parts = [await build.author(g, summary=SUMMARY, probes=[]) for g in build.groups]
+    combined = construction.merge_parts(global_part(), parts)
+    old = {k: ids for part in previous.values() for k, ids in part['criterion_checks'].items()}
+    _preserve_criterion_checks(SimpleNamespace(**combined), SimpleNamespace(criterion_checks=old), set())
+    assert combined['criterion_checks'][moved] == ['c01-new', 'c00-24']
+    assert moved not in packets[first.prefix]['previous_part']['criterion_checks']
+    assert packets[second.prefix]['previous_part']['criterion_checks'][moved] == ['c00-24']
+    assert packets[second.prefix]['sibling_check_ids'] == ['c00-24']
+    assert 'c00-24' not in packets[second.prefix]['keep_check_ids']
+    assert previous == before
+    assert build.admits(second, parts[1], summary=SUMMARY)
+    # Future revisions store mappings by the new criterion owner and retain command declarations by prefix.
+    build.obligations = build.previous = construction.parts_from_manifest(
+        SimpleNamespace(checks=[check for part in parts for check in part.checks],
+                        criterion_checks=combined['criterion_checks']), build.groups)
+    assert build.admits(second, parts[1], summary=SUMMARY)
+    foreign = parts[1].model_copy(deep=True)
+    foreign.criterion_checks[moved].append('c00-23')
+    assert not build.admits(second, foreign, summary=SUMMARY)
+    foreign = parts[1].model_copy(deep=True)
+    foreign.checks.append(parts[0].checks[-1])
+    assert not build.admits(second, foreign, summary=SUMMARY)

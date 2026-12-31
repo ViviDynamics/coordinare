@@ -3,7 +3,7 @@
 One global environment author, with probes, writes installation, activation, services, requirements and
 environment-level checks. Parallel check authors each write the required checks and criterion mappings for a
 deterministic group of criteria, under a daemon-assigned check-id prefix. The daemon merges the parts, and the merged
-proposal passes the unchanged manifest admission. Review is divided the same way and combined into one assessment.
+proposal passes the unchanged manifest admission. Native review can subdivide an author's criteria by evidence volume.
 """
 from __future__ import annotations
 
@@ -26,9 +26,12 @@ from coordinare_service_inference.environment.models import (
 )
 from coordinare_service_inference.environment.scope import canonical
 from coordinare_service_inference.environment.static_rules import (
+    compose_down_force,
     dashed_ruby_symbols,
     masked_check_status,
+    ruby_shell_quote,
     self_matching_process_pattern,
+    unreachable_timeout_status,
     validate_static_rules,
 )
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
@@ -41,6 +44,7 @@ from coordinare.services.environment_admission import (
 )
 from coordinare.services.environment_agent_pool import ShardOverflowError, run_pool
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
+from coordinare.services.environment_check_order import interleave_checks
 from coordinare.services.environment_delta_schema import apply_group_delta
 from coordinare.services.environment_discovery_prompts import (
     COMMAND_RULES,
@@ -51,12 +55,15 @@ from coordinare.services.environment_discovery_prompts import (
 from coordinare.services.environment_findings import (
     BARE_INDETERMINATE,
     MAX_FINDINGS,
+    RELEASE_CATEGORIES,
     duplicate_finding_errors,
+    release_target_errors,
 )
 from coordinare.services.environment_inspection import SourceInspection
 from coordinare.services.environment_obligations import RETIRE_FAILED_CHECK
 from coordinare.services.environment_repair_triage import is_admission
 from coordinare.services.environment_repeated_failure import REPEATED_FAILURE_INSTRUCTION
+from coordinare.services.environment_review_evidence import observation_count
 from coordinare.services.environment_scope import _ResponseReferenceError, released_criteria
 from coordinare.services.environment_shard_scope import (
     MIN_SPLIT,
@@ -81,6 +88,9 @@ if TYPE_CHECKING:
 
 CHECK_AUTHOR_THRESHOLD = 25  # more than one check group's share (the approved plan's gate)
 CHECK_GROUP_SIZE = 25
+# Leave room for finding decisions and their citations. Reviews with 24 or 25 observations
+# repeatedly lost the closing verdict while rewriting the entire answer on correction.
+REVIEW_OBSERVATIONS = 12
 # A group's prefix, or a split remainder's (c00a-, c00ab-): every check-author id is reserved from the global author.
 PREFIX = re.compile(r'^c[0-9]{2,3}[a-z]*-')
 
@@ -97,7 +107,8 @@ GLOBAL_OWNER = 'global'
 GLOBAL_AUTHOR_INSTRUCTION = (
     'This scope is divided. You are the global environment author: declare requirements, installation, activation, '
     'services, runtime endpoints, local credentials and any environment-level checks (toolchain usability, service '
-    'readiness). Leave criterion_checks empty: check authors map every required criterion to checks under their own '
+    'readiness). For every required item in scope_criteria_index, provide its runtime_needs and the prerequisites '
+    'for its usability condition. Leave criterion_checks empty: check authors map every required criterion to checks under their own '
     'id prefixes, and the daemon merges their checks with your manifest. Never use a check id that starts with c '
     'followed by digits, optional letters and a hyphen, or a scope criterion id (S followed by 16 hex characters) as '
     'any record id. Requirements may reference only your own checks. '
@@ -106,7 +117,8 @@ GLOBAL_AUTHOR_INSTRUCTION = (
 GLOBAL_REPAIR_NOTE = (
     'previous_manifest shows only the global part of the failed manifest: the check groups own every c-prefixed check '
     'and re-author their own. Repair your part; never write or copy a group check, and keep each requirement naming '
-    'only your own checks, as before.')
+    'only your own checks, as before. Keep previously retired global checks exactly as executed with required '
+    'false, even when only their replacements appear in required_ids.')
 
 
 def global_view(data: Mapping[str, Any], groups: Sequence[CheckGroup]) -> dict[str, Any]:
@@ -132,23 +144,26 @@ KEEP_AND_CORRECT = (
 # change (execution_command_changed) and a delta's frozen records are restored, so this states the limit once for
 # every author that sees fixed ids.
 FIXED_RECORDS = (
-    'A command an earlier execution ran (named in fixed_ids, repair_delta.fixed_ids, fixed_checks or fixed_check_ids) '
-    'is fixed: keep its argv, cwd, env, dependencies, scope and required status, and never shorten its timeout_seconds '
-    '(you may only lengthen it). Answer a finding about one with a new check under a new id, linked where the finding '
-    'needs it, and repair what it needs in installation, activation or a service instead.')
+    'fixed_ids lists the commands an earlier execution fixed. The same rule applies to repair_delta.fixed_ids, '
+    'fixed_checks and fixed_check_ids. Keep argv, cwd, env, dependencies and scope. Never shorten timeout_seconds. Keep required '
+    'unchanged except for a permitted retirement in retirable_check_ids. If the check itself is defective, adding '
+    'another check while leaving the broken one required still fails. For environment failures fix prerequisites.')
+CHECK_OUTPUT = (
+    'When supplied, global_part.diagnostic_check_ids identifies simple help and version queries. Map them only '
+    'to obligations they prove. Nest both checks and criterion_checks inside shard_checks. '
+    'Return {"shard_checks":{"checks":[...],"criterion_checks":{...}}}. ')
 CHECK_AUTHOR_INSTRUCTIONS = (
     'You are a check author for one group of required source criteria in a divided environment manifest. The global '
     'environment author already declared installation, activation and services (global_part). For every criterion in '
     'assigned_criteria, write required, unscoped checks that prove its obligation and observable result in the clean '
     'consumer, and map it in criterion_checks to those checks or to global checks in global_part. Every new check id you '
     'write must start with check_id_prefix. ' + KEEP_AND_CORRECT + 'You may map or depend on '
-    'sibling_check_ids, which another author keeps. Return each check in fixed_checks exactly as fixed_checks gives it, '
-    'whatever previous_part shows. ' + FIXED_RECORDS + ' You cannot declare installation, services or activation: '
+    'sibling_check_ids, which another author keeps. Use fixed_checks as the executed baseline even if previous_part '
+    'differs. ' + FIXED_RECORDS + ' You cannot declare installation, services or activation: '
     'leave what a fixed check needs to the global repair. ' + RETIRE_FAILED_CHECK + ' '
     'depends_on may name your checks, global checks, or service init, start and health ids. bound_inputs indexes '
     'verified repository files with the criteria citing each; read the files you need with read_files. '
-    + COMMAND_RULES + ' '
-    'Return {"shard_checks":{"checks":[...],"criterion_checks":{...}}}. '
+    + COMMAND_RULES + ' ' + CHECK_OUTPUT
 )
 # A delta check author's system prompt is CHECK_AUTHOR_INSTRUCTIONS, so the keep, fixed and retirement rules apply
 # from there; this brief adds only what a repair changes.
@@ -156,7 +171,8 @@ DELTA_CHECK_INSTRUCTION = (
     'This is a repair. A previous execution failed in the closure_checks, closure_criteria and untrusted_feedback shown, '
     'and only those checks may change. Return {"shard_checks":{"checks":[...],"criterion_checks":{...}}} listing ONLY '
     'the checks you change or add, and only the criterion_checks entries whose mapping you change. Omit every other check; '
-    'they are kept unchanged. Add a new id only for a new obligation. fixed_check_ids are fixed and retirable_check_ids '
+    'they are kept unchanged. Add a new id only for a new obligation or a required replacement. '
+    'fixed_check_ids are fixed and retirable_check_ids '
     'may be retired, as your instructions describe. '
 )
 # Issue 376 (maintainer ruling 2026-11-29): a reviewed resume's admission repair changes only the refused checks.
@@ -177,6 +193,8 @@ REVIEW_PART_PREAMBLE = (
     'assigned to you; decide exactly those, and report at most findings_capacity new findings. '
     'A new finding names at least one record of your part in affected_ids (or none, for an uncovered obligation): '
     'another part\'s records are its own reviewer\'s to judge. '
+    'Only for a release request, the global reviewer may name mapped checks from any group. Copy the affected '
+    'check IDs from criterion_mapping_facts.criterion_checks into affected_ids. '
 )
 
 
@@ -194,6 +212,29 @@ class GlobalRules(BaseModel):
         if any(PREFIX.match(identifier) for identifier in self.check_ids):
             raise PydanticCustomError('global_part_invalid', 'check ids of c, digits, optional letters and a hyphen are reserved')
         return self
+
+
+def manifest_id_collisions(data: Mapping[str, Any]) -> dict[str, list[tuple[str | int, ...]]]:
+    """Index repeated record IDs by field path, even when unrelated fields fail schema validation.
+
+    Only declarations own IDs. Requirement check references and criterion mappings do not.
+    """
+    paths: dict[str, list[tuple[str | int, ...]]] = {}
+
+    def record(item: object, *path: str | int) -> None:
+        if isinstance(item, dict) and isinstance(identifier := item.get('id'), str):
+            paths.setdefault(identifier, []).append((*path, 'id'))
+
+    for key in ('requirements', 'install', 'checks', 'services'):
+        items = data.get(key)
+        if not isinstance(items, (list, tuple)):
+            continue
+        for index, item in enumerate(items):
+            record(item, key, index)
+            if key == 'services' and isinstance(item, dict):
+                for phase in ('init', 'start', 'health', 'stop'):
+                    record(item.get(phase), key, index, phase)
+    return {identifier: locations for identifier, locations in paths.items() if len(locations) > 1}
 
 
 def validate_global(data: dict[str, Any]) -> dict[str, Any]:
@@ -220,10 +261,27 @@ def validate_global(data: dict[str, Any]) -> dict[str, Any]:
 class CheckGroup:
     prefix: str
     criteria: tuple[ScopeCriterion, ...]
+    # Review subdivisions keep the author's namespace, including checks from overflow remainders.
+    review_index: int = 0
+    check_reviews: Mapping[str, int] = field(default_factory=dict)
 
     @property
     def ids(self) -> set[str]:
         return {criterion.id for criterion in self.criteria}
+
+    @property
+    def review_key(self) -> str:
+        if self.prefix and not self.review_index:
+            return self.prefix
+        return f'{self.prefix}review-{self.review_index}'
+
+    def author_owns(self, identifier: str) -> bool:
+        """A single author has no reserved prefix. Its mapped checks go to the criteria reviewers."""
+        return owns(self.prefix, identifier) if self.prefix else identifier in self.check_reviews
+
+    def owns_record(self, identifier: str) -> bool:
+        """Shared checks have one decision owner. Unmapped and retired checks stay with the first reviewer."""
+        return self.author_owns(identifier) and self.check_reviews.get(identifier, 0) == self.review_index
 
 
 def divided(scope: ScopeContract) -> bool:
@@ -232,10 +290,14 @@ def divided(scope: ScopeContract) -> bool:
     return bool(required > CHECK_AUTHOR_THRESHOLD)
 
 
+def _required_criteria(scope: ScopeContract) -> list[ScopeCriterion]:
+    return sorted((c for c in scope.definition.criteria if c.applicability == 'required'),
+                  key=lambda criterion: (sorted(criterion.sources)[0], criterion.id))
+
+
 def check_groups(scope: ScopeContract) -> list[CheckGroup]:
     """Deterministic groups by first cited source, so related obligations share an author and prefixes are stable."""
-    required = sorted((c for c in scope.definition.criteria if c.applicability == 'required'),
-                      key=lambda criterion: (sorted(criterion.sources)[0], criterion.id))
+    required = _required_criteria(scope)
     return [CheckGroup(prefix=f'c{index:02d}-', criteria=tuple(required[offset:offset + CHECK_GROUP_SIZE]))
             for index, offset in enumerate(range(0, len(required), CHECK_GROUP_SIZE))]
 
@@ -249,7 +311,12 @@ def global_summary(data: Mapping[str, Any]) -> dict[str, Any]:
         services.append({'id': service.get('id'), **lifecycle})
         readiness.extend(identifier for phase, identifier in lifecycle.items() if identifier and phase != 'stop')
     checks = [check for check in data.get('checks', []) or [] if isinstance(check, dict)]
+    # Advisory only. A criterion may legitimately require a particular version.
+    diagnostics = sorted(check['id'] for check in checks if check.get('id')
+                         and isinstance(argv := check.get('argv'), list)
+                         and len(argv) == 2 and argv[1] in ('--version', '--help'))
     return {'services': services, 'readiness_ids': sorted(readiness), 'activation': data.get('activation', {}),
+            'diagnostic_check_ids': diagnostics,
             'install_ids': [item.get('id') for item in data.get('install', []) or [] if isinstance(item, dict)],
             'checks': [{'id': check.get('id'), 'argv': check.get('argv'), 'required': check.get('required', True),
                         'scope': check.get('scope', [])} for check in checks],
@@ -357,7 +424,7 @@ def restore_kept(data: Any, *, inherited: Inheritance, fixed: Mapping[str, dict[
             for identifier in sorted(identifiers - set(current)):
                 check = checks.get(identifier)
                 if (isinstance(check, dict) and check.get('required', True) is not False and not check.get('scope')) or (
-                        check is None and identifier in usable_global):
+                        check is None and (identifier in usable_global or identifier in inherited.usable_siblings)):
                     current.append(identifier)
     return restored
 
@@ -414,10 +481,13 @@ def validate_group(data: dict[str, Any], *, group: CheckGroup, summary: Mapping[
         # Each rule in the author's own phase, so a correction never waits for a merge round: Dettmore e2e-38's
         # masked check reached the merge twice and its last rounds ran out. An executed check is frozen, so exempt.
         # Dettmore resume-012s: c01-maxio-mock-rack's puts :maxio-mock-rack-ok failed with NameError once it ran.
+        editable = check.required and check.id not in frozen
         symbols = [] if check.id in frozen else dashed_ruby_symbols(check)
         for code, applies in (('self_matching_process_pattern', self_matching_process_pattern(check)),
-                              ('masked_check_status', check.required and check.id not in frozen
-                               and masked_check_status(check)),
+                              ('masked_check_status', editable and masked_check_status(check)),
+                              ('ruby_shell_quote', editable and ruby_shell_quote(check)),
+                              ('compose_down_force', editable and compose_down_force(check)),
+                              ('unreachable_timeout_status', editable and unreachable_timeout_status(check)),
                               ('ruby_dashed_symbol', bool(symbols))):
             if applies:
                 errors.append({'code': code, 'location': ['shard_checks', 'checks', str(index), 'argv'],
@@ -518,13 +588,14 @@ def merge_parts(global_data: Mapping[str, Any], parts: Sequence[ShardChecks], *,
     mapping: dict[str, list[str]] = {}
     seen = {check.get('id') for check in checks if isinstance(check, dict)}
     global_ids = {str(identifier) for identifier in seen}
+    health = {service['health']['id'] for service in merged.get('services') or [] if service.get('health')}
+    for check in interleave_checks(parts, health):
+        if check.id in seen:
+            message = f'check id {check.id} is declared twice'
+            raise EnvironmentDiscoveryError(message, code='executable_merge_collision')
+        seen.add(check.id)
+        checks.append(check.model_dump(mode='json'))
     for part in parts:
-        for check in part.checks:
-            if check.id in seen:
-                message = f'check id {check.id} is declared twice'
-                raise EnvironmentDiscoveryError(message, code='executable_merge_collision')
-            seen.add(check.id)
-            checks.append(check.model_dump(mode='json'))
         for criterion, identifiers in part.criterion_checks.items():
             if criterion in mapping:
                 message = f'criterion {criterion} is mapped by two parts'
@@ -874,13 +945,32 @@ class DividedConstruction:
         cited = {path for criterion in group.criteria for path in criterion.sources}
         return {path: digest for path, digest in self.scope.all_inputs.items() if path in cited}
 
-    def _kept_mappings(self, group: CheckGroup) -> dict[str, frozenset[str]]:
-        reviewed = self.obligations.get(group.prefix) or self.obligations.get(base_prefix(group.prefix))
-        if not reviewed:
-            return {}
-        released = released_criteria(self.scope.finding_ledger)
-        return {criterion: frozenset(ids) for criterion, ids in (reviewed.get('criterion_checks') or {}).items()
-                if criterion in group.ids and criterion not in released and ids}
+    def _inheritance(self, group: CheckGroup) -> Inheritance:
+        """Reviewed mappings follow the criterion when scope changes move it across a group boundary.
+
+        The original author still owns the check. The receiving author may reference that check as a
+        sibling, and the merged manifest must still prove the mapping against the current declaration.
+        """
+        prefix = base_prefix(group.prefix)
+        parent = next((candidate for candidate in self.groups if candidate.prefix == prefix), None)
+        inherited = replace(inherit(self.previous, group, parent), retirable=self.retirable)
+        if not self.obligations:
+            return inherited
+        active = group.ids - released_criteria(self.scope.finding_ledger)
+        reviewed = {key: ids for part in self.obligations.values()
+                    for key, ids in part.get('criterion_checks', {}).items() if key in active and ids}
+        cited = {identifier for ids in reviewed.values() for identifier in ids}
+        siblings = frozenset(check['id'] for owner, part in self.obligations.items() if base_prefix(owner) != prefix
+                             for check in part.get('checks', []) if check['id'] in cited
+                             and check.get('required', True) and not check.get('scope'))
+        # Keep the author's latest corrections, but show only mappings it is now responsible for.
+        previous = inherited.part
+        if previous or reviewed:
+            previous = previous or {'checks': []}
+            current = {key: ids for key, ids in previous.get('criterion_checks', {}).items() if key in group.ids}
+            previous = {**previous, 'criterion_checks': {**reviewed, **current}}
+        return replace(inherited, part=previous, mapped={key: frozenset(ids) for key, ids in reviewed.items()},
+                       siblings=inherited.siblings | siblings, usable_siblings=inherited.usable_siblings | siblings)
 
     async def author_delta(self, group: CheckGroup, *, summary: Mapping[str, Any], probes: Sequence[Any]) -> ShardChecks:
         """A touched group's author sees only its closure: changed and added checks, returned as a patch and applied to
@@ -896,9 +986,7 @@ class DividedConstruction:
                 cited_by.setdefault(path, []).append(criterion.id)
         index = await inspection.bind_verified({path: digest for path, digest in self._citations(group).items()
                                                 if path in cited_by}, phase='construction', cited_by=cited_by)
-        parent = next((candidate for candidate in self.groups if candidate.prefix == base_prefix(group.prefix)), None)
-        inherited = replace(inherit(self.previous, group, parent), mapped=self._kept_mappings(group),
-                            retirable=self.retirable)
+        inherited = self._inheritance(group)
         brief = canonical({
             'check_id_prefix': group.prefix,
             # Check authors were never told where checks run (read-only {cache}, writes under {scratch}).
@@ -964,9 +1052,7 @@ class DividedConstruction:
             for path in criterion.sources:
                 cited_by.setdefault(path, []).append(criterion.id)
         index = await inspection.bind_verified(self._citations(group), phase='construction', cited_by=cited_by)
-        parent = next((candidate for candidate in self.groups if candidate.prefix == base_prefix(group.prefix)), None)
-        inherited = replace(inherit(self.previous, group, parent), mapped=self._kept_mappings(group),
-                            retirable=self.retirable)
+        inherited = self._inheritance(group)
         brief = canonical({
             'check_id_prefix': group.prefix,
             # Check authors were never told where checks run (read-only {cache}, writes under {scratch}).
@@ -1006,9 +1092,7 @@ class DividedConstruction:
 
     def admits(self, group: CheckGroup, part: ShardChecks, *, summary: Mapping[str, Any]) -> bool:
         """Whether a part authored from an earlier global summary passes the same admission under the final one."""
-        parent = next((candidate for candidate in self.groups if candidate.prefix == base_prefix(group.prefix)), None)
-        inherited = replace(inherit(self.previous, group, parent), mapped=self._kept_mappings(group),
-                            retirable=self.retirable)
+        inherited = self._inheritance(group)
         try:
             validate_group({'shard_checks': part.model_dump(mode='json')}, group=group, summary=summary, inherited=inherited,
                            frozen=self.fixed)
@@ -1056,7 +1140,8 @@ class DividedConstruction:
 # 2 = repair feedback lists failures first and per owner (e2e-06's authors saw only consequences).
 # 3 = closure records a past execution fixed are named (fixed_ids, fixed_check_ids).
 # 4 = touched_parts names only the parts the repair re-authors (repair_parts, maintainer ruling 2026-12-06).
-DELTA_BRIEF_VERSION = 4
+# 5 = Python import failures pair the successful pip target with the failing command's PYTHONPATH.
+DELTA_BRIEF_VERSION = 5
 
 
 def delta_part_key(triage_digest: str, process_policy: Mapping[str, Any] | None, revision: int = 0,
@@ -1139,7 +1224,7 @@ def finding_parts(affected_ids: Sequence[str], groups: Sequence[CheckGroup]) -> 
     group owns. A finding about two groups reaches both, so neither keeps a part the finding still concerns."""
     parts: list[str] = []
     for identifier in affected_ids:
-        owner = next((group.prefix for group in groups if owns(group.prefix, identifier) or identifier in group.ids), GLOBAL_OWNER)
+        owner = next((group.prefix for group in groups if group.author_owns(identifier) or identifier in group.ids), GLOBAL_OWNER)
         if owner not in parts:
             parts.append(owner)
     return parts or [GLOBAL_OWNER]
@@ -1150,6 +1235,39 @@ def manifest_digest(data: Mapping[str, Any]) -> str:
 
 
 # ----- divided review -----
+
+def single_author_review(scope: ScopeContract) -> CheckGroup | None:
+    """Split dense reviews even below the author threshold. Keep the whole review for a single criterion."""
+    required = _required_criteria(scope)
+    if len(required) > 1 and sum(map(observation_count, required)) > REVIEW_OBSERVATIONS:
+        return CheckGroup('', tuple(required))
+    return None
+
+
+def review_groups(authors: Sequence[CheckGroup], mapping: Mapping[str, Sequence[str]]) -> list[CheckGroup]:
+    """Pack whole criteria in stable source order. An oversized criterion gets a reviewer to itself."""
+    groups: list[CheckGroup] = []
+    for author in authors:
+        batches: list[list[ScopeCriterion]] = []
+        weight = 0
+        for criterion in author.criteria:
+            count = observation_count(criterion)
+            if not batches or weight + count > REVIEW_OBSERVATIONS:
+                batches.append([])
+                weight = 0
+            batches[-1].append(criterion)
+            weight += count
+        if len(batches) <= 1:
+            groups.append(author)
+            continue
+        assigned: dict[str, int] = {}
+        for index, batch in enumerate(batches):
+            for criterion in batch:
+                for identifier in mapping.get(criterion.id, ()):
+                    assigned.setdefault(identifier, index)
+        groups.extend(CheckGroup(author.prefix, tuple(batch), index, assigned) for index, batch in enumerate(batches))
+    return groups
+
 
 def _finding_reference_errors(proposal: CoverageAssessmentProposal, *, inspection: SourceInspection,
                               obligation_ids: Collection[str]) -> list[dict[str, Any]]:
@@ -1176,8 +1294,12 @@ def _foreign_finding_errors(proposal: CoverageAssessmentProposal, known: ReviewI
         return []
     errors: list[dict[str, Any]] = []
     for index, finding in enumerate(proposal.findings):
+        if (known.owner == GLOBAL_OWNER and finding.category in RELEASE_CATEGORIES
+                and known.release_checks is not None and known.release_checks.issuperset(finding.affected_ids)):
+            continue
         owners = finding_parts(finding.affected_ids, known.groups)
-        if finding.affected_ids and known.owner not in owners:
+        visible = known.visible_checks is None or not known.visible_checks.isdisjoint(finding.affected_ids)
+        if finding.affected_ids and (known.owner not in owners or not visible):
             errors.append({'code': 'review_findings_invalid', 'location': ['assessment', 'findings', str(index), 'affected_ids'],
                            'owners': owners,
                            'guidance': 'This finding names only records another part owns; that part\'s reviewer judges '
@@ -1221,6 +1343,8 @@ class ReviewIds:
     records: Sequence[FindingRecord] = ()
     owner: str | None = None
     groups: Sequence[CheckGroup] = ()
+    visible_checks: frozenset[str] | None = None
+    release_checks: frozenset[str] | None = None
 
 
 NO_REVIEW_IDS = ReviewIds()
@@ -1251,6 +1375,7 @@ def validate_review_part(data: dict[str, Any], *, inspection: SourceInspection, 
     if unread:
         errors.append({'code': 'review_citations_invalid', 'location': ['assessment', 'sources'],
                        'guidance': 'Cite only files indexed in mandatory_evidence or read with tools.'})
+    errors.extend(release_target_errors(proposal, known.release_checks))
     errors.extend(_finding_reference_errors(proposal, inspection=inspection, obligation_ids=known.obligations))
     errors.extend(_foreign_finding_errors(proposal, known))
     errors.extend(duplicate_finding_errors(proposal, known.records))
@@ -1295,9 +1420,13 @@ def combine_review(parts: Sequence[tuple[str, CoverageAssessmentProposal]], ledg
 
 
 def review_owners(ledger: FindingLedger, groups: Sequence[CheckGroup]) -> dict[str, list[str]]:
+    """One decision per affected author, even when several of its review batches share the finding."""
     owned: dict[str, list[str]] = {}
     for record in ledger.records:
-        for owner in finding_parts(record.proposal.affected_ids, groups):
+        affected = record.proposal.affected_ids
+        for prefix in finding_parts(affected, groups):
+            owner = next((group.review_key for group in groups if group.prefix == prefix
+                          and any(group.owns_record(key) or key in group.ids for key in affected)), GLOBAL_OWNER)
             owned.setdefault(owner, []).append(record.id)
     return owned
 
@@ -1307,19 +1436,22 @@ def review_capacities(ledger: FindingLedger, owners: Sequence[str]) -> dict[str,
 
 
 def part_manifest_view(manifest: EnvironmentManifest, group: CheckGroup | None,
-                       *, groups: Sequence[CheckGroup] = ()) -> dict[str, Any]:
+                       *, groups: Sequence[CheckGroup] = (), affected: Collection[str] = ()) -> dict[str, Any]:
     """A group's checks, or the global declaration and checks no group covers in full."""
     data = manifest.model_dump(mode='json')
     if group is None:
         covered = {identifier for owner in groups for criterion in owner.ids
                    for identifier in manifest.criterion_checks.get(criterion, [])}
-        covered.update(check['id'] for check in data['checks'] if any(owns(owner.prefix, check['id']) for owner in groups))
+        covered.update(check['id'] for check in data['checks'] if any(owner.author_owns(check['id']) for owner in groups))
+        prefixed = any(owner.prefix for owner in groups)
         return {key: data.get(key) for key in ('requirements', 'install', 'activation', 'services', 'runtime',
                                                  'local_credentials', 'empty_reason')} | {
-            'checks': [check for check in data['checks'] if not PREFIX.match(check['id']) or check['id'] not in covered]}
+            'checks': [check for check in data['checks'] if check['id'] not in covered or (prefixed and not PREFIX.match(check['id']))]}
     mapped = {identifier for criterion in group.ids for identifier in manifest.criterion_checks.get(criterion, [])}
+    # Include every check of this author named in the reviewer's assigned decisions, even across batches.
+    mapped.update(identifier for identifier in affected if group.author_owns(identifier))
     return {'criterion_checks': {criterion: manifest.criterion_checks.get(criterion, []) for criterion in sorted(group.ids)},
-            'checks': [check for check in data['checks'] if check['id'] in mapped or owns(group.prefix, check['id'])],
+            'checks': [check for check in data['checks'] if check['id'] in mapped or group.owns_record(check['id'])],
             'criteria': [criterion.model_dump(mode='json') for criterion in group.criteria]}
 
 
@@ -1368,14 +1500,17 @@ __all__ = [
     'global_summary',
     'inherit',
     'manifest_digest',
+    'manifest_id_collisions',
     'merge_parts',
     'owns',
     'part_manifest_view',
     'parts_from_manifest',
     'review_capacities',
+    'review_groups',
     'review_owners',
     'save_part',
     'saved_part',
+    'single_author_review',
     'validate_global',
     'validate_group',
     'validate_review_part',

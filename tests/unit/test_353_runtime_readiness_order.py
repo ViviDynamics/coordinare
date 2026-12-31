@@ -103,7 +103,13 @@ async def exercise(tmp_path, monkeypatch, *, install, health_fails, never_ready=
             return SimpleNamespace(returncode=None)
         # The runner's environment health check after each install step (sh -c true) is the one other process.
         assert argv[0] == sys.executable or tuple(argv) == ('sh', '-c', 'true'), 'Only Python marker subprocesses permitted'
-        return await actual_spawn(*argv, **kwargs)
+        process = await actual_spawn(*argv, **kwargs)
+        # This one-shot marker only writes "start". On a busy Mac a Python startup longer than
+        # 100 ms otherwise looks like an unsupervised background service and blocks the health step.
+        # Only wait for the literal marker. The Linux supervisor has its own startup protocol.
+        if argv == tuple(manifest.services[0].start.argv):
+            await process.wait()
+        return process
     monkeypatch.setattr(asyncio, 'create_subprocess_exec', spawn)
     # The test guest has no Docker daemon: the runner's per-command listing of its state (test_376_command_docker_residue)
     # reports nothing to judge, as it does when the guest cannot be listed.

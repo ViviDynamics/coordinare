@@ -130,6 +130,15 @@ def _layout(page: Page, live_server_url: str, store: DashboardStore, *, width: i
         snapshot["active_sessions"] = []
     _open(page, url, store, snapshot)
     expect(page.locator("#workspace-title")).not_to_be_empty(timeout=_WAIT_LIVE)
+    # Navigation sets the title before the live snapshot populates the header.
+    select = page.locator("#symphony-select")
+    if switcher:
+        expect(select).to_be_visible(timeout=_WAIT_LIVE)
+        expect(select).to_have_value(_NAME, timeout=_WAIT_LIVE)
+    else:
+        # A collapsed sidebar hides the identity, but its text still marks the snapshot.
+        expect(page.locator("#symphony-identity")).to_contain_text(_NAME, timeout=_WAIT_LIVE)
+        expect(select).to_have_count(0)
 
 
 @pytest.mark.e2e

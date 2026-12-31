@@ -106,6 +106,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import ctypes
+import errno
 import json
 import os
 import signal
@@ -135,7 +136,13 @@ read_only = environment.pop('=read_only', None)
 KEPT_FLAGS = 2 | 4 | 8 | 1024 | 2048 | 4096
 def read_only_view(paths):
     uid, gid = os.getuid(), os.getgid()
-    os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS)
+    try:
+        os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS)
+    except OSError as exc:
+        # ENOSPC from unshare refers to namespaces. Preserve disk errors from later writes.
+        if exc.errno == errno.ENOSPC:
+            raise OSError(exc.errno, 'namespace limit reached creating user and mount namespaces') from exc
+        raise
     for name, text in (('setgroups', 'deny'), ('uid_map', f'{uid} {uid} 1'), ('gid_map', f'{gid} {gid} 1')):
         with open(f'/proc/self/{name}', 'w') as stream:
             stream.write(text)
@@ -1596,11 +1603,16 @@ async def _run_consumer_phase(
         path for path in manifest.activation.path if not Path(_expand(path, roots, env)).is_dir()
     ]
     if missing:
+        # Expose only manifest templates, never expanded paths or generated credentials.
+        detail = _redact(", ".join(missing), env, extra_values=redactions)
+        message = ((ACTIVATION_CONSEQUENCE + note) if blocked else "declared activation path missing") + ": " + detail
+        encoded = message.encode()
         results["activation"] = CheckResult(
             id="activation",
             status="not_run" if blocked else "fail",
             required=True,
-            output=(ACTIVATION_CONSEQUENCE + note) if blocked else "declared activation path missing",
+            output=encoded[:OUTPUT_LIMIT].decode(errors="ignore"),
+            output_truncated=len(encoded) > OUTPUT_LIMIT,
             manifest_digest=digest,
             context=scope,
         )

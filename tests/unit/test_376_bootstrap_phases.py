@@ -217,6 +217,9 @@ async def test_complete_native_pipeline_executes_bound_probe_once_before_manifes
             elif req.identity.phase == 'review':
                 assert len(executed) == 1
                 answer = assessment(candidate())
+                answer['assessment']['outcome_evidence'] = {
+                    item.id: [{'command_id': 'version', 'excerpt': 'zog', 'demonstrates': 'Runs the CLI.'}]
+                    for item in budget.scope_contract.definition.criteria}
             else:
                 manifest = candidate()
                 manifest['criterion_checks'] = {c.id: ['version'] for c in budget.scope_contract.definition.criteria}

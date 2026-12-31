@@ -35,6 +35,8 @@ def test_private_runtime_policy_states_the_unprivileged_carrier_identity():
     assert result['run_as'] == {'user': 'coordinare', 'uid': 10001, 'root': False, 'home': '/tmp/home'}
     assert result['unprivileged_user_namespaces'] is True
     assert 'uid 10001' in result['installation_guidance'] and 'bubblewrap' in result['installation_guidance']
+    assert 'host kernel can disable' in result['installation_guidance']
+    assert 'namespaces are available' not in result['installation_guidance']
     assert 'group' in result['installation_guidance'] and '{cache}' in result['installation_guidance']
     assert result['guest_docker_ready_before_manifest_commands'] is True
     assert result['manifest_execution_order']==['guest_readiness','activation_environment','install_if_requested',

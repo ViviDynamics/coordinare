@@ -20,12 +20,15 @@ import uuid
 import pytest
 
 from tests.utils.egress_measurement import ConnectionObservation, compare_observations
+from tests.utils.kind_cluster import kind_context
 
+CONTEXT = kind_context()
+KUBECTL = ("kubectl", "--context", CONTEXT)
 NAMESPACE = "default"
 IMAGE = "coordinare-daemon:dev"
 
 SKIP_REASON = (
-    "no reachable Kubernetes cluster with the daemon image loaded. Create one:\n"
+    "no disposable Coordinare kind cluster selected and reachable. Create one:\n"
     "  kind create cluster --name coordinare-dev\n"
     f"  kind load docker-image {IMAGE} --name coordinare-dev"
 )
@@ -33,11 +36,11 @@ SKIP_REASON = (
 
 def _cluster_available() -> bool:
     """Never raises: a hung or unrunnable kubectl is "no cluster" (issue #229)."""
-    if shutil.which("kubectl") is None:
+    if not CONTEXT or shutil.which("kubectl") is None:
         return False
     try:
         result = subprocess.run(
-            ["kubectl", "get", "nodes"], capture_output=True, text=True, timeout=15,
+            [*KUBECTL, "get", "nodes"], capture_output=True, text=True, timeout=15,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return False
@@ -54,7 +57,7 @@ pytestmark = [
 def clients():
     from kubernetes import client, config
 
-    config.load_kube_config()
+    config.load_kube_config(context=CONTEXT)
     return client.CoreV1Api(), client.NetworkingV1Api()
 
 
@@ -102,7 +105,7 @@ def test_the_verdict_matches_what_the_cluster_actually_does(clients) -> None:
     diagnostics = []
     subprocess.run(
         [
-            "kubectl",
+            *KUBECTL,
             "-n",
             NAMESPACE,
             "delete",
@@ -114,7 +117,7 @@ def test_the_verdict_matches_what_the_cluster_actually_does(clients) -> None:
         timeout=60,
     )
     subprocess.run(
-        ["kubectl", "-n", NAMESPACE, "apply", "-f", "-"],
+        [*KUBECTL, "-n", NAMESPACE, "apply", "-f", "-"],
         input=(
             "apiVersion: networking.k8s.io/v1\n"
             "kind: NetworkPolicy\n"
@@ -146,7 +149,7 @@ def test_the_verdict_matches_what_the_cluster_actually_does(clients) -> None:
                      "command": ["/app/.venv/bin/python", "-c", script]}]}}
         manual_pods.append(name)
         result = subprocess.run(
-            ["kubectl", "-n", NAMESPACE, "run", name, "--image", IMAGE,
+            [*KUBECTL, "-n", NAMESPACE, "run", name, "--image", IMAGE,
              "--restart=Never", "--rm", "-i", "--quiet", "--labels",
              f"manual-egress-probe={run_id if restricted else 'control-' + run_id}",
              "--overrides", json.dumps(overrides)],
@@ -170,7 +173,7 @@ def test_the_verdict_matches_what_the_cluster_actually_does(clients) -> None:
     finally:
         subprocess.run(
             [
-                "kubectl",
+                *KUBECTL,
                 "-n",
                 NAMESPACE,
                 "delete",
@@ -183,7 +186,7 @@ def test_the_verdict_matches_what_the_cluster_actually_does(clients) -> None:
         )
         for leftover in manual_pods:
             subprocess.run(
-                ["kubectl", "-n", NAMESPACE, "delete", "pod", leftover, "--ignore-not-found"],
+                [*KUBECTL, "-n", NAMESPACE, "delete", "pod", leftover, "--ignore-not-found"],
                 capture_output=True,
                 timeout=60,
             )
@@ -215,7 +218,7 @@ def test_the_probe_leaves_nothing_behind(clients) -> None:
         stragglers = []
         for kind in ("pods", "networkpolicies"):
             listed = subprocess.run(
-                ["kubectl", "-n", NAMESPACE, "get", kind, "-o", "name"],
+                [*KUBECTL, "-n", NAMESPACE, "get", kind, "-o", "name"],
                 capture_output=True,
                 text=True,
                 timeout=60,
@@ -225,7 +228,7 @@ def test_the_probe_leaves_nothing_behind(clients) -> None:
                     continue
                 deleting = subprocess.run(
                     [
-                        "kubectl",
+                        *KUBECTL,
                         "-n",
                         NAMESPACE,
                         "get",

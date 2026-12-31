@@ -55,6 +55,7 @@ from coordinare.services.environment_evidence import (
     source_evidence_refs,
 )
 from coordinare.services.environment_findings import (
+    RELEASE_CATEGORIES,
     FindingValidationError,
     ReviewSubject,
     apply_evidence_review,
@@ -169,15 +170,13 @@ def _criterion_citation_errors(sources: Sequence[str], inputs: dict[str, str],
                     'while inspecting the files or correcting unsupported citations.' + packet_citation_note(sources, invalid))}]
 
 
-RELEASE_CATEGORIES = frozenset({'remote_state', 'runtime_network', 'deployment_image'})
-
-
-def released_criteria(ledger: FindingLedger | None) -> set[str]:
+def released_criteria(ledger: FindingLedger | None, *, finding_ids: Collection[str] | None = None) -> set[str]:
     """Required criteria an independent review released from the offline environment's scope: satisfiable only by
     remote service state, or verifiable only with network access every time they run."""
     if ledger is None:
         return set()
     return {identifier for record in ledger.records if record.proposal.category in RELEASE_CATEGORIES
+            and (finding_ids is None or record.id in finding_ids)
             for identifier in record.proposal.affected_ids}
 
 
@@ -422,6 +421,12 @@ RUNTIME_NETWORK_RULE = (
     'procedure that rebuilds an image (or a package) at each run is not such a step when installation can build it '
     'in advance and the offline rebuild reuses every layer or artifact from that build: it stays required, and the '
     'installs build it first. '
+    'Check conditional requests against the locked tool and actual inputs. For example, with importmap-rails '
+    '2.2.3 in Gemfile.lock, bin/importmap audit contacts the registry only for versioned packages. Inspect '
+    'config/importmap.rb for versioned URLs and version comments. With none, the audit runs offline and stays '
+    'required. An empty result gives no vulnerability coverage for unversioned pins. Judge each scanner separately. '
+    'If a CI wrapper checks online for the latest tool version, keep the documented local scan that omits that '
+    'option required and evaluate the online version check separately. '
 )
 # Maintainer decision 2026-10-27: building an application's own deployment images under the validation runtime's
 # emulation exceeded an hour on every diagnostic; agents need the development and test environment.
@@ -523,18 +528,19 @@ REVISION_INSTRUCTIONS = (
     GRANULARITY_GUIDANCE +
     'Revise source-defined obligations using a scope_revision envelope only; never repeat a complete scope. '
     'Use the exact retained scope_base_digest as base_digest. Submit at most 16 combined add/reassess operations. '
-    'add contains complete criterion proposals without IDs; reassess targets only retained unknown/not_applicable '
-    'criterion_id values and supplies a complete criterion proposal. No deletion or required criterion edits, except '
-    'that a required criterion named by a remote_state, runtime_network or deployment_image finding may be reassessed '
-    'as not_applicable. '
+    'add contains complete criterion proposals without IDs. To reassess, supply the retained criterion_id and a '
+    'complete criterion proposal once per target, even if several findings name it. You may reassess unknown and '
+    'not_applicable criteria. Never delete a criterion. Required criteria have two exceptions. '
+    'releasable_criterion_ids permits an in-place change to not_applicable for remote_state, runtime_network or '
+    'deployment_image. To retain a separate offline obligation, add it as a new required criterion. '
     'reopened_criterion_ids lists required criteria the current independent source reviewer explicitly authorized '
     'for source-conflict correction; only those IDs may also be reassessed as corrected required or not_applicable '
     'criteria. Their findings remain open until fresh independent review; all other required criteria stay frozen. '
     'current_source_conflicts contains the current typed conflict evidence and targets; use it rather than '
     'superseded finding proposals when preparing corrections. '
     'Empty arrays may defend an existing definition; respond to every open daemon finding ID. '
-    'affected_ids may reference retained current criterion IDs or be empty for new/reassessed criteria; '
-    'never invent IDs or cite replaced IDs. '
+    'Use "affected_ids":[] in finding_responses for new or reassessed criteria. The daemon computes new IDs. '
+    'Only cite unchanged criteria there. Use the old ID only as reassess[].criterion_id. '
     'Investigate outstanding concrete source references with source tools before resubmitting; '
     'do not merely restate unread areas when relevant entry points remain available. '
     'Every successful file investigation must be cited in sources of its bound finding response. '
@@ -578,7 +584,9 @@ def _messages(inspection: SourceInspection, *, review: bool, definition: ScopeDe
                 'root_directory': inspection.list_directory(), 'inventory_digest': inspection.inventory_digest,
                 'scope_base_digest': definition.digest() if definition else None,
                 'scope_definition': definition.model_dump(mode='json') if definition else None,
-                **({'reopened_criterion_ids': sorted(source_conflict_reopenings(inspection.budget, definition)),
+                **({'releasable_criterion_ids': sorted(released_criteria(ledger).intersection(
+                        c.id for c in definition.criteria if c.applicability == 'required')),
+                    'reopened_criterion_ids': sorted(source_conflict_reopenings(inspection.budget, definition)),
                     'current_source_conflicts': {identifier: conflict.model_dump(mode='json') for identifier, conflict
                         in current_source_conflicts(inspection.budget, definition).items()}}
                    if not review and definition is not None and inspection.budget is not None
@@ -730,21 +738,32 @@ def _validate_responses(responses: list[FindingResponse], *, ledger: FindingLedg
 
 
 def _reassessment_target_errors(base: ScopeDefinition, revision: ScopeRevision, *,
-                                reassessable: Collection[str] = ()) -> list[dict[str, Any]]:
+                                reassessable: Collection[str] = (), releasable: Collection[str] = ()) -> list[dict[str, Any]]:
     """Explain the authoritative merge rejection using only retained IDs and indices."""
     retained = {criterion.id: criterion for criterion in base.criteria}
     seen: set[str] = set()
     errors = []
     guidance = {
-        'unknown': 'Use a retained unknown/not_applicable criterion ID; never invent or reuse replaced IDs.',
+        'unknown': 'Use a retained ID from allowed_reassessment_ids. Never invent or reuse replaced IDs.',
         'required': 'An already-required criterion cannot be reassessed. Keep it unchanged and add a criterion for additional obligations.',
+        'release_only': 'Reassess this criterion as not_applicable or leave it unchanged. A release cannot rewrite a required obligation.',
+        'correction_only': 'A reopened source conflict must be corrected as required or not_applicable.',
         'duplicate': 'Use one complete reassessment per target criterion; repeated targets are invalid.',
     }
     for index, change in enumerate(revision.reassess):
         target = retained.get(change.criterion_id)
-        reason = ('unknown' if target is None else 'required' if target.applicability == 'required'
-                  and target.id not in reassessable
-                  else 'duplicate' if change.criterion_id in seen else None)
+        reason = None
+        if target is None:
+            reason = 'unknown'
+        elif change.criterion_id in seen:
+            reason = 'duplicate'
+        elif target.applicability == 'required':
+            if target.id not in releasable and target.id not in reassessable:
+                reason = 'required'
+            elif change.criterion.applicability == 'required' and target.id not in reassessable:
+                reason = 'release_only'
+            elif change.criterion.applicability == 'unknown' and target.id not in releasable:
+                reason = 'correction_only'
         seen.add(change.criterion_id)
         if reason is not None:
             errors.append({'code': 'scope_revision_target',
@@ -752,7 +771,7 @@ def _reassessment_target_errors(base: ScopeDefinition, revision: ScopeRevision, 
                 'guidance': guidance[reason]+' Preserve valid add/reassess operations while correcting every invalid target.'})
     if errors:
         errors[0]['allowed_reassessment_ids'] = sorted(c.id for c in base.criteria
-                                                     if c.applicability != 'required' or c.id in reassessable)
+                                                     if c.applicability != 'required' or c.id in reassessable or c.id in releasable)
     return errors
 
 
@@ -780,7 +799,8 @@ def _validate_revision(data: dict[str, Any], *, author: SourceInspection, commit
                                           releasable=released_criteria(ledger), reassessable=reopenings)
     except PydanticCustomError as exc:
         if exc.type == 'scope_revision_target':
-            errors = _reassessment_target_errors(base, envelope.scope_revision, reassessable=reopenings)
+            errors = _reassessment_target_errors(base, envelope.scope_revision, reassessable=reopenings,
+                                                 releasable=released_criteria(ledger))
             if errors:
                 raise _ResponseReferenceError(errors) from None
         raise

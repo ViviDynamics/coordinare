@@ -44,13 +44,27 @@ from coordinare.services.environment_shard_construction import (
 from tests.unit.test_353_sharded_executable import make_criterion
 
 
-def _arguments(tmpdir: Path | None) -> list[str]:
+def _arguments(tmpdir: Path | None, *, install: bool = False) -> list[str]:
     resources = SimpleNamespace(memory_mib=4096, cpus=2)
     spec = SimpleNamespace(policy=SimpleNamespace(control_port=2222, resources=resources), endpoints=[])
     bundle = SimpleNamespace(emulator='/usr/bin/qemu-system-aarch64', firmware='/fw.fd', guest_platform='linux/aarch64')
     paths = {name: Path('/' + name) for name in ('disk', 'seed', 'repo', 'cache', 'scratch', 'control')}
-    return qemu_arguments(spec, bundle, install=False, carrier_platform='linux/aarch64', kvm_usable=False,
+    return qemu_arguments(spec, bundle, install=install, carrier_platform='linux/aarch64', kvm_usable=False,
                           tmpdir=tmpdir, **paths)
+
+
+@pytest.mark.parametrize('install', [True, False], ids=['installer', 'consumer'])
+def test_guest_service_can_own_its_data_without_changing_carrier_ownership(install):
+    # A database entrypoint chowns its bind-mounted data directory to its own service user.
+    args = _arguments(Path('/tmpdir'), install=install)
+    shares = {item for item in args if 'mount_tag=' in item}
+    assert shares == {
+        'local,path=/scratch,mount_tag=scratch,security_model=mapped-xattr',
+        'local,path=/repo,mount_tag=repo,security_model=none',
+        'local,path=/tmpdir,mount_tag=tmpdir,security_model=none',
+        'local,path=/cache,mount_tag=cache,security_model=none' + ('' if install else ',readonly=on'),
+        'local,path=/control,mount_tag=control,security_model=none,readonly=on',
+    }
 
 
 def test_the_commands_tmpdir_is_shared_into_the_guest_at_its_own_path():
@@ -168,3 +182,31 @@ def test_an_orphan_killed_mid_command_is_reaped_and_the_exit_code_kept(tmp_path)
     assert result.exit_code == 3
     assert 'GONE' in (result.output or '') and 'ALIVE' not in (result.output or '')
     assert "def reap_exited():" in runner._LINUX_SUPERVISOR
+
+
+def test_global_review_can_only_request_release_through_mapped_checks():
+    groups = [CheckGroup('c00-', (make_criterion(1),)), CheckGroup('c01-', (make_criterion(2),))]
+    inspection = SimpleNamespace(inputs={'a.md': 'a' * 64})
+
+    def review(*affected, owner=GLOBAL_OWNER, category='runtime_network'):
+        known = ReviewIds(obligations={'c00-audit', 'c01-scan', 'c00-other', 'install-uv'}, owner=owner,
+                          groups=groups, release_checks=frozenset({'c00-audit', 'c01-scan'}))
+        reply = _part_review(*affected)
+        reply['assessment']['findings'][0].update(category=category, issue='c00-audit fetches advisories')
+        return validate_review_part(reply, inspection=inspection, owned=[], capacity=4, known=known)
+
+    for invalid in ((), ('install-uv',), ('c00-other',)):
+        with pytest.raises(_ResponseReferenceError) as caught:
+            review(*invalid)
+        error = caught.value.errors[0]
+        assert error['location'] == ['assessment', 'findings', '0', 'affected_ids']
+        assert 'criterion_checks' in error['guidance']
+    proposal, _ = review('c00-audit')
+    assert proposal.findings[0].affected_ids == ['c00-audit']
+    review('c00-audit', owner='c00-')
+    with pytest.raises(_ResponseReferenceError):
+        review('c00-audit', owner='c01-')
+    with pytest.raises(_ResponseReferenceError):
+        review('c00-audit', category='execution_definition')
+    with pytest.raises(_ResponseReferenceError):
+        review('c00-audit', 'c00-other')

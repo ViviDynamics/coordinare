@@ -1,6 +1,6 @@
 """Spec 147 / issue #201 — the chart installed into a real cluster.
 
-**Skipped, not failed, when no cluster is reachable**, and the skip names the
+Runs only on the disposable development or CI kind cluster. The skip names the
 commands that would make it run. A silently-skipped integration test is how
 "coordinare installs on Kubernetes" stays green while quietly becoming untrue.
 
@@ -28,13 +28,16 @@ import subprocess
 
 import pytest
 
+from tests.utils.kind_cluster import kind_context
+
+CONTEXT = kind_context()
 NAMESPACE = "coordinare-helm-test"
 RELEASE = "smoke"
 CHART = "deploy/helm/coordinare"
 IMAGE = "coordinare-daemon:dev"
 
 SKIP_REASON = (
-    "no reachable Kubernetes cluster with the daemon image loaded. Create one:\n"
+    "no disposable Coordinare kind cluster selected and reachable. Create one:\n"
     "  kind create cluster --name coordinare-dev\n"
     f"  docker build -t {IMAGE} -f Dockerfile.daemon .\n"
     f"  kind load docker-image {IMAGE} --name coordinare-dev"
@@ -42,6 +45,10 @@ SKIP_REASON = (
 
 
 def _run(*args: str, check: bool = True, timeout: int = 120) -> subprocess.CompletedProcess:
+    if args[0] in {"helm", "kubectl"}:
+        assert CONTEXT is not None
+        flag = "--kube-context" if args[0] == "helm" else "--context"
+        args = (args[0], flag, CONTEXT, *args[1:])
     result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
     if check and result.returncode != 0:
         raise AssertionError(f"{' '.join(args)} failed:\n{result.stderr}")
@@ -65,7 +72,7 @@ def _cluster_available() -> bool:
     be executed, is "no cluster". An escaped ``TimeoutExpired`` here aborted the
     whole Tests job during collection (issue #229).
     """
-    if not shutil.which("helm") or not shutil.which("kubectl"):
+    if not CONTEXT or not shutil.which("helm") or not shutil.which("kubectl"):
         return False
     try:
         return _run("kubectl", "get", "nodes", check=False, timeout=15).returncode == 0

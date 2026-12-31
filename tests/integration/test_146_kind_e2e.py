@@ -1,7 +1,7 @@
 """Spec 146 / issue #200 — the Kubernetes runtime against a real cluster.
 
-**Skipped, not failed, when no cluster is reachable.** A developer without one
-should get a green suite and a message telling them what to run.
+Runs only on the disposable development or CI kind cluster. It creates
+Pods and applies RBAC in the default namespace.
 
 The skip must stay *visible*, which is why the reason names the exact command.
 A silently-skipped integration test is how "it works on Kubernetes" remains green
@@ -21,10 +21,13 @@ import uuid
 
 import pytest
 
+from tests.utils.kind_cluster import kind_context
+
+CONTEXT = kind_context()
 NAMESPACE = "default"
 TEST_IMAGE = "coordinare-performer:base"
 SKIP_REASON = (
-    "no reachable Kubernetes cluster with the performer image loaded. Create one:\n"
+    "no disposable Coordinare kind cluster selected and reachable. Create one:\n"
     "  kind create cluster --name coordinare-dev\n"
     f"  kind load docker-image {TEST_IMAGE} --name coordinare-dev"
 )
@@ -41,12 +44,14 @@ def _cluster_available() -> bool:
     nothing. A silent skip is a worse failure mode than a confusing error, and
     ``classify_pod_failure`` already names an image-pull reason clearly.
     """
+    if CONTEXT is None:
+        return False
     try:
         from kubernetes import client, config
     except ImportError:
         return False
     try:
-        config.load_kube_config()
+        config.load_kube_config(context=CONTEXT)
         client.CoreV1Api().list_namespaced_pod(namespace=NAMESPACE, limit=1, _request_timeout=5)
     except Exception:
         return False
@@ -84,7 +89,7 @@ def _port_forward(pod_name: str, remote_port: int):
         # then connect to a *foreign* listener and poll it until the readiness
         # deadline, reporting a broken performer when the performer was fine.
         return subprocess.Popen(
-            ["kubectl", "port-forward", f"pod/{pod_name}", f":{remote_port}", "-n", NAMESPACE],
+            ["kubectl", "--context", CONTEXT, "port-forward", f"pod/{pod_name}", f":{remote_port}", "-n", NAMESPACE],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -155,9 +160,11 @@ def _port_forward(pod_name: str, remote_port: int):
 
 @pytest.fixture
 def runtime():
+    from kubernetes import client
+
     from coordinare.services.kubernetes_runtime import KubernetesRuntime
 
-    return KubernetesRuntime(namespace=NAMESPACE, owner=f"e2e-owner-{uuid.uuid4().hex[:8]}")
+    return KubernetesRuntime(namespace=NAMESPACE, owner=f"e2e-owner-{uuid.uuid4().hex[:8]}", core_v1=client.CoreV1Api())
 
 
 @pytest.fixture
@@ -344,7 +351,7 @@ def _rbac_applied() -> None:
     import subprocess
 
     result = subprocess.run(
-        ["kubectl", "apply", "-n", NAMESPACE, "-f", "deploy/kubernetes/rbac.yaml"],
+        ["kubectl", "--context", CONTEXT, "apply", "-n", NAMESPACE, "-f", "deploy/kubernetes/rbac.yaml"],
         capture_output=True,
         text=True,
         timeout=60,

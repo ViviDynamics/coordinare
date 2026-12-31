@@ -154,6 +154,14 @@ LOCAL_CREDENTIAL_GUIDANCE = {
 }
 # Phase rules a dependency edge broke; each names the command and the ids it may not depend on.
 GRAPH_GUIDANCE = {
+    'ruby_shell_quote': ('Shell quoting changed the Ruby program. In a single-quoted shell argument doubled '
+                         'apostrophes disappear. Pass ruby -e and the program as separate argv elements and bind '
+                         'SQL values with exec_params.'),
+    'compose_down_force': ('Docker Compose down has no -f force switch. Put -f FILE before down. Use down -v '
+                           '--remove-orphans for the same project and check the cleanup status on every exit.'),
+    'unreachable_timeout_status': ('Under set -e a timed-out process exits the script before rc=$?. Run timeout '
+                                   'in an if condition and capture its status in else. Verify readiness first and '
+                                   'propagate unexpected exits.'),
     'clean_dependency_install_only': ('Checks and service commands run in a clean consumer without install steps; remove '
                                       'the install ids from depends_on and rely on activation instead. When command_ids '
                                       'lists several commands, correct every one of them in this reply.'),
@@ -384,7 +392,9 @@ def _credential_detail(error: Mapping[str, Any], location: Sequence[Any]) -> dic
     if not isinstance(variable, str) or not ENV_NAME.fullmatch(variable):
         return {"guidance": CREDENTIAL_GUIDANCE}
     named = (f"{variable} must be exactly ${{{variable}}}, never another variable's reference: name the credential "
-             f"itself {variable} (in local_credentials for a service this manifest starts). ")
+             f"itself {variable} (in local_credentials for a service this manifest starts). "
+             f"This env entry only looks up {variable}. For a disposable test value needed only inside the "
+             "command, omit the entry and generate the value in that shell. ")
     if "activation" in location:
         named += (f"Activation cannot carry a credential: remove {variable} from activation.env and set "
                   f"{variable}: ${{{variable}}} in the env of each command that needs it. ")

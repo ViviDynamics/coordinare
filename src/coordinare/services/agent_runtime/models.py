@@ -73,6 +73,7 @@ class AgentRequest:
     tool_state: AgentToolState | None = None
     prerequisites: frozenset[str] = frozenset()
     request_stage: RequestStage | None = None
+    schema_refusal: Callable[[object], None] | None = None
 
 
 @dataclass(frozen=True)

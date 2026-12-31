@@ -135,6 +135,12 @@ class EvidenceStore:
         return frozenset(self._delivered)
 
     @property
+    def complete_sources(self) -> set[str]:
+        """Files whose complete contents reached this session, including on-demand reads."""
+        incomplete = {page.source for page in self._pages if page.id not in self._delivered}
+        return {source.key for source in self._sources if source.key not in incomplete}
+
+    @property
     def remaining_required(self) -> int:
         return len(self._required - self._delivered)
 

@@ -678,8 +678,8 @@ def dependency_digest(manifest: EnvironmentManifest, identifiers: Iterable[str])
 def standing_view(shared: Mapping[str, Any]) -> dict[str, Any]:
     """The review context a part's standing depends on: no probe history, execution history or cache path.
 
-    Install command text is shown to every part reviewer but is the global part's to judge: as before it was shown,
-    only install ids bear on a group part's standing, so an install repair re-reviews the global part alone.
+    Reviewers see all install commands. Keep only their ids here so unrelated edits do not invalidate
+    every group. Commands cited in an answer and their prerequisites are checked separately before reuse.
     """
     view = {key: value for key, value in shared.items() if key not in STANDING_EXCLUDED}
     if isinstance(global_part := view.get("global_part"), dict):

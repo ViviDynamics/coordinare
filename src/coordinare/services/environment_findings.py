@@ -23,20 +23,23 @@ if TYPE_CHECKING:
     from coordinare_service_inference.environment.models import (
         CoverageAssessmentProposal,
         EnvironmentManifest,
+        EnvironmentManifestProposal,
     )
 
 
 MAX_FINDINGS = 128
 CURRENT_REVIEW_VERSION = 2
+RELEASE_CATEGORIES = frozenset({'remote_state', 'runtime_network', 'deployment_image'})
 
 
 class FindingValidationError(EnvironmentDiscoveryError):
     """Trusted diagnostic for correcting finding structure, never model prose."""
 
     def __init__(self, message: str, *, code: str, location: tuple[str, ...], global_owned: bool = False,
-                 ids: Iterable[str] = ()) -> None:
+                 ids: Iterable[str] = (), rule: str | None = None) -> None:
         super().__init__(message, code=code, global_owned=global_owned, ids=ids)
         self.location = location
+        self.rule = rule
 
 
 # Maintainer ruling 2026-10-31: an indeterminate judgment must say what blocks it. Dettmore e2e-36's c01 reviewer returned
@@ -47,11 +50,12 @@ BARE_INDETERMINATE = ('An indeterminate verdict must name what prevents judgment
 
 
 def refuse_finding(message: str, *, code: str = 'review_findings_invalid',
-                   location: tuple[str, ...] = ()) -> NoReturn:
-    raise FindingValidationError(message, code=code, location=location) from None
+                   location: tuple[str, ...] = (), rule: str | None = None) -> NoReturn:
+    raise FindingValidationError(message, code=code, location=location, rule=rule) from None
 
 
-def _ids(manifest: EnvironmentManifest) -> set[str]:
+def manifest_obligation_ids(manifest: EnvironmentManifest | EnvironmentManifestProposal) -> set[str]:
+    """Use the same record IDs for a review packet and for admission of its findings."""
     ids = {item.id for group in ('requirements', 'checks', 'install', 'services') for item in getattr(manifest, group)}
     for service in manifest.services:
         ids.update(command.id for command in (service.init, service.start, service.health, service.stop) if command is not None)
@@ -66,8 +70,8 @@ def _named(values: list[str]) -> str:
     return ', '.join(value if _SAFE_NAME.fullmatch(value) else '(unnamed)' for value in values[:8])
 
 
-def _response_problem(response: FindingResponse, inspected: Mapping[str, str], known: set[str]) -> str:
-    unread = [path for path in response.sources if path not in inspected]
+def _response_problem(response: FindingResponse, inspected: Mapping[str, str] | None, known: set[str]) -> str:
+    unread = [path for path in response.sources if inspected is not None and path not in inspected]
     unknown = [identifier for identifier in response.affected_ids if identifier not in known]
     parts = [*([f'unread sources {_named(unread)}'] if unread else []),
              *([f'affected_ids that are not manifest record ids {_named(unknown)}'] if unknown else [])]
@@ -83,11 +87,6 @@ UNKNOWN_OBLIGATION_GUIDANCE = ('affected_ids must name manifest obligations (req
                                'criterion, or leave affected_ids empty.')
 
 
-def manifest_obligation_ids(manifest: EnvironmentManifest) -> set[str]:
-    """The ids an executable finding may name."""
-    return _ids(manifest)
-
-
 def validate_finding_response_ids(responses: list[FindingResponse], ledger: FindingLedger) -> None:
     """One response to every open finding, none twice, and none to a finding the ledger does not hold."""
     ids = [response.finding_id for response in responses]
@@ -99,7 +98,12 @@ def validate_finding_response_ids(responses: list[FindingResponse], ledger: Find
 def validate_finding_responses(responses: list[FindingResponse], *, ledger: FindingLedger,
                                inspected: Mapping[str, str], manifest: EnvironmentManifest) -> None:
     validate_finding_response_ids(responses, ledger)
-    known = _ids(manifest)
+    validate_finding_response_references(responses, known=manifest_obligation_ids(manifest), inspected=inspected)
+
+
+def validate_finding_response_references(responses: list[FindingResponse], *, known: set[str],
+                                          inspected: Mapping[str, str] | None) -> None:
+    """Check record references together. Only the merge has every check author's inspected sources."""
     problems = [_response_problem(response, inspected, known) for response in responses]
     if any(problems):
         # Named, since Dettmore e2e-37's global author was told only that its responses were invalid: one listed
@@ -111,10 +115,15 @@ def validate_finding_responses(responses: list[FindingResponse], *, ledger: Find
         flagged = [response for response, problem in zip(responses, problems, strict=True) if problem]
         ids = [response.finding_id for response in flagged] + [
             identifier for response in flagged for identifier in response.affected_ids if identifier not in known]
+        partial = inspected is None
+        first = next(index for index, problem in enumerate(problems) if problem)
         raise FindingValidationError(
             'finding responses must address every open objection with read evidence; correct: ' + named
-            + '. affected_ids name requirement, check, install or service command ids only (activation, env and paths '
-            'are not ids); sources name only files you read.', code='review_findings_invalid', location=(),
+            + '. Keep requirement, install, check, service and service command IDs in affected_ids. '
+            'Describe activation, paths, variable and credential names in rationale. Use [] if no record applies. '
+            'Cite only files you read in sources.', code='review_findings_invalid',
+            location=('finding_responses', str(first), 'affected_ids') if partial else (),
+            rule='global_response_targets' if partial else None,
             global_owned=True, ids=[identifier for identifier in ids if _SAFE_NAME.fullmatch(identifier)]) from None
 
 
@@ -148,16 +157,37 @@ def duplicate_finding_errors(proposal: CoverageAssessmentProposal,
     return errors
 
 
+def release_check_ids(manifest: EnvironmentManifest) -> frozenset[str]:
+    """A validated scope mapping contains exactly the required criteria and their required, unscoped checks."""
+    return frozenset(check for checks in manifest.criterion_checks.values() for check in checks)
+
+
+def release_target_errors(proposal: CoverageAssessmentProposal, checks: frozenset[str] | None) -> list[dict[str, Any]]:
+    """Executable release requests must reach independent scope review through a structured check ID."""
+    if checks is None:
+        return []
+    return [{'code': 'review_findings_invalid', 'location': ['assessment', 'findings', str(index), 'affected_ids'],
+             'guidance': 'For a release request, put the affected check ID from criterion_checks in affected_ids. '
+                         'A criterion ID or a name in the issue text cannot route the request. For an uncovered '
+                         'obligation, report the coverage gap instead.'}
+            for index, finding in enumerate(proposal.findings)
+            if finding.category in RELEASE_CATEGORIES and checks.isdisjoint(finding.affected_ids)]
+
+
 def apply_finding_review(ledger: FindingLedger, *, manifest: EnvironmentManifest,
                          proposal: CoverageAssessmentProposal, reviewer_inputs: Mapping[str, str]) -> FindingLedger:
+    if manifest.scope_contract and (errors := release_target_errors(proposal, release_check_ids(manifest))):
+        refuse_finding(errors[0]['guidance'], location=tuple(errors[0]['location']), rule='missing_release_check')
     if duplicates := duplicate_finding_errors(proposal, ledger.records):
         named = '; '.join(error['guidance'].removesuffix(DUPLICATE_RETAINED_GUIDANCE).strip() for error in duplicates)
-        refuse_finding(f'{named} {DUPLICATE_RETAINED_GUIDANCE}', location=tuple(duplicates[0]['location']))
-    result = apply_evidence_review(ledger, subject=ReviewSubject(manifest.source_commit, manifest.digest(), _ids(manifest)),
+        refuse_finding(f'{named} {DUPLICATE_RETAINED_GUIDANCE}', location=tuple(duplicates[0]['location']),
+                       rule='duplicate_retained_finding')
+    subject = ReviewSubject(manifest.source_commit, manifest.digest(), manifest_obligation_ids(manifest))
+    result = apply_evidence_review(ledger, subject=subject,
         proposal=proposal, reviewer_inputs=reviewer_inputs)
     # Executable review only: a source review's indeterminate on unknown applicability still holds as designed.
     if proposal.verdict == 'indeterminate' and not result.open_ids():
-        refuse_finding(BARE_INDETERMINATE, location=('verdict',))
+        refuse_finding(BARE_INDETERMINATE, location=('verdict',), rule='indeterminate_without_finding')
     return result
 
 
@@ -177,10 +207,10 @@ def _check_duplicate_decisions(ledger: FindingLedger, proposal: CoverageAssessme
         location = ('decisions', str(index))
         if decision.status != 'resolved':
             refuse_finding('A duplicate entry must use status resolved; its original finding remains independently blocking.',
-                location=(*location, 'status'))
+                location=(*location, 'status'), rule='duplicate_must_be_resolved')
         if target not in retained or target == decision.finding_id:
             refuse_finding('duplicate_of must name another retained finding ID, never itself or a new finding.',
-                location=(*location, 'duplicate_of'))
+                location=(*location, 'duplicate_of'), rule='invalid_duplicate_target')
 
 
 ALSO_REPORTED = '\n\nAlso reported: '
@@ -245,7 +275,8 @@ def apply_evidence_review(ledger: FindingLedger, *, subject: ReviewSubject, prop
                            location=(*location, 'sources'))
         if unknown := [identifier for identifier in finding.affected_ids if identifier not in obligation_ids]:
             refuse_finding(f'finding {index} names {_named(unknown)} in affected_ids, which are not manifest '
-                           'obligations. ' + UNKNOWN_OBLIGATION_GUIDANCE, location=(*location, 'affected_ids'))
+                           'obligations. ' + UNKNOWN_OBLIGATION_GUIDANCE, location=(*location, 'affected_ids'),
+                           rule='unknown_manifest_id')
     for decision in proposal.decisions:
         if not set(decision.sources) <= reviewer_inputs.keys():
             refuse_finding('decision cites unread evidence', code='review_citations_invalid')
@@ -266,15 +297,17 @@ def apply_evidence_review(ledger: FindingLedger, *, subject: ReviewSubject, prop
         # decisions remain correctable within the existing schema allowance.
         if len(records) > MAX_FINDINGS or any(error.get('type') == 'finding_ledger_limit' for error in exc.errors()):
             refuse_finding('finding ledger limit exceeded', code='review_findings_limit')
-        refuse_finding('finding adjudication is incomplete or invalid', code='review_findings_invalid')
+        refuse_finding('finding adjudication is incomplete or invalid', location=('assessment', 'decisions'),
+                       rule='invalid_finding_decisions')
     if (proposal.verdict == 'accept' and result.open_ids()) or (proposal.verdict == 'revise' and not result.open_ids()):
-        refuse_finding('verdict contradicts explicit finding decisions', code='review_findings_invalid')
+        refuse_finding('verdict contradicts explicit finding decisions', location=('assessment', 'verdict'),
+                       rule='verdict_conflicts_with_findings')
     categories = {record.id: record.proposal.category for record in result.records}
     if proposal.capability_unavailable and (proposal.verdict == 'accept'
             or not any(categories[fid] == 'capability' for fid in result.open_ids())):
         refuse_finding('capability_unavailable requires an open cited capability finding; '
                        'set it false when capability impossibility is not established, preserving all blocking findings',
-                       location=('assessment', 'capability_unavailable'))
+                       location=('assessment', 'capability_unavailable'), rule='missing_open_capability_finding')
     return result
 
 
