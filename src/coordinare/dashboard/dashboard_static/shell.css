@@ -300,6 +300,9 @@ html[data-navigation-collapsed="true"] .nav-badge { position: absolute; top: 2px
 .ap-tile-meta .view-run-link { margin: 0 0 0 8px; }
 .ap-tile-phase { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--color-text-muted); border: none; background: none; padding: 0; border-radius: 0; }
 #swimlane-section .swimlane-col { min-height: 0; }
+/* A column name stays on one line. In a four-column board "In Progress" and its count wrapped in Firefox, which made
+   that column, and so the whole board, a line taller and pushed it past the desktop fold. */
+#swimlane-section .swimlane-col-header { white-space: nowrap; overflow: hidden; gap: 4px; padding-inline: 6px; }
 #swimlane-section .swimlane-col-body { max-height: 140px; overflow-y: auto; }
 .ap-tiles { grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); }
 .ap-tile { padding: 10px; }
