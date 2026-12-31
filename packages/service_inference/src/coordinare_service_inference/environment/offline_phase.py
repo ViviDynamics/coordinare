@@ -80,6 +80,22 @@ def _socket_name(host: str, port: int) -> str:
     return f"{host.replace(':', '_')}-{port}.sock"
 
 
+# A Unix socket address holds 108 bytes on Linux, its terminator included.
+SOCKET_PATH_BYTES = 107
+
+
+def _relay_directory(parent: str | None, ports: Iterable[tuple[str, int]]) -> Path:
+    """A private directory for the relay sockets: under ``parent`` where their paths fit a socket address, and under
+    /tmp where they do not. The sockets are reached only by this process and its child, so any directory serves; a
+    long ``parent`` made bind fail with "AF_UNIX path too long" and took the whole phase down with it."""
+    directory = Path(tempfile.mkdtemp(prefix="coordinare-offline-", dir=parent))
+    fits = all(len(os.fsencode(directory / _socket_name(host, port))) <= SOCKET_PATH_BYTES for host, port in ports)
+    if fits or parent is None or not os.path.isdir("/tmp"):
+        return directory
+    directory.rmdir()
+    return Path(tempfile.mkdtemp(prefix="coordinare-offline-", dir="/tmp"))
+
+
 async def _pump(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
     try:
         while data := await reader.read(65536):
@@ -275,12 +291,12 @@ async def run_offline(
 
     ``results`` receives each result as the child reports it, so a cancelled phase keeps what finished.
     """
-    directory = Path(tempfile.mkdtemp(prefix="coordinare-offline-", dir=temporary_parent))
+    ports = listening_ports()
+    directory = _relay_directory(temporary_parent, ports)
     relays: _Relays | None = None
     process = None
     try:
         directory.chmod(0o700)
-        ports = listening_ports()
         relays = await _outer_relays(ports, directory)
         request = {
             "manifest": manifest.canonical_json(), "roots": roots, "env": env, "digest": digest,

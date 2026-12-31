@@ -161,6 +161,12 @@ jobs:
           uv pip install -e ".[dev]"
           uv pip install -e "agent/performer[dev]"
 
+      - name: Allow unprivileged user namespaces
+        # The hosted Ubuntu image has AppArmor refuse them. The environment runner gives each command a read-only
+        # view of the cache and runs installer checks without network through one, as it does in production; refused,
+        # the runner falls back to a writable cache and those tests cannot hold.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Run pytest
         # The list is captured first: inside a command argument a failed
         # $(...) would leave pytest with no paths, and it would run everything.
@@ -382,6 +388,12 @@ jobs:
           uv venv
           uv pip install -e ".[dev]"
           uv pip install -e "agent/performer[dev]"
+
+      - name: Allow unprivileged user namespaces
+        # The hosted Ubuntu image has AppArmor refuse them. The environment runner gives each command a read-only
+        # view of the cache and runs installer checks without network through one, as it does in production; refused,
+        # the runner falls back to a writable cache and those tests cannot hold.
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Run coverage shard
         env:

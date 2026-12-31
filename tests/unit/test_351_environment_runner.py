@@ -446,7 +446,8 @@ async def test_linux_supervisor_reaps_setsid_descendants(tmp_path, timeout, clos
         'start_new_session=True'
         + (',stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL' if closed_streams else '')
         + ');'
-        'pathlib.Path("escaped").write_text(str(p.pid));'
+        # An absolute path: each check runs in its own copy of {repo}, removed when it ends.
+        f'pathlib.Path({str(tmp_path / "escaped")!r}).write_text(str(p.pid));'
         + ('time.sleep(30)' if timeout else 'time.sleep(0)')
     )
     manifest = contract([{'id': 'baseline', 'argv': [sys.executable, '-c', code],
@@ -490,10 +491,11 @@ async def test_linux_service_start_records_supervised_completion(tmp_path, exit_
     )
     check = 'pass'
     if isinstance(exit_code, int):
+        # Absolute paths: the service runs in {repo}, and each check in its own copy of it.
         check = (
             'import os,pathlib,time\n'
-            'pid=int(pathlib.Path("service_pid").read_text())\n'
-            'pathlib.Path("finish").touch()\n'
+            f'pid=int(pathlib.Path({str(tmp_path / "service_pid")!r}).read_text())\n'
+            f'pathlib.Path({str(tmp_path / "finish")!r}).touch()\n'
             'while True:\n'
             '    try: os.kill(pid,0)\n'
             '    except ProcessLookupError: break\n'

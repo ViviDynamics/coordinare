@@ -80,6 +80,29 @@ async def test_a_child_that_cannot_isolate_leaves_the_phase_to_run_as_before(tmp
     assert [path.name for path in tmp_path.iterdir()] == ["python"]
 
 
+def test_relay_sockets_move_to_a_short_directory_when_the_shared_one_is_too_long(tmp_path):
+    # A bind under a long temporary parent failed with "AF_UNIX path too long" and ended the phase.
+    ports = [("127.0.0.1", 65535)]
+    long_parent = tmp_path / ("p" * 90)
+    long_parent.mkdir()
+    directory = offline_phase._relay_directory(str(long_parent), ports)
+    try:
+        assert long_parent not in directory.parents and list(long_parent.iterdir()) == []
+        path = str(directory / offline_phase._socket_name(*ports[0]))
+        assert len(os.fsencode(path)) <= offline_phase.SOCKET_PATH_BYTES
+        with socket.socket(socket.AF_UNIX) as server:
+            server.bind(path)
+    finally:
+        __import__("shutil").rmtree(directory)
+    short = offline_phase._relay_directory(None, ports)
+    kept = offline_phase._relay_directory(str(tmp_path), [])
+    try:
+        assert kept.parent == tmp_path
+    finally:
+        short.rmdir()
+        kept.rmdir()
+
+
 def test_the_guidance_says_checks_run_without_network():
     from coordinare.services import environment_capabilities
 
