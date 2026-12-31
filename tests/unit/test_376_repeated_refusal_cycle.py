@@ -23,8 +23,11 @@ from coordinare.services.agent_runtime.nare_runtime import NareRuntime
 from coordinare.services.environment_attempt import AttemptBudget
 from tests.unit.test_376_agent_runtime import ScriptedTransport, request
 
-# The full reply with a closing brace missing, and the cut-down reply admission refuses, as in 012p.
-FULL = '{"accepted": true, "reason": {"install": ["install-gh"]'
+# A full reply nare refuses as incomplete, and the cut-down reply admission refuses, as in 012p. 012p's own full reply
+# only lacked a closing brace, which nare has settled itself since 2026.12.24 (nare issue 428), so this one stops at a
+# dangling comma.
+FULL = '{"accepted": true, "reason": {"install": ["install-gh"],'
+MISSING_CLOSER = '{"accepted": true, "reason": {"install": ["install-gh"]'
 CUT = '{"accepted": true}'
 OBLIGATION = json.dumps({'code': 'obligation_removed', 'location': [], 'ids': ['install-gh', 'install-node-deps']})
 CREDENTIAL = json.dumps({'code': 'local_credential_unused', 'location': [], 'unavailable': ['POSTGRES_PASSWORD']})
@@ -99,7 +102,7 @@ async def test_a_domain_refusal_cycle_names_its_codes_and_ids() -> None:
 async def test_replies_that_keep_changing_never_stop_early() -> None:
     budget = _budget()
     budget.max_calls = 8
-    transport = Alternating(*(f'{{"accepted": true, "n": {n}' for n in range(8)))
+    transport = Alternating(*(f'{{"accepted": true, "n": {n},' for n in range(8)))
     await _run(transport, _refuse_cut, budget)
     assert len(transport.requests) == 8 and not budget.repeated_refusals
 
@@ -111,3 +114,16 @@ async def test_the_consecutive_rule_still_stops_first() -> None:
     await _run(transport, _refuse_cut, budget)
     [stop] = budget.repeated_refusals
     assert 'cycle' not in stop and len(transport.requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_reply_missing_only_its_final_closers_needs_no_correction() -> None:
+    """Effort test 051: closing-brace miscounts were the largest group of refused GLM answers. Nare 2026.12.24 reads them."""
+    async def accept(answer: Any) -> list[AdmissionIssue]:
+        assert answer == {'accepted': True, 'reason': {'install': ['install-gh']}}
+        return []
+
+    budget = _budget()
+    transport = Alternating(MISSING_CLOSER)
+    result = await _run(transport, accept, budget)
+    assert result.status == 'accepted' and len(transport.requests) == 1 and budget.reviewer_schema_repairs == 0
