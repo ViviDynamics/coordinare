@@ -103,6 +103,29 @@ del key
 VOLUMES = STATE/'376-volumes'
 
 
+def require_docker_reads(mount: Path) -> None:
+    """Docker must see what the host wrote on the new volume, before a run depends on it.
+
+    Dettmore resume-056f and 056g: Docker Desktop keeps file-sharing entries for a volume by its device number after
+    the volume is detached, and macOS gives the next attached image the lowest free number. Containers then saw the new
+    run volume's folders as empty, and the installer ended in two seconds with "execution source pinned Git object
+    unavailable". Restarting Docker Desktop clears it; so does leaving the earlier volume attached."""
+    token = os.urandom(16).hex()
+    nested = mount/'docker-read-probe'/'nested'
+    nested.mkdir(parents=True)
+    (nested/'token').write_text(token)
+    seen = subprocess.run(['docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--read-only', '--cap-drop',
+        'ALL', '--security-opt', 'no-new-privileges', '-v', f'{mount}:/volume:ro', '--entrypoint', 'python', args.base,
+        '-c', 'print(open("/volume/docker-read-probe/nested/token").read(), end="")'], capture_output=True, text=True,
+        check=False, timeout=120)
+    (nested/'token').unlink()
+    nested.rmdir()
+    nested.parent.rmdir()
+    require(seen.returncode == 0 and seen.stdout == token,
+            'Docker cannot read the new run volume (a stale file-sharing entry for its device number): restart Docker '
+            'Desktop, or attach a placeholder image first so this run gets another device number')
+
+
 def case_sensitive_output(label: str) -> Path:
     if sys.platform != 'darwin':
         return OUTPUT
@@ -117,6 +140,7 @@ def case_sensitive_output(label: str) -> Path:
     probe.write_text('')
     require(not (mount/'CASE-PROBE').exists(), 'run volume is not case-sensitive')
     probe.unlink()
+    require_docker_reads(mount)
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT.symlink_to(mount/label)
     return mount/label

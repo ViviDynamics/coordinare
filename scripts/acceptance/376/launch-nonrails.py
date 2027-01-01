@@ -86,6 +86,9 @@ parser.add_argument('--native-provider', choices=['openai', 'anthropic'], defaul
 # Maintainer ruling 2026-11-28 (nare-native-048): medium effort outlasted the transport's 600 s read timeout.
 parser.add_argument('--request-timeout', type=float, default=None,
                     help="per-request model read timeout in seconds (default: the transport's 600; at most 3600)")
+parser.add_argument('--stream-requests', action='store_true',
+                    help='read each native reply as a stream (openai route only), so --request-timeout bounds each '
+                         'wait for bytes instead of the whole reply')
 parser.add_argument('--resume-seconds', type=int, default=None,
                     help='attempt seconds for a resumed run (default one hour debug or three reviewed, plus one per '
                          'raised repair; at most 8 h)')
@@ -142,6 +145,8 @@ if args.reuse_authored_scope_from is not None:
 if args.reuse_scope_from is not None:
     require((args.reuse_scope_from/args.repo/'environment-attempt.json').is_file(), 'scope source journal missing')
 require(args.request_timeout is None or 60 <= args.request_timeout <= 3600, '--request-timeout must be 60 to 3600')
+require(not (args.stream_requests and args.native_provider == 'anthropic'),
+        '--stream-requests is for the openai native provider')
 if ANTHROPIC:
     require(args.model.startswith('claude-'), '--native-provider anthropic needs a Claude --model, e.g. claude-sonnet-5-5')
     require(args.effort is None, '--effort is not sent with --native-provider anthropic; omit it')
@@ -191,6 +196,29 @@ del key
 VOLUMES = STATE/'376-volumes'
 
 
+def require_docker_reads(mount: Path) -> None:
+    """Docker must see what the host wrote on the new volume, before a run depends on it.
+
+    Dettmore resume-056f and 056g: Docker Desktop keeps file-sharing entries for a volume by its device number after
+    the volume is detached, and macOS gives the next attached image the lowest free number. Containers then saw the new
+    run volume's folders as empty, and the installer ended in two seconds with "execution source pinned Git object
+    unavailable". Restarting Docker Desktop clears it; so does leaving the earlier volume attached."""
+    token = os.urandom(16).hex()
+    nested = mount/'docker-read-probe'/'nested'
+    nested.mkdir(parents=True)
+    (nested/'token').write_text(token)
+    seen = subprocess.run(['docker', 'run', '--rm', '--pull', 'never', '--network', 'none', '--read-only', '--cap-drop',
+        'ALL', '--security-opt', 'no-new-privileges', '-v', f'{mount}:/volume:ro', '--entrypoint', 'python', args.base,
+        '-c', 'print(open("/volume/docker-read-probe/nested/token").read(), end="")'], capture_output=True, text=True,
+        check=False, timeout=120)
+    (nested/'token').unlink()
+    nested.rmdir()
+    nested.parent.rmdir()
+    require(seen.returncode == 0 and seen.stdout == token,
+            'Docker cannot read the new run volume (a stale file-sharing entry for its device number): restart Docker '
+            'Desktop, or attach a placeholder image first so this run gets another device number')
+
+
 def case_sensitive_output(label: str) -> Path:
     if sys.platform != 'darwin':
         return OUTPUT
@@ -205,6 +233,7 @@ def case_sensitive_output(label: str) -> Path:
     probe.write_text('')
     require(not (mount/'CASE-PROBE').exists(), 'run volume is not case-sensitive')
     probe.unlink()
+    require_docker_reads(mount)
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)
     OUTPUT.symlink_to(mount/label)
     return mount/label
@@ -282,6 +311,7 @@ with candidate_image(args.base, IMAGE_OUTPUT, allow_local_image_id=True) as imag
         '--api-key-env', route['api_key_env'], '--max-tokens', MAX_TOKENS,
         *(['--native-provider', 'anthropic'] if ANTHROPIC else ['--effort', args.effort]),
         *(['--request-timeout', str(args.request_timeout)] if args.request_timeout is not None else []),
+        *(['--stream-requests'] if args.stream_requests else []),
         '--max-review-context-bytes', '1048576', '--phase-timeout', '7200',
         '--structured-transport', 'tool_call' if ANTHROPIC else 'json_object',
         '--max-total-reads', '8192', '--context-tokens', str(args.context_tokens),

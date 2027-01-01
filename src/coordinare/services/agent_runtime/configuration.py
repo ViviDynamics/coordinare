@@ -1,7 +1,9 @@
 """Bind the existing conductor selection to a supported native transport."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+import hashlib
+import json
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING, Literal
 
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
@@ -30,6 +32,8 @@ class AgentModelConfig:
     api_key: str | None = field(default=None, repr=False)
     structured_transport: Literal['json_schema', 'tool_call', 'json_object'] = 'json_schema'
     request_timeout: float | None = None
+    # OpenAI route only: each reply is read as a stream, and request_timeout bounds each wait for bytes.
+    streaming: bool = False
     effort_ladder: bool = False
     # A second model, at the same endpoint and credential, for the independent review seats. None seats `model`.
     reviewer_model: str | None = None
@@ -70,7 +74,7 @@ class AgentModelConfig:
         return make_transport(self.provider, model=self.model, base_url=self.base_url,
                               api_key=self.api_key, max_tokens=self.max_tokens,
                               temperature=self.temperature, effort=self.effort, system=instructions,
-                              request_timeout=self.request_timeout)
+                              request_timeout=self.request_timeout, streaming=self.streaming)
 
 
 # The role every independent review runs under (scope, shard, merge and executable reviews).
@@ -80,6 +84,15 @@ REVIEWER = 'reviewer'
 # high-effort calls of up to 25,350 output tokens and nine more hit the 30-minute request timeout, so the three-hour
 # repair phase ran out; its low-effort first drafts never exceeded 6,891.
 LADDER_EFFORT: Literal['medium'] = 'medium'
+
+
+def model_config_digest(config: AgentModelConfig) -> str:
+    """The digest a session's identity carries for its model configuration. An option that is off is left out, so a
+    configuration saved before the option existed keeps its digest and its sessions' checkpoints."""
+    fields = asdict(config)
+    if not fields['streaming']:
+        del fields['streaming']
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
 def laddered(config: AgentModelConfig, phase: str, *, role: str | None, repair: bool) -> bool:
@@ -103,6 +116,10 @@ def resolve_conducting(config: ConductingConfig, *, environ: Mapping[str, str]) 
     anthropic = config.backend == 'anthropic_api'
     if anthropic and config.temperature is not None:
         message = 'The native Anthropic transport does not support temperature.'
+        raise EnvironmentDiscoveryError(message, code='agent_parameters_unsupported')
+    if anthropic and config.streaming:
+        # Required reads refuse nare's streaming Anthropic mode; refused here, before any phase starts.
+        message = 'The native Anthropic transport does not support streaming.'
         raise EnvironmentDiscoveryError(message, code='agent_parameters_unsupported')
     model = config.model or ('claude-sonnet-4-20250514' if anthropic else 'gpt-4o-mini')
     # 416 on the native route: bootstrap is discovery, so it takes discovery's output budget and never the
@@ -135,6 +152,7 @@ def resolve_conducting(config: ConductingConfig, *, environ: Mapping[str, str]) 
         api_key=key,
         structured_transport=config.structured_transport,
         request_timeout=config.request_timeout,
+        streaming=config.streaming,
         effort_ladder=config.effort_ladder and not anthropic,
         reviewer_model=config.reviewer_model,
         reviewer_phases=config.reviewer_phases,

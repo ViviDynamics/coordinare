@@ -120,6 +120,8 @@ class Profile:
     max_tokens: int = 32768
     effort: str | None = None
     request_timeout: float | None = None
+    # OpenAI route only: read each reply as a stream, so request_timeout bounds each wait for bytes.
+    streaming: bool = False
     # A second model at the same gateway for the independent review seats; None seats `model` everywhere.
     reviewer_model: str | None = None
     # The review phases it seats; empty seats every review.
@@ -213,7 +215,7 @@ def native_conducting(profile: Profile) -> ConductingConfig:
     return ConductingConfig(backend='openai_api',
         model=profile.model, base_url=profile.base_url, api_key_env=profile.api_key_env,
         max_tokens=profile.max_tokens, discovery_max_tokens=profile.max_tokens, effort=profile.effort,
-        request_timeout=profile.request_timeout,
+        request_timeout=profile.request_timeout, streaming=profile.streaming,
         structured_transport=profile.structured_transport, reviewer_model=profile.reviewer_model,
         reviewer_phases=profile.reviewer_phases)
 
@@ -1630,6 +1632,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--effort")
     parser.add_argument("--request-timeout", type=float, default=None,
                         help="per-request model read timeout in seconds (default: the transport's 600)")
+    parser.add_argument("--stream-requests", action="store_true",
+                        help="read each native reply as a stream (openai route only): --request-timeout then bounds "
+                             "each wait for bytes, so a long reply is never cut off and a silent request is resent")
     parser.add_argument("--structured-transport", choices=["json_schema", "tool_call", "json_object"], default="json_schema")
     parser.add_argument("--native-provider", choices=["openai", "anthropic"], default="openai",
                         help="native agent transport: openai (Chat Completions at --base-url, the default) or anthropic "
@@ -1716,6 +1721,7 @@ def main(argv: list[str] | None = None) -> int:
         max_tokens=args.max_tokens,
         effort=args.effort,
         request_timeout=args.request_timeout,
+        streaming=args.stream_requests,
         reviewer_model=args.reviewer_model,
         reviewer_phases=tuple(phase for phase in (args.reviewer_phases or '').split(',') if phase),
         native_provider=args.native_provider,

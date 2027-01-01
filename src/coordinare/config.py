@@ -470,6 +470,13 @@ class ConductingConfig(BaseModel):
     # Per-request read timeout (seconds) for the native API transport; None keeps the transport's default (600 s).
     # nare-native-048: at medium effort 26 calls outlasted the default on a slow self-hosted model.
     request_timeout: float | None = Field(default=None, gt=0, le=3600)
+    # Ask the native OpenAI-compatible transport for each reply as a stream. request_timeout then bounds each wait for
+    # bytes, not the whole reply. Dettmore resume-056c and 056d: a repair author's reply of up to 25 minutes needed a
+    # 60 minute whole-reply limit, so a request the route had stopped serving was only noticed an hour later. Streamed,
+    # a long reply that keeps arriving is never cut off and a silent one is resent after request_timeout. The
+    # transport also stops a reply that starts repeating itself while it is still arriving. Off by default; the native
+    # Anthropic transport refuses it.
+    streaming: bool = False
     # CLI overrides for subprocess backends (claude_cli / codex_cli / opencode).
     executable: str | None = None
     # OpenAI-compatible base URL override (lets you point openai_api at proxies / Azure).

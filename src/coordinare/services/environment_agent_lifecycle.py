@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -26,6 +25,9 @@ def bootstrap_agent_context(*, model: AgentModelConfig, cache: EnvCacheState, st
     from coordinare.services.agent_runtime.checkpoint import (  # noqa: PLC0415, RUF100
         CheckpointStore,
     )
+    from coordinare.services.agent_runtime.configuration import (  # noqa: PLC0415, RUF100
+        model_config_digest,
+    )
     from coordinare.services.agent_runtime.nare_runtime import NareRuntime  # noqa: PLC0415, RUF100
     from coordinare.services.environment_agent import (  # noqa: PLC0415, RUF100
         EnvironmentAgentContext,
@@ -42,7 +44,7 @@ def bootstrap_agent_context(*, model: AgentModelConfig, cache: EnvCacheState, st
     if any(private_root.is_relative_to(mount.expanduser().resolve())
            or mount.expanduser().resolve().is_relative_to(private_root) for mount in performer_mounts):
         refuse_agent('Agent checkpoint directory overlaps a performer mount.', code='agent_checkpoint_exposed')
-    model_digest = hashlib.sha256(json.dumps(asdict(model), sort_keys=True).encode()).hexdigest()
+    model_digest = model_config_digest(model)
     if mark_native_attempt(cache):
         record_activity(state, cache.symphony_name, 'bootstrap_agent',
             'Starting a fresh native phase from validated domain state; prior conversation is diagnostic only.')
