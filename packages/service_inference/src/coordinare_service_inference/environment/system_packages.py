@@ -45,7 +45,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .cache_links import base_image_target
+from .cache_links import shared_target
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Sequence
@@ -154,7 +154,7 @@ def localize_carrier_files(into: Path, root: Path = Path("/")) -> list[str]:
     changed: list[str] = []
     for path in list(_links(into)):
         target = os.readlink(path)
-        if not target.startswith("/") or ".." in Path(target).parts or base_image_target(target):
+        if not target.startswith("/") or ".." in Path(target).parts or shared_target(target):
             continue
         if Path(target).is_relative_to(into):
             continue
@@ -173,11 +173,11 @@ def localize_carrier_files(into: Path, root: Path = Path("/")) -> list[str]:
 
 def escaping_links(into: Path) -> list[str]:
     """Each link under ``into`` naming an absolute target the cache check refuses, as ``link -> target``: any but the
-    base image's system directories, including one inside ``into``."""
+    base image's system directories and the null device, including one inside ``into``."""
     found: list[str] = []
     for path in _links(into):
         target = os.readlink(path)
-        if target.startswith("/") and not base_image_target(target):
+        if target.startswith("/") and not shared_target(target):
             found.append(f"{path.relative_to(into)} -> {target}")
     return found
 

@@ -3,7 +3,8 @@
 The cache is the only part of an installer's work a clean consumer keeps, so a link in it must resolve inside it. The
 one exception is the pinned base image's own system directories: the clean consumer runs the same image, and an
 installer's writes outside the cache are discarded, so a link into them names the same immutable file there (a Python
-virtual environment's interpreter link is the common case; nare-native-032 was refused twice for one).
+virtual environment's interpreter link is the common case; nare-native-032 was refused twice for one). The null device
+is the other: every container has the same one.
 
 Provenance (coordinare.services.env_provenance) refuses a cache holding any other escaping link; the installer runner
 reports one as soon as the install command that created it finishes, while a repair can still correct it.
@@ -17,9 +18,14 @@ from typing import NamedTuple
 MAX_LINK_HOPS = 40
 # Directories of the pinned base image a cache link may point into (absolute, normalized, no '..').
 BASE_IMAGE_LINK_PREFIXES = ('/usr/', '/bin/', '/sbin/', '/lib/', '/lib64/')
+# Debian masks a service by linking its unit file to the null device, so a browser's extracted packages carry such
+# links (x11-common.service, hwclock.service). Dettmore resume-056h and 056i each lost their browser install to two of
+# them. The link names the same device at install and in the clean consumer, so it is not a link that leaves.
+NULL_DEVICE = '/dev/null'
 OUTSIDE = 'points outside the cache'
 LINK_GUIDANCE = ('Nothing in {cache} may link outside it, except into the base image\'s own system directories '
-                 '(/usr, /bin, /sbin, /lib, /lib64), which the clean consumer shares: an environment or tool that links '
+                 '(/usr, /bin, /sbin, /lib, /lib64), which the clean consumer shares, or to /dev/null, as a package\'s '
+                 'masked service file does: an environment or tool that links '
                  'to an interpreter, library or file anywhere else (the source checkout, scratch, a temporary or home '
                  'directory) must copy it into {cache} or be installed there. A link to something inside {cache} must be '
                  'relative (ln -sr, or ../ from where the link lives): the cache check refuses an absolute link target '
@@ -41,8 +47,15 @@ def base_image_target(target: str) -> bool:
     return any(target.startswith(prefix) or f'{target}/' == prefix for prefix in BASE_IMAGE_LINK_PREFIXES)
 
 
+def shared_target(target: str) -> bool:
+    """An absolute link target that names the same thing at install and in the clean consumer: the base image's system
+    directories, or the null device itself (nothing beneath it, and no other device)."""
+    return target == NULL_DEVICE or base_image_target(target)
+
+
 def link_refusal(rel: str, target: str, links: dict[str, str]) -> str | None:
-    """Why a link leaves the cache or cannot be resolved, or None when it stays inside or names the base image.
+    """Why a link leaves the cache or cannot be resolved, or None when it stays inside, names the base image or is the
+    null device.
 
     Each component of the target is resolved in turn. A component that names another link in the cache is followed
     through that link's own target, so a chain of links cannot reach outside by way of a ``..`` that only the kernel
@@ -51,7 +64,7 @@ def link_refusal(rel: str, target: str, links: dict[str, str]) -> str | None:
     if not target:
         return OUTSIDE
     if target.startswith('/'):
-        return None if base_image_target(target) else OUTSIDE
+        return None if shared_target(target) else OUTSIDE
     current = list(PurePosixPath(rel).parent.parts)
     stack = list(reversed(target.split('/')))
     hops = 0
@@ -73,7 +86,7 @@ def link_refusal(rel: str, target: str, links: dict[str, str]) -> str | None:
             if not through:
                 return OUTSIDE
             if through.startswith('/'):
-                return None if base_image_target(through) and not stack else OUTSIDE
+                return None if shared_target(through) and not stack else OUTSIDE
             stack.extend(reversed(through.split('/')))
             continue
         current.append(part)

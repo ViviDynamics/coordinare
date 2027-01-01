@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 
 import pytest
+from coordinare_service_inference.environment import system_packages
 from coordinare_service_inference.environment.cache_links import (
     base_image_target,
     cache_links,
     escaping_links,
     link_refusal,
+    shared_target,
 )
 
 from coordinare.services.env_provenance import ProvenanceRefusedError
@@ -28,6 +30,41 @@ def test_a_link_into_the_base_images_system_directories_is_accepted(target: str)
                                     '/var/lib/x', '/root/x', '/usrx/bin'])
 def test_any_other_absolute_target_still_leaves_the_cache(target: str) -> None:
     assert link_refusal('venv/bin/python', target, {}) == 'points outside the cache'
+
+
+def test_a_masked_service_link_to_the_null_device_stays() -> None:
+    """Dettmore resume-056h and 056i: the browser's extracted packages mask two services by linking their unit files to
+    /dev/null, and the install that unpacked them was refused for links leaving the cache."""
+    assert shared_target('/dev/null') and not base_image_target('/dev/null')
+    assert link_refusal('deps/usr/lib/systemd/system/x11-common.service', '/dev/null', {}) is None
+    links = {'deps/etc/unit.service': '../usr/lib/masked.service', 'deps/usr/lib/masked.service': '/dev/null',
+             'deps/under': '../deps/usr/lib/masked.service/x'}
+    assert link_refusal('deps/etc/unit.service', links['deps/etc/unit.service'], links) is None
+    assert link_refusal('deps/under', links['deps/under'], links) == 'points outside the cache'
+    assert escaping_links(links) == [('deps/under', links['deps/under'], 'points outside the cache')]
+
+
+@pytest.mark.parametrize('target', ['/dev/null/x', '/dev/zero', '/dev', '/dev/', '/dev/../dev/null', '/dev/nullx',
+                                    '/dev/shm/x', '/proc/self/exe'])
+def test_no_other_device_or_path_beneath_the_null_device_is_shared(target: str) -> None:
+    assert not shared_target(target)
+    assert link_refusal('deps/x', target, {}) == 'points outside the cache'
+
+
+def test_a_cache_holding_a_masked_service_link_freezes(tmp_path: Path) -> None:
+    cache, mounts = _cache(tmp_path)
+    (cache / 'deps' / 'usr' / 'lib' / 'systemd' / 'system').mkdir(parents=True)
+    os.symlink('/dev/null', cache / 'deps' / 'usr' / 'lib' / 'systemd' / 'system' / 'x11-common.service')
+    _freeze(cache, mounts)
+
+
+def test_the_package_extractor_does_not_report_a_null_device_link(tmp_path: Path) -> None:
+    into = tmp_path / 'deps'
+    (into / 'usr' / 'lib' / 'systemd' / 'system').mkdir(parents=True)
+    os.symlink('/dev/null', into / 'usr' / 'lib' / 'systemd' / 'system' / 'hwclock.service')
+    os.symlink('/etc/not-unpacked', into / 'usr' / 'lib' / 'host-only')
+    assert system_packages.localize_carrier_files(into, root=tmp_path / 'carrier') == []
+    assert system_packages.escaping_links(into) == ['usr/lib/host-only -> /etc/not-unpacked']
 
 
 def test_a_chain_through_a_base_image_link_is_followed_only_when_it_ends_there() -> None:
