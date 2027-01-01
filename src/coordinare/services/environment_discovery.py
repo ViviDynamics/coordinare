@@ -219,6 +219,17 @@ from coordinare.services.environment_review_memory import (
     reset_convergence,
     review_identity,
 )
+from coordinare.services.environment_review_resume import (
+    RESUME_REFUSED,
+    RESUMED_REVIEW,
+    Awaiting,
+    adopt_awaited,
+    authored_facts,
+    awaited_base,
+    awaited_review,
+    forget_awaited,
+    save_awaited,
+)
 from coordinare.services.environment_scope import (
     DEPLOYMENT_IMAGE_RULE,
     FINDING_LEDGER_RULES,
@@ -1578,12 +1589,20 @@ class _CandidateValidator:
         return manifest
 
 
+def _delta_allowed(options: Any, bounds: DiscoveryLimits, budget: AttemptBudget) -> bool:
+    return bool(bounds.delta_repair and budget.repair_triage is not None and not budget.delta_fallback
+                and _execution_repair(options))
+
+
 def _delta_repair(options: Any, bounds: DiscoveryLimits, budget: AttemptBudget) -> bool:
     """Delta repair is the default; the config switch and an earlier fallback choose the full repair instead. So does a
-    delta revision a restart interrupted: the review feedback it was given is not rebuilt, and the full repair is the
-    backstop it would have fallen back to."""
-    return (bounds.delta_repair and budget.repair_triage is not None and not budget.delta_fallback
-            and not budget.delta_revisions and _execution_repair(options))
+    delta revision a restart interrupted while it was being authored: the review feedback it was given is not rebuilt,
+    and the full repair is the backstop it would have fallen back to. A finished revision a restart found awaiting its
+    review is reviewed as the delta it is (environment_review_resume), and a saved full-repair candidate as that."""
+    allowed = _delta_allowed(options, bounds, budget)
+    if (awaited := awaited_review(budget)) is not None:
+        return allowed and bool(awaited.get('delta'))
+    return allowed and not budget.delta_revisions
 
 
 def _fall_back(budget: AttemptBudget, code: str, detail: str | None = None) -> None:
@@ -1593,6 +1612,7 @@ def _fall_back(budget: AttemptBudget, code: str, detail: str | None = None) -> N
     _fallback_time_gate(budget)
     budget.repair_delta, budget.delta_fallback, budget.error_code = False, True, None
     budget.delta_fallback_at = time.time()
+    forget_awaited(budget)
     # Maintainer ruling 2026-12-08: the full repair is a new review loop, as a new generation is (Dettmore resume-012u's
     # delta rounds counted against its full repair).
     budget.review_memory = reset_convergence(budget.review_memory, 'coverage')
@@ -1669,6 +1689,8 @@ async def discover_and_review(
         max_execution_repairs=bounds.max_execution_repairs)
     async with attempt_outcome(budget, configured.diagnostics):
         history = list(budget.probe_reports)
+        adopt_awaited(budget, commit, configured.previous_manifest,
+                      delta_allowed=_delta_allowed(configured, bounds, budget))
         budget.repair_delta = _delta_repair(configured, bounds, budget)
         install_only = _install_only_repair(configured, budget, paths)
         # Journal history remains append-only. A prepared execution repair retires old-cache observations and keeps
@@ -1681,7 +1703,7 @@ async def discover_and_review(
             allow_cache_relocation=_execution_repair(configured), reuse_unreferenced=reuse)
         selected = len(budget.probe_reports)
         try:
-            result = await _discover_attempt(source_identity=(symphony_name, commit), paths=paths,
+            result = await _attempt_from_review(source_identity=(symphony_name, commit), paths=paths,
                 fetch=fetch, chat=chat, options=replace(configured, budget=budget))
         except EnvironmentDiscoveryError as exc:
             if not budget.repair_delta or exc.code not in DELTA_FALLBACK:
@@ -1743,6 +1765,9 @@ def _repair_base(options: _DiscoveryOptions) -> EnvironmentManifest | None:
     failed, triage = options.previous_manifest, budget.repair_triage
     if budget.repair_delta and failed is not None and triage is not None and failed.digest() == triage.manifest_digest:
         return failed
+    if (awaited := awaited_review(budget)) is not None:
+        # A saved candidate is reviewed against what it was authored against, never against itself.
+        return awaited_base(awaited, failed)
     return budget.coverage_manifest or failed
 
 
@@ -2086,6 +2111,23 @@ async def _checkpoint_finding_review(budget: AttemptBudget, assessment: Coverage
         raise error
 
 
+class _ResumedReviewSettledError(EnvironmentDiscoveryError):
+    """A resumed review ended without an acceptance, or its saved candidate was no longer admitted: the saved candidate
+    is forgotten, and the attempt starts again as a restart without one does. Never leaves discover_and_review."""
+
+    def __init__(self) -> None:
+        super().__init__("a resumed review was settled", code="review_resumed")
+
+
+async def _attempt_from_review(**attempt: Any) -> tuple[EnvironmentManifest, CoverageAssessment]:
+    """One attempt. A resume that found a candidate awaiting review reviews it first (environment_review_resume); when
+    that review does not accept it, the attempt starts again from the established candidate and its findings."""
+    try:
+        return await _discover_attempt(**attempt)
+    except _ResumedReviewSettledError:
+        return await _discover_attempt(**attempt)
+
+
 async def _discover_attempt(
     *, source_identity: tuple[str, str], paths: Sequence[str], fetch: Fetch, chat: ChatJson,
     options: _DiscoveryOptions,
@@ -2126,12 +2168,12 @@ async def _discover_attempt(
         while True:
             try:
                 await construction.observe_sources(discovery.inputs)
-                candidate = await _author_candidate(attempt, divided_build, validate_candidate)
+                candidate = await _next_candidate(attempt, divided_build, validate_candidate)
                 prior_manifests.append(manifest := validate_candidate(candidate))
                 if await _url_revision(attempt, divided_build, candidate, manifest):
                     continue
                 assessment_data, reviewer_reads = _refuse_unchanged_reopens(
-                    attempt, manifest, *await _review(attempt, divided_build, manifest))
+                    attempt, manifest, *await _review_candidate(attempt, divided_build, candidate, manifest))
                 attempt.reported_urls.update(item['url'] for item in attempt.missing_urls)
                 assessment = _validated_assessment(assessment_data, reviewer_reads, manifest, require_accept=False,
                                                    ledger=budget.finding_ledger)
@@ -2203,6 +2245,13 @@ class _Attempt:
     delta_reply: dict[str, Any] | None = None
     # Scope exclusions the last executable review contested, for the scope's own reviewer to rule on.
     scope_contests: list[str] = field(default_factory=list)
+    # What the attempt's first candidate is authored against (the repair's base), None outside a repair.
+    base: EnvironmentManifest | None = None
+    # The digest of the candidate a resume sent straight to review (environment_review_resume), None otherwise.
+    resumed_review: str | None = None
+
+    def __post_init__(self) -> None:
+        self.base = self.prior_manifests[0] if self.prior_manifests else None
 
 
 def _delta_plan(discovery: _Inspection, budget: AttemptBudget, prior_manifests: list[EnvironmentManifest]) -> DeltaPlan | None:
@@ -2299,6 +2348,68 @@ def merge_detail(errors: Sequence[Mapping[str, Any]], exc: Exception | None = No
     return text if len(text) <= limit else text[:limit - 3] + '...'
 
 
+def _review_resumed(attempt: Any) -> bool:
+    """True while the attempt's last candidate is the one a resume sent straight to review. Nothing of its authors'
+    conversations was rebuilt, so nothing continues them in place."""
+    resumed, prior = getattr(attempt, 'resumed_review', None), getattr(attempt, 'prior_manifests', None) or []
+    return resumed is not None and bool(prior) and prior[-1].digest() == resumed
+
+
+async def _review_candidate(attempt: _Attempt, build: DividedConstruction | None, candidate: dict[str, Any],
+                            manifest: EnvironmentManifest) -> tuple[dict[str, Any], dict[str, str]]:
+    """The candidate going to review is first saved with what only its authoring knew. The review's first flush
+    persists it, and a resume after a provider failure reviews it again instead of authoring another."""
+    budget, discovery = attempt.budget, attempt.discovery
+    save_awaited(budget, Awaiting(candidate, manifest, attempt.base, attempt.options.previous_manifest), authored_facts(
+        budget, inputs=discovery.inputs,
+        finding_responses=[response.model_dump(mode='json') for response in discovery.finding_responses],
+        delta_restored=attempt.delta.restored if attempt.delta is not None else (),
+        reported_urls=attempt.reported_urls))
+    return await _review(attempt, build, manifest)
+
+
+def _restore_authored(attempt: _Attempt, saved: Mapping[str, Any]) -> None:
+    """What the saved candidate's review packet shows of its authoring: the daemon's restorations and retirements."""
+    budget = attempt.budget
+    budget.restored_commands.update(saved.get('restored_commands') or ())
+    budget.retired_in_place.update(saved.get('retired_in_place') or {})
+    budget.operator_edit_restored.update(saved.get('operator_edit_restored') or ())
+    if not budget.trial_observations:
+        budget.trial_observations = list(saved.get('trial_observations') or ())
+    attempt.reported_urls.update(saved.get('reported_urls') or ())
+    if attempt.delta is not None:
+        attempt.delta.restored.update(saved.get('delta_restored') or ())
+
+
+async def _next_candidate(attempt: _Attempt, build: DividedConstruction | None,
+                          validate: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
+    """The candidate a resume found awaiting review, once and without an author call; otherwise its authors'.
+
+    The saved candidate is admitted again first and must be the manifest that was awaiting review. One that is not is
+    forgotten, and the repair goes on as a resume without one does: a delta falls back to the full repair."""
+    saved = awaited_review(attempt.budget)
+    if saved is None or attempt.resumed_review is not None:
+        return await _author_candidate(attempt, build, validate)
+    attempt.resumed_review = str(saved['manifest_digest'])
+    discovery = attempt.discovery
+    await discovery.bind_verified(saved['inputs'], phase='construction')
+    candidate = copy.deepcopy(saved['candidate'])
+    try:
+        discovery.finding_responses = TypeAdapter(list[FindingResponse]).validate_python(saved['finding_responses'])
+        _restore_authored(attempt, saved)
+        admitted = validate(copy.deepcopy(candidate))
+    except (EnvironmentDiscoveryError, ValidationError) as exc:
+        admitted = None
+        attempt.budget.validation_codes.append(str(getattr(exc, 'code', type(exc).__name__)))
+    if admitted is None or admitted.digest() != attempt.resumed_review:
+        forget_awaited(attempt.budget)
+        if attempt.delta is not None:
+            message = "delta repair awaiting review could not be admitted again"
+            raise EnvironmentDiscoveryError(message, code="repair_delta_rejected", detail=RESUME_REFUSED)
+        raise _ResumedReviewSettledError
+    return cast("dict[str, Any]", candidate)
+
+
 async def _author_candidate(attempt: _Attempt, divided_build: DividedConstruction | None,
                             validate: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
     # Revisions can add records. Use the reviewed candidate, even when the delta base is older.
@@ -2337,8 +2448,9 @@ async def _require_delta_accepted(attempt: _Attempt, build: DividedConstruction 
     ledger = cast("FindingLedger", assessment.finding_ledger)
     budget.finding_ledger = ledger
     releases = release_requests(ledger, attempt.prior_manifests[-1], attempt.construction.require_scope())
+    resumed = _review_resumed(attempt)
     if (assessment.verdict == "revise" and budget.delta_revisions < DELTA_REVISION_ROUNDS
-            and budget.coverage_revisions < budget.max_coverage_revisions and not releases):
+            and budget.coverage_revisions < budget.max_coverage_revisions and not releases and not resumed):
         budget.reserve_repair("coverage")
         budget.delta_revisions += 1
         await budget.flush()
@@ -2347,7 +2459,8 @@ async def _require_delta_accepted(attempt: _Attempt, build: DividedConstruction 
     await budget.flush()
     message = "delta repair was not accepted by independent review"
     raise EnvironmentDiscoveryError(message, code="repair_delta_rejected",
-                                    detail=delta_rejection_detail(assessment.verdict, budget, releases, ledger.open_ids()))
+                                    detail=(f"{RESUMED_REVIEW}; " if resumed else "")
+                                    + delta_rejection_detail(assessment.verdict, budget, releases, ledger.open_ids()))
 
 
 def delta_rejection_detail(verdict: str, budget: AttemptBudget, releases: Collection[str], open_ids: Collection[str],
@@ -2379,6 +2492,8 @@ async def _settle_review(attempt: _Attempt, build: DividedConstruction | None, a
     Every settled review is a round of the executable review loop (maintainer ruling 2026-12-04): its open findings
     are counted, and once three rounds in a row leave no fewer than the fewest seen, the attempt holds. The revision
     budget is charged first, so it stays the outer limit."""
+    # The review gave its verdict: the candidate no longer awaits one.
+    forget_awaited(attempt.budget)
     _remember_round(attempt, assessment)
     if await _require_delta_accepted(attempt, build, assessment):
         await hold_if_not_converging(attempt.budget, "coverage")
@@ -2592,7 +2707,10 @@ async def _revise(attempt: _Attempt, build: DividedConstruction | None, candidat
                   assessment: CoverageAssessment) -> None:
     """Routes a rejected review back to its authors; a release it asks for also reopens the reviewed scope."""
     _require_revision(assessment)
-    if build is not None:
+    resumed = _review_resumed(attempt)
+    if resumed:
+        pass
+    elif build is not None:
         _divided_revision(attempt, build, assessment, attempt.required_ids, attempt.obligation_ledger)
     else:
         _append_coverage_revision(attempt.messages, candidate, assessment, attempt.required_ids, attempt.obligation_ledger)
@@ -2600,6 +2718,10 @@ async def _revise(attempt: _Attempt, build: DividedConstruction | None, candidat
     released = release_requests(attempt.budget.finding_ledger, attempt.prior_manifests[-1], attempt.construction.require_scope())
     if released or attempt.scope_contests:
         await _reopen_for_release(attempt, released)
+    if resumed:
+        # The findings are in the ledger and the revision is charged, as after any settled review. The authors'
+        # conversations were never rebuilt, so the revision starts as a restart's does.
+        raise _ResumedReviewSettledError
 
 
 URL_REVISION_INSTRUCTION = (
@@ -2620,7 +2742,8 @@ async def _url_revision(attempt: _Attempt, build: DividedConstruction | None, ca
                             for item in await _missing_urls(attempt, manifest)]
     fresh = [item for item in attempt.missing_urls if not item.get('reported_before')]
     budget = attempt.budget
-    if not fresh or attempt.delta is not None or budget.coverage_revisions >= budget.max_coverage_revisions:
+    if (not fresh or attempt.delta is not None or budget.coverage_revisions >= budget.max_coverage_revisions
+            or _review_resumed(attempt)):
         return False
     budget.reserve_repair('coverage')
     await budget.flush()
@@ -2775,6 +2898,7 @@ async def _review(attempt: _Attempt, build: DividedConstruction | None,
 
 async def _rescope(attempt: _Attempt, build: DividedConstruction | None) -> DividedConstruction | None:
     """Independent scope review reopened: every author reconstructs against the current criteria."""
+    forget_awaited(attempt.budget)
     if attempt.budget.repair_delta:
         message = "source scope was reopened during a delta repair"
         raise EnvironmentDiscoveryError(message, code="repair_delta_rejected", detail="scope reopened")
