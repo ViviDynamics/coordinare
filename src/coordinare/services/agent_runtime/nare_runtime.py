@@ -588,6 +588,8 @@ class _Execution:
     def classify(self) -> None:
         if self.bridge.failure_code is not None:
             self.hold_code = self.bridge.failure_code
+            if self.hold_code == 'provider_request_failed' and self.hold_detail is None:
+                self.hold_detail = self.bridge.failure_detail
         elif self.session.status == 'done' and self.admitted is not None and self.session.output == self.admitted:
             self.status, self.hold_code = 'accepted', None
         elif self.failed_check:

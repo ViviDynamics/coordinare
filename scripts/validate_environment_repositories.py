@@ -1433,10 +1433,13 @@ async def validate_repository(
                             raise
                         await persist_attempt()
                         result["outer_retry_loop_exercised"] = True
-                        provider_resumes.append({"generation": generation, "reason_code": exc.code, "at": time.time()})
+                        # What the provider said (resume-056i resumed twice into a spent account budget, unnamed).
+                        said = {"reason_detail": exc.detail} if exc.detail else {}
+                        provider_resumes.append({"generation": generation, "reason_code": exc.code, **said,
+                                                 "at": time.time()})
                         result["provider_resumes"] = provider_resumes
                         _event(repository=snapshot.name, stage=result["stage"], status="resuming",
-                               generation=generation, reason_code=exc.code)
+                               generation=generation, reason_code=exc.code, **said)
             # The repaired generation is accepted: its trials are over, and the kept one is removed before it runs,
             # unless it is the carried cache this generation's installer reuses.
             await _release_kept(service, snapshot.name, kept, image, result, carried)
@@ -1481,7 +1484,8 @@ async def validate_repository(
                 result.update(status="held", reason_code="cleanup_unconfirmed")
                 break
     except EnvironmentDiscoveryError as exc:
-        result.update(status="held", reason_code=exc.code, reason=str(exc))
+        result.update(status="held", reason_code=exc.code, reason=str(exc),
+                      **({"reason_detail": exc.detail} if exc.detail else {}))
     except Exception as exc:
         result.update(
             status="held", reason_code="validation_stage_failed", error_type=type(exc).__name__,

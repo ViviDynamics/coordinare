@@ -1,9 +1,11 @@
 """Account for physical requests before inference and never replay token charges."""
 from __future__ import annotations
 
+import ast
 import asyncio
 import inspect
 import json
+import re
 import time
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
@@ -18,7 +20,7 @@ from coordinare.services.conductor_calls import NULL_CALL_LOG, ModelReply, Model
 from coordinare.services.environment_attempt import DiscoveryChatReply, EnvironmentDiscoveryError
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
 
     from nare import Transport
     from nare.session import Message
@@ -78,6 +80,8 @@ class BudgetBridge:
         self.phase_key = phase_key
         self.phase_limit = phase_limit
         self.failure_code: str | None = None
+        # What the provider said when failure_code is provider_request_failed (provider_reason), for the hold's detail.
+        self.failure_detail: str | None = None
         # Each reserved call's start, so its reply records the seconds it took (call_stats.seconds was always 0).
         self._started: dict[str, float] = {}
 
@@ -190,6 +194,88 @@ SERVER_ERROR_STATUS = 500
 REFUSAL_RESENDS = 1
 REFUSAL_STATUS = 403
 GATEWAY_RESENDS = {SERVER_ERROR_STATUS: SERVER_ERROR_RESENDS, REFUSAL_STATUS: REFUSAL_RESENDS}
+# Dettmore resume-056i: two minutes into a streamed author reply the gateway lost its connection to the model server
+# and ended the stream with an error frame. Unstreamed, the same loss is an HTTP 500, which is resent; streamed, it
+# reaches the seam as a plain error with no status, so nothing resent it and it ended an attempt whose provider
+# resumes were already spent. A stream the gateway ends this way is resent as a 500 is, unless the frame itself
+# carries a client-error code, which a resend would only draw again.
+STREAM_ERROR_PREFIX = 'stream provider error:'
+STREAM_ERROR_KEY = 'stream_error'
+_FRAME_CODE = re.compile(r"""['"]code['"]\s*:\s*['"]?(\d{3})\b""")
+_URL = re.compile(r'https?://\S+')
+_INNER_MESSAGE = re.compile(r'"message"\s*:\s*"((?:[^"\\]|\\.)*)"')
+# Statuses whose body may quote the request (a refused input), so a hold's detail never carries their text.
+_QUOTING_STATUSES = frozenset({400, 413, 422})
+PROVIDER_REASON_CHARS = 320
+# A stream's error frame with one of these statuses is a timeout or a rate limit, resent as a server error is.
+_TRANSIENT_CLIENT_STATUSES = frozenset({408, 429})
+# An error frame longer than this is never parsed for its message.
+FRAME_CHARS = 16384
+
+
+def _chain(exc: BaseException) -> Iterator[BaseException]:
+    current: BaseException | None = exc
+    while current is not None:
+        yield current
+        current = current.__cause__
+
+
+def stream_error(exc: BaseException) -> str | None:
+    """The text of the error frame that ended a streamed reply, when that is what failed (or caused) ``exc``."""
+    return next((str(link) for link in _chain(exc)
+                 if type(link) is RuntimeError and str(link).startswith(STREAM_ERROR_PREFIX)), None)
+
+
+def _resendable_stream_error(exc: BaseException) -> bool:
+    frame = stream_error(exc)
+    if frame is None:
+        return False
+    code = _FRAME_CODE.search(frame)
+    return code is None or int(code.group(1)) >= SERVER_ERROR_STATUS or int(code.group(1)) in _TRANSIENT_CLIENT_STATUSES
+
+
+def _said(text: str) -> str:
+    """The innermost message a provider's error body carries (gateways wrap the upstream's JSON in their own), as one
+    bounded line without links."""
+    for _ in range(4):
+        try:
+            found = _INNER_MESSAGE.search(text)
+            inner = json.loads(f'"{found.group(1)}"') if found else None
+        except ValueError:
+            inner = None
+        if not isinstance(inner, str) or not inner.strip():
+            break
+        text = inner
+    line = ' '.join(_URL.sub('<link>', text).split())
+    return line if len(line) <= PROVIDER_REASON_CHARS else line[:PROVIDER_REASON_CHARS - 3] + '...'
+
+
+def _frame_message(frame: str) -> str:
+    """An error frame's own message: nare words the frame as the literal of the object the gateway sent."""
+    try:
+        raw = ast.literal_eval(frame.strip()) if len(frame) <= FRAME_CHARS else None
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
+        raw = None
+    message = raw.get('message') if isinstance(raw, dict) else None
+    return message if isinstance(message, str) and message.strip() else frame
+
+
+def provider_reason(exc: BaseException) -> str:
+    """Why a model request failed, for a hold's detail: the status and what the provider said, never a body that may
+    quote the request.
+
+    Dettmore resume-056i: the reviewer route's account had spent its daily budget, every review request was answered
+    403, and the run reported provider_request_failed and nothing more through two resumes and the hold. The provider's
+    sentence naming the budget and its reset time was only in the gateway's own log."""
+    status = _status(exc)
+    if status is not None:
+        body = next((str(link) for link in _chain(exc) if getattr(link, 'status_code', None) == status), '')
+        said = '' if status in _QUOTING_STATUSES else _said(body.partition(': ')[2] or body)
+        return f'HTTP {status}' + (f': {said}' if said else '')
+    frame = stream_error(exc)
+    if frame is not None:
+        return 'the stream ended with a provider error: ' + _said(_frame_message(frame[len(STREAM_ERROR_PREFIX):]))
+    return f'{type(exc).__name__} before a reply'
 
 
 def _status(exc: BaseException) -> int | None:
@@ -233,14 +319,15 @@ class BudgetTransport:
         hook = getattr(self.inner, 'transient', None)
         found = hook(exc) if callable(hook) else transient(exc)
         status = _status(exc)
-        if found is not None or status not in GATEWAY_RESENDS:
+        dropped = found is None and status is None and _resendable_stream_error(exc)
+        if found is not None or (status not in GATEWAY_RESENDS and not dropped):
             return found
-        if self.server_errors >= GATEWAY_RESENDS[status]:
+        if self.server_errors >= (SERVER_ERROR_RESENDS if dropped else GATEWAY_RESENDS[cast('int', status)]):
             return None
         self.server_errors += 1
-        self.bridge.budget.agent_retry_statuses[str(status)] = (
-            self.bridge.budget.agent_retry_statuses.get(str(status), 0) + 1)
-        return Transient('status', status=status)
+        key = STREAM_ERROR_KEY if dropped else str(status)
+        self.bridge.budget.agent_retry_statuses[key] = self.bridge.budget.agent_retry_statuses.get(key, 0) + 1
+        return Transient('stream') if dropped else Transient('status', status=status)
 
     def check_response_schema(self, schema: dict[str, Any]) -> None:
         vet = getattr(self.inner, 'check_response_schema', None)
@@ -291,6 +378,7 @@ class BudgetTransport:
                 record.error = type(exc).__name__
                 if self.bridge.failure_code is None:
                     self.bridge.failure_code = 'provider_request_failed'
+                    self.bridge.failure_detail = provider_reason(exc) if isinstance(exc, Exception) else None
                 await self.bridge.record_unknown(receipt)
                 raise
 
@@ -309,7 +397,7 @@ class BudgetTransport:
         return desired
 
     async def _reply(self, receipt: str, record: CallRecord, reply: Reply) -> None:
-        self.bridge.failure_code = None
+        self.bridge.failure_code = self.bridge.failure_detail = None
         self.server_errors = 0
         record.reply = ModelReply(text=''.join(str(block.get('text', '')) for block in reply.content
                                                if block.get('type') == 'text'),
