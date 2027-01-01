@@ -80,6 +80,7 @@ from coordinare.services.environment_review_memory import (
     reopen_refused,
     review_identity,
 )
+from coordinare.services.environment_scope_contest import contest_grounds, settle_contests
 from coordinare.services.environment_scope_investigation import (
     ScopeInvestigationResponseError,
     absence_candidates,
@@ -162,7 +163,8 @@ def accepted_scope_review(budget: AttemptBudget | None, definition: ScopeDefinit
                                                      if accepted['inputs'].get(path) != digest),
             'criteria_changed_since_acceptance': sorted(criterion.id for criterion in definition.criteria
                                                         if criterion.id not in accepted['criteria']),
-            'release_requests': sorted(budget.release_requests)}
+            'release_requests': sorted(budget.release_requests),
+            **({'exclusion_contests': sorted(budget.exclusion_contests)} if budget.exclusion_contests else {})}
 
 
 def ungrounded_finding_errors(assessment: ScopeAssessmentProposal, *, budget: AttemptBudget | None,
@@ -176,7 +178,9 @@ def ungrounded_finding_errors(assessment: ScopeAssessmentProposal, *, budget: At
     open_criteria = {*focus['criteria_changed_since_acceptance'], *focus['release_requests']}
     ungrounded = [str(index) for index, finding in enumerate(assessment.findings)
                   if not open_criteria.intersection(finding.affected_ids)
-                  and all(read.get(path) == inputs.get(path) for path in finding.sources)]
+                  and all(read.get(path) == inputs.get(path) for path in finding.sources)
+                  # A finding that answers a contested exclusion cites the file the accepting review already read.
+                  and not contest_grounds(finding.sources, definition, budget)]
     if not ungrounded:
         return []
     return [{'code': 'review_finding_ungrounded', 'location': ['scope_assessment', 'findings', ungrounded[0]],
@@ -942,6 +946,7 @@ async def _accept_scope(budget: AttemptBudget, *, definition: ScopeDefinition, r
     budget.scope_phase = 'accepted'
     note_scope_accepted(budget, definition, reviewer.inputs)
     budget.release_requests = []
+    settle_contests(budget)
     await budget.flush()
     return contract
 

@@ -302,6 +302,9 @@ def test_repair_schemas_offer_complete_declarations_to_both_structured_transport
 
     logical = (_MANIFEST_ENVELOPE.model_validate({"manifest": candidate(), "finding_responses": []})
                if phase == "manifest" else _ASSESSMENT_ENVELOPE.model_validate(assessment(candidate()))).model_dump(mode="json")
+    if phase == "assessment":
+        # Offered only to a review part told it may contest a scope exclusion (test_376_scope_exclusion_contest).
+        assert logical["assessment"].pop("scope_contests") == []
     schema = response_schema(phase, allow_patch=True)
     jsonschema.validate(logical, schema)
     declarations = {item["function"]["name"]: item["function"] for item in functions(schema)}

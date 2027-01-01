@@ -224,6 +224,7 @@ from coordinare.services.environment_scope import (
     REMOTE_STATE_RULE,
     RUNTIME_NETWORK_RULE,
 )
+from coordinare.services.environment_scope_contest import ExclusionOffer, exclusion_offer
 from coordinare.services.environment_scope_reuse import inventory_digest as source_inventory_digest
 from coordinare.services.environment_shard_construction import (
     FIXED_RECORDS,
@@ -541,7 +542,7 @@ async def _probe_reply(data: dict[str, Any], raw: str, messages: list[dict[str, 
 
 
 REVIEW_FIELDS = frozenset({"verdict", "rationale", "sources", "findings", "decisions", "capability_unavailable",
-                           "criterion_rulings", "outcome_evidence", "root_fixes"})
+                           "criterion_rulings", "scope_contests", "outcome_evidence", "root_fixes"})
 
 
 def _normalize_review(reply: dict[str, Any], name: str) -> dict[str, Any]:
@@ -1103,8 +1104,8 @@ def _validated_assessment(
         manifest=manifest, proposal=proposal, reviewer_inputs=reviewer_reads)
     # Rulings are a review-part judgment checked before admission; the stored assessment keeps its own schema.
     return CoverageAssessment.model_validate({**proposal.model_dump(exclude={'findings', 'decisions', 'capability_unavailable',
-                                                                              'criterion_rulings', 'outcome_evidence',
-                                                                              'root_fixes'}),
+                                                                              'criterion_rulings', 'scope_contests',
+                                                                              'outcome_evidence', 'root_fixes'}),
         "schema_version": 2, "policy_version": "353-findings-v1",
         "finding_ledger": updated.model_dump(mode='json'), "finding_ledger_digest": updated.digest(), "symphony_name": manifest.symphony_name,
         "source_commit": manifest.source_commit, "manifest_digest": manifest.digest(),
@@ -1996,7 +1997,8 @@ def release_requests(ledger: FindingLedger, manifest: EnvironmentManifest, scope
 
 
 async def _reopen_for_release(attempt: _Attempt, criteria: list[str]) -> None:
-    """The reviewed scope is reopened so its independent reviewer rules on the release; the reviewer alone can grant it."""
+    """The reviewed scope is reopened so its independent reviewer rules on the release, and on any exclusion the
+    executable review contested; the scope's reviewer alone can grant either."""
     budget = attempt.budget
     try:
         budget.reserve_repair("scope")
@@ -2005,6 +2007,8 @@ async def _reopen_for_release(attempt: _Attempt, criteria: list[str]) -> None:
         await budget.flush()
         raise
     budget.release_requests = sorted(set(budget.release_requests) | set(criteria))
+    budget.exclusion_contests = sorted({*budget.exclusion_contests, *getattr(attempt, "scope_contests", ())})
+    attempt.scope_contests = []
     budget.scope_contract = None
     budget.scope_phase = "review"
     budget.scope_revision_base_digest = None
@@ -2150,6 +2154,8 @@ class _Attempt:
     reported_urls: set[str] = field(default_factory=set)
     # The delta the global (or only) delta author last returned, which a delta revision shows it again.
     delta_reply: dict[str, Any] | None = None
+    # Scope exclusions the last executable review contested, for the scope's own reviewer to rule on.
+    scope_contests: list[str] = field(default_factory=list)
 
 
 def _delta_plan(discovery: _Inspection, budget: AttemptBudget, prior_manifests: list[EnvironmentManifest]) -> DeltaPlan | None:
@@ -2332,6 +2338,10 @@ async def _settle_review(attempt: _Attempt, build: DividedConstruction | None, a
         return "delta_revised"
     await _checkpoint_finding_review(attempt.budget, assessment, assessment_data)
     if assessment.verdict == "accept":
+        if getattr(attempt, "scope_contests", None):
+            # The manifest is acceptable against the scope it has, and a reviewer contests what that scope left out:
+            # the scope's own reviewer rules before anything is accepted (raises ScopeReopenedError).
+            await _reopen_for_release(attempt, [])
         return "accept"
     await hold_if_not_converging(attempt.budget, "coverage")
     return "revise"
@@ -2540,7 +2550,8 @@ async def _revise(attempt: _Attempt, build: DividedConstruction | None, candidat
     else:
         _append_coverage_revision(attempt.messages, candidate, assessment, attempt.required_ids, attempt.obligation_ledger)
         attempt.discovery.revision_base = {'manifest': copy.deepcopy(candidate), 'finding_responses': []}
-    if released := release_requests(attempt.budget.finding_ledger, attempt.prior_manifests[-1], attempt.construction.require_scope()):
+    released = release_requests(attempt.budget.finding_ledger, attempt.prior_manifests[-1], attempt.construction.require_scope())
+    if released or attempt.scope_contests:
         await _reopen_for_release(attempt, released)
 
 
@@ -3609,6 +3620,9 @@ async def _divided_review(build: DividedConstruction | _ReviewPlan, attempt: _At
     identity, mapping_facts = coverage_identity(budget, attempt.identity), criterion_mapping_facts(
         manifest, [criterion.id for criterion in build.scope.definition.criteria if criterion.applicability == 'required'])
     standing = _repair_standing(attempt, manifest)
+    # A repair's review judges what the repair changed, and the reviewed scope stands: its packet is unchanged.
+    offer = exclusion_offer(build.scope.definition, budget,
+                            shown=standing is None and getattr(attempt, "delta", None) is None)
 
     async def judge(group: CheckGroup | None) -> tuple[str, _CoverageProposal, dict[str, str]]:
         owner = GLOBAL_OWNER if group is None else group.review_key
@@ -3628,8 +3642,8 @@ async def _divided_review(build: DividedConstruction | _ReviewPlan, attempt: _At
         inspection.bound_inputs = reviewed_scope_inputs(build.scope) if group is None else {}
         affected = {key for record in assigned for key in record.proposal.affected_ids}
         system = (native_review_instructions() + REVIEW_PART_PREAMBLE if budget.agent_context is not None
-                  else SOURCE_TOOLS + REVIEW_PART_PREAMBLE + EXECUTABLE_REVIEW_INSTRUCTIONS)
-        shared = {**base, 'manifest_digest': manifest.digest(), 'global_part': summary, 'probe_evidence': budget.probe_reports,
+                  else SOURCE_TOOLS + REVIEW_PART_PREAMBLE + EXECUTABLE_REVIEW_INSTRUCTIONS) + offer.note
+        shared = {**base, **offer.packet, 'manifest_digest': manifest.digest(), 'global_part': summary, 'probe_evidence': budget.probe_reports,
                   'untrusted_execution_history': history_for_review(manifest.model_dump(mode='json'),
                                                                     budget.execution_review_evidence),
                   **repaired_commands(manifest.model_dump(mode='json'), budget.execution_review_evidence), **trial_observations(budget),
@@ -3657,7 +3671,8 @@ async def _divided_review(build: DividedConstruction | _ReviewPlan, attempt: _At
             validate_review_part, inspection=inspection, owned=owned.get(owner, []), capacity=capacities[owner],
             known=ReviewIds(obligations, [record.id for record in ledger.records], rulings,
                             missing if group is None else (), ledger.records, owner=group.prefix if group else GLOBAL_OWNER,
-                            groups=groups, visible_checks=_visible_checks(group, part), release_checks=release_checks)),
+                            groups=groups, visible_checks=_visible_checks(group, part), release_checks=release_checks,
+                            contests=offer.rules)),
             candidate=manifest.model_dump(mode='json'), history=budget.execution_review_evidence,
             operator_edit=budget.operator_edit), requirements)
         # A matching brief is necessary but insufficient. A reviewer can cite installer commands
@@ -3670,7 +3685,8 @@ async def _divided_review(build: DividedConstruction | _ReviewPlan, attempt: _At
             _carry_review(budget, owner, saved, key, carry_key)
             return owner, proposal, inputs
         proposal, inputs = await run_agent(build.context, inspection, messages,
-            AgentTask('assessment', validate, decision_ids=owned.get(owner, []), review_requirements=requirements))
+            AgentTask('assessment', validate, decision_ids=owned.get(owner, []), review_requirements=requirements,
+                      contest_ids=offer.ids))
         save_part(budget, 'reviews', owner, key, data={'assessment': proposal.model_dump(mode='json')}, inputs=inputs,
                   cited=carry_key, evidence_digest=_review_evidence_digest(manifest, proposal))
         await budget.flush()
@@ -3680,10 +3696,16 @@ async def _divided_review(build: DividedConstruction | _ReviewPlan, attempt: _At
         return [item]
 
     parts = await run_pool([*groups, None], judge, budget=budget, split=whole, concurrency=build.concurrency)
-    reads = dict(reviewer.inputs)
-    for _owner, _proposal, inputs in parts:
-        reads.update(inputs)
-    return combine_review([(owner, proposal) for owner, proposal, _inputs in parts], ledger), reads
+    reads = {**reviewer.inputs, **{path: digest for _owner, _proposal, inputs in parts for path, digest in inputs.items()}}
+    return _combined_review(attempt, offer, [(owner, proposal) for owner, proposal, _inputs in parts], ledger), reads
+
+
+def _combined_review(attempt: _Attempt, offer: ExclusionOffer, parts: Sequence[tuple[str, _CoverageProposal]],
+                     ledger: FindingLedger) -> dict[str, Any]:
+    """One assessment of the manifest. What the parts contest of the scope's exclusions is kept beside it: that is the
+    scope reviewer's to rule on, whatever the parts judged of the manifest."""
+    attempt.scope_contests = offer.pending(proposal.scope_contests for _owner, proposal in parts)
+    return combine_review(parts, ledger)
 
 
 # What a review part's verdict does not rest on: the ledger's remaining finding capacity (it shrinks whenever any part

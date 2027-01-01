@@ -65,6 +65,7 @@ from coordinare.services.environment_repair_triage import is_admission
 from coordinare.services.environment_repeated_failure import REPEATED_FAILURE_INSTRUCTION
 from coordinare.services.environment_review_evidence import observation_count
 from coordinare.services.environment_scope import _ResponseReferenceError, released_criteria
+from coordinare.services.environment_scope_contest import ContestRules, contest_errors
 from coordinare.services.environment_shard_scope import (
     MIN_SPLIT,
     AgentContext,
@@ -1349,6 +1350,8 @@ class ReviewIds:
     groups: Sequence[CheckGroup] = ()
     visible_checks: frozenset[str] | None = None
     release_checks: frozenset[str] | None = None
+    # The scope exclusions this part may contest; None when it was shown none.
+    contests: ContestRules | None = None
 
 
 NO_REVIEW_IDS = ReviewIds()
@@ -1380,6 +1383,7 @@ def validate_review_part(data: dict[str, Any], *, inspection: SourceInspection, 
         errors.append({'code': 'review_citations_invalid', 'location': ['assessment', 'sources'],
                        'guidance': 'Cite only files indexed in mandatory_evidence or read with tools.'})
     errors.extend(release_target_errors(proposal, known.release_checks))
+    errors.extend(contest_errors(proposal.scope_contests, known.contests))
     errors.extend(_finding_reference_errors(proposal, inspection=inspection, obligation_ids=known.obligations))
     errors.extend(_foreign_finding_errors(proposal, known))
     errors.extend(duplicate_finding_errors(proposal, known.records))

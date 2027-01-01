@@ -204,6 +204,10 @@ class AttemptBudget:
     scope_revision_base_digest: str | None = None
     # Required criteria an executable review asked to release as a per-run network fetch, pending the scope review.
     release_requests: list[str] = field(default_factory=list, repr=False)
+    # Scope exclusions an executable review contests, pending the scope review, and those a scope review has ruled on
+    # in this attempt (environment_scope_contest).
+    exclusion_contests: list[str] = field(default_factory=list, repr=False)
+    exclusion_rulings: list[str] = field(default_factory=list, repr=False)
     scope_definition: ScopeDefinition | None = field(default=None, repr=False)
     # Sharded discovery: plan digest, completed shard summaries and reviewed shard criteria.
     scope_shards: dict[str, Any] | None = field(default=None, repr=False)

@@ -758,6 +758,10 @@ class RootFix(StrictModel):
     reason: str = Field(min_length=1, max_length=512)
 
 
+# A review names the few exclusions it has evidence against, never the list.
+MAX_SCOPE_CONTESTS = 16
+
+
 class CoverageAssessmentProposal(StrictModel):
     """A judgment about the exact manifest supplied in this isolated conversation."""
 
@@ -769,6 +773,9 @@ class CoverageAssessmentProposal(StrictModel):
     sources: list[str] = Field(min_length=1)
     # Required, one per daemon-named criterion, only when a repair scope is present (validated by discovery).
     criterion_rulings: list[CriterionRulingProposal] = Field(default_factory=list, max_length=MAX_LEDGER_FINDINGS)
+    # Scope exclusions this review contests, by the identifier the daemon showed it (an excluded operation's id or an
+    # unread area's path). Never a finding: the scope's own independent reviewer rules on them. Checked by discovery.
+    scope_contests: list[str] = Field(default_factory=list, max_length=MAX_SCOPE_CONTESTS)
     outcome_evidence: dict[str, list[OutcomeObservation]] = Field(default_factory=dict)
     root_fixes: dict[str, RootFix] = Field(default_factory=dict)
 

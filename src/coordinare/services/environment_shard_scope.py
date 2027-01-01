@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Unpack
 
 from coordinare_service_inference.environment.findings import FindingLedger
 from coordinare_service_inference.environment.inventory import InventoryEntry
+from coordinare_service_inference.environment.models import MAX_SCOPE_CONTESTS
 from coordinare_service_inference.environment.scope import (
     DECLARED_OPERATIONS_SCOPE,
     MAX_OPERATION_REFERENCES,
@@ -75,6 +76,7 @@ from coordinare.services.environment_findings import (
 from coordinare.services.environment_inspection import SourceInspection
 from coordinare.services.environment_obligations import REPAIR_CORRECTABLE
 from coordinare.services.environment_response_schema import (
+    constrain_scope_contests,
     constrain_source_criteria,
     final_response_schema,
     invoke_recorded,
@@ -114,6 +116,7 @@ from coordinare.services.environment_scope import (
     uninspected_sources_errors,
     unknown_applicability_errors,
 )
+from coordinare.services.environment_scope_contest import CONTEST_REVIEW_NOTE, contested
 from coordinare.services.environment_scope_investigation import (
     ScopeInvestigationResponseError,
     investigate_scope_requests,
@@ -491,6 +494,8 @@ class AgentTask:
     # An author's identity across this attempt's passes; a later pass is not made to re-read what it already read.
     read_key: str | None = None
     review_requirements: ReviewRequirements | None = None
+    # The scope exclusions an executable review part may contest; None when it may contest none.
+    contest_ids: Sequence[str] | None = None
 
     def schema(self, *, final: bool) -> dict[str, Any]:
         """Source tools only until the agent holds evidence, as in the single-conversation path."""
@@ -502,6 +507,8 @@ class AgentTask:
             return {'type': 'object', 'anyOf': [schema['anyOf'][-1]], '$defs': schema.get('$defs', {})}
         if self.envelope == 'scope_assessment' and self.criterion_ids is not None:
             constrain_source_criteria(schema, list(self.criterion_ids))
+        if self.envelope == 'assessment' and self.contest_ids:
+            constrain_scope_contests(schema, self.contest_ids, limit=MAX_SCOPE_CONTESTS)
         return schema
 
 
@@ -554,6 +561,8 @@ async def run_agent(context: AgentContext, inspection: SourceInspection, message
         schema = final_response_schema(task.envelope, review_decision_ids=task.decision_ids)
         if task.envelope == 'scope_assessment' and task.criterion_ids is not None:
             constrain_source_criteria(schema, list(task.criterion_ids))
+        if task.envelope == 'assessment' and task.contest_ids:
+            constrain_scope_contests(schema, task.contest_ids, limit=MAX_SCOPE_CONTESTS)
         phase = SourcePhase(envelope=task.envelope, schema=schema,
             source_commit=ledger.source_commit, validate=task.validate,
             role='reviewer' if task.envelope in {'assessment', 'scope_assessment', 'listing_triage'} else 'author',
@@ -1146,12 +1155,14 @@ class ShardedScope:
                        | {path for record in records for path in record['proposal']['sources']})
         resolved = resolved_elsewhere(ledger, owned, {*cited, *material.paths})
         focus = accepted_scope_review(self.budget, definition)
+        # The merge reviewer judges scope operation by operation, so a contested exclusion is its to rule on.
+        contests = contested(definition, self.budget) if preamble == MERGE_REVIEW_PREAMBLE else []
         return [{'role': 'system', 'content': source_navigation(inspection.budget)
                  + source_tool_guidance(inspection.budget, preamble) + REVIEW_INSTRUCTIONS
                  + source_tool_guidance(inspection.budget, PHASE_CONTRACT)
                  + SHARED_CONTEXT_NOTE + (RESOLVED_ELSEWHERE if resolved else '') + (ACCEPTED_SCOPE_NOTE if focus else '')
                  + ((DECLARED_REVIEW_NOTE if preamble == MERGE_REVIEW_PREAMBLE else SHARD_DECLARED_NOTE)
-                    if definition.operations else '')},
+                    if definition.operations else '') + (CONTEST_REVIEW_NOTE if contests else '')},
                 {'role': 'user', 'content': agent_context(
                     {'requested_scope': definition.requested_scope,
                      **({'declared_operations': [operation.model_dump(mode='json') for operation in definition.operations]}
@@ -1168,6 +1179,7 @@ class ShardedScope:
                     **({'accepted_scope_review': focus} if focus else {}),
                     'required_decision_ids': list(owned), 'finding_responses': responses, 'findings_capacity': capacity,
                     'release_requests': released,
+                    **({'exclusion_contests': contests} if contests else {}),
                     **({'exclusions': [item.model_dump(mode='json') for item in definition.exclusions],
                         'unread_unsure': [item.model_dump(mode='json') for item in definition.unread_unsure],
                         'consolidated': [item.model_dump(mode='json') for item in definition.consolidated]}

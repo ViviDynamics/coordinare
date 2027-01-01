@@ -113,6 +113,19 @@ def constrain_source_criteria(schema: dict[str, Any], criterion_ids: Sequence[st
     return schema
 
 
+def constrain_scope_contests(schema: dict[str, Any], contest_ids: Sequence[str], *, limit: int) -> dict[str, Any]:
+    """Offer scope_contests to a review part, limited to the exclusions it was shown; local validation stays
+    authoritative."""
+    properties = schema['$defs']['CoverageAssessmentProposal']['properties']
+    contests = {'type': 'array', 'maxItems': limit, 'items': {'type': 'string', 'enum': list(contest_ids)},
+                'description': 'Ids from scope_exclusions whose exclusion a source you read shows is wrong. Usually empty.'}
+    # Before the long evidence map, which a reviewer writes last.
+    schema['$defs']['CoverageAssessmentProposal']['properties'] = {
+        **{key: value for key, value in properties.items() if key != 'outcome_evidence'}, 'scope_contests': contests,
+        **({'outcome_evidence': properties['outcome_evidence']} if 'outcome_evidence' in properties else {})}
+    return schema
+
+
 def _review_constraints(declaration: dict[str, Any], phase: str, identifiers: Sequence[str] | None) -> None:
     definitions = declaration['$defs']
     if phase == 'scope_assessment':
@@ -120,6 +133,8 @@ def _review_constraints(declaration: dict[str, Any], phase: str, identifiers: Se
         return
     assessment = definitions['CoverageAssessmentProposal']
     decision = definitions['FindingDecisionProposal']
+    # Offered only to a review part told it may contest a scope exclusion (constrain_scope_contests).
+    assessment['properties'].pop('scope_contests', None)
     if identifiers is not None:
         assessment['properties']['decisions'].update(minItems=len(identifiers), maxItems=len(identifiers))
         assessment['properties']['findings']['maxItems'] = MAX_FINDINGS-len(identifiers)
