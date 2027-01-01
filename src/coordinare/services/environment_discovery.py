@@ -142,6 +142,7 @@ from coordinare.services.environment_obligations import (
     RETIRE_FAILED_CHECK,
     RETIREMENT_REVIEW,
     SAFE_ID,
+    executed_records,
     fixed_command_ids,
     fixed_commands,
     guard_repair_diff,
@@ -756,6 +757,36 @@ FIXED_RECORDS_GUIDANCE = (' fixed_records gives each named command exactly as it
                           'its id (only a longer timeout_seconds may differ), whatever an earlier answer of yours shows.')
 
 
+# Dettmore resume-056h: the full repair's author moved a passing install's tools to another directory and pointed
+# activation at it. The daemon put the install back as it ran, and the candidate was then refused because nothing
+# created the new directory. The correction named the directory but not the restoration, so the author, whose own
+# reply still showed an install creating it, sent the same reply again, and that repeat ended the attempt. Reviewers
+# were already told of restored records (daemon_restored_records); the author was not.
+RESTORED_COMMANDS_CODE = 'passing_command_restored'
+RESTORED_COMMANDS_GUIDANCE = (
+    'The daemon put each command in command_ids back exactly as it ran: it passed in the recorded execution, and a '
+    'passing command may not change. What this reply gave under that id was discarded, and the errors beside this one '
+    'judge the manifest with those commands as fixed_records shows them. Keep each one exactly so (only a longer '
+    'timeout_seconds may differ), and make activation, dependencies and every other record agree with them as they '
+    'stand: an activation path, for one, must name a directory these commands create.')
+
+
+def _restored_feedback(validate: object) -> list[dict[str, Any]]:
+    """The correction entry naming what the refused candidate's admission restored, once; none for another validator."""
+    return validate.restored_feedback() if isinstance(validate, _CandidateValidator) else []
+
+
+def _merge_admit(merged: dict[str, Any], budget: AttemptBudget, validate: Callable[[dict[str, Any]], Any]) -> None:
+    """Put back the executed commands a merged candidate changed, then admit it; a refusal's correction can name them."""
+    restored = restore_execution_commands(merged, budget.executed_manifests, budget.retirable_checks)
+    try:
+        validate(merged)
+    except (EnvironmentDiscoveryError, ValidationError):
+        if isinstance(validate, _CandidateValidator):
+            validate.restored_now.update(restored)
+        raise
+
+
 def _fixed_records(exc: EnvironmentDiscoveryError, budget: AttemptBudget) -> dict[str, dict[str, Any]]:
     """The executed records an execution_command_changed refusal names, as preservation accepts them.
 
@@ -809,7 +840,7 @@ def _admit_declaration(inspection: _Inspection, reply: dict[str, Any], validate:
         errors = _declaration_feedback(exc, inspection, budget)
     else:
         return True
-    _repair(messages, raw, errors, budget,
+    _repair(messages, raw, [*errors, *_restored_feedback(validate)], budget,
             context=CorrectionContext(_declared_key(inspection), not inspection.delta, budget.last_finish_reason))
     return False
 
@@ -1270,6 +1301,8 @@ class _CandidateValidator:
     endpoints: dict[int, dict[str, Any]] = field(default_factory=dict)
     # Sources the check authors read, beside the discovery's own: the unused image build rule reads compose files.
     group_sources: dict[str, str] = field(default_factory=dict)
+    # Commands the candidate now being admitted changed and the daemon put back; a refusal's correction names them.
+    restored_now: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         for previous in self.prior_manifests:
@@ -1334,8 +1367,9 @@ class _CandidateValidator:
         # is admitted: a refused reply leaves the ledger as it was, and accepted obligations still cannot be dropped.
         before = copy.deepcopy((self.required_ids, self.obligation_ledger.checks, self.obligation_ledger.install,
                                 self.obligation_ledger.lifecycle, self.obligation_ledger.coverage, self.endpoints))
+        self.restored_now = set()
         try:
-            return self._admit(data)
+            admitted = self._admit(data)
         except Exception:
             required, checks, install, lifecycle, coverage, self.endpoints = before
             for group, ids in self.required_ids.items():
@@ -1344,6 +1378,8 @@ class _CandidateValidator:
             self.obligation_ledger.checks, self.obligation_ledger.install = checks, install
             self.obligation_ledger.lifecycle, self.obligation_ledger.coverage = lifecycle, coverage
             raise
+        self.restored_now = set()
+        return admitted
 
     def retire_rewrites(self, data: dict[str, Any]) -> None:
         """Retire, in place, each failed executed check the candidate rewrote in place, as a delta repair does
@@ -1384,6 +1420,17 @@ class _CandidateValidator:
         if restored:
             self.budget.validation_codes.append("execution_command_restored")
             self.budget.restored_commands.update(restored)
+            self.restored_now.update(restored)
+
+    def restored_feedback(self) -> list[dict[str, Any]]:
+        """One correction entry for the commands the refused candidate's admission put back, each as it ran; taken
+        once, so a later refusal that restored nothing does not repeat it."""
+        restored, self.restored_now = sorted(self.restored_now), set()
+        if not restored:
+            return []
+        return [{'location': [], 'code': RESTORED_COMMANDS_CODE, 'command_ids': restored[:64],
+                 'guidance': RESTORED_COMMANDS_GUIDANCE,
+                 'fixed_records': executed_records(self.budget.executed_manifests, restored)}]
 
     def restore_operator_edits(self, data: dict[str, Any]) -> None:
         """In a debug resume with an operator edit, each edited record the candidate changed is put back exactly as the
@@ -2908,8 +2955,7 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
             if isinstance(validate, _CandidateValidator):
                 # A rewritten failed check is retired and replaced before restoration would put it back as it ran.
                 validate.retire_rewrites(merged)
-            restore_execution_commands(merged, budget.executed_manifests, budget.retirable_checks)
-            validate(merged)
+            _merge_admit(merged, budget, validate)
         except (EnvironmentDiscoveryError, ValidationError) as exc:
             failure = exc
             promoted = _promoted_sources(folded, global_data)
@@ -2945,7 +2991,8 @@ async def _divided_candidate(build: DividedConstruction, attempt: _Attempt,
                 for prefix, (_group, part) in parts.items():
                     build.previous[prefix] = part.model_dump(mode='json')
                 # The correction is for the global author's manifest envelope, whatever the check authors last set.
-                _repair(messages, _json({'manifest': global_data}), errors, budget, context=CorrectionContext('manifest'))
+                _repair(messages, _json({'manifest': global_data}), [*errors, *_restored_feedback(validate)], budget,
+                        context=CorrectionContext('manifest'))
                 global_data = None
                 # A narrow repair re-authors only the global part and the groups its new part no longer admits.
                 correcting = build.narrow is not None

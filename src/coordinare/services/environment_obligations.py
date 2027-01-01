@@ -439,6 +439,31 @@ def _restored(item: dict[str, Any], old: Command, restored: list[str], retirable
     return record
 
 
+# How much of the restored records one correction shows; every restored id is always named.
+RESTORED_RECORDS_SHOWN = 32
+RESTORED_RECORD_CHARS = 32768
+
+
+def executed_records(executed: Sequence[EnvironmentManifest], ids: Collection[str]) -> dict[str, dict[str, Any]]:
+    """Each named install, check or service command as the latest execution holding it ran it, installs first, within
+    RESTORED_RECORDS_SHOWN records and RESTORED_RECORD_CHARS of JSON."""
+    installs: dict[str, dict[str, Any]] = {}
+    others: dict[str, dict[str, Any]] = {}
+    for manifest in executed:
+        installs.update({command.id: command.model_dump(mode="json") for command in manifest.install if command.id in ids})
+        phases = [getattr(service, phase) for service in manifest.services for phase in ("init", "start", "health", "stop")]
+        others.update({command.id: command.model_dump(mode="json")
+                       for command in [*manifest.checks, *phases] if command is not None and command.id in ids})
+    shown: dict[str, dict[str, Any]] = {}
+    room = RESTORED_RECORD_CHARS
+    for identifier, record in [*sorted(installs.items()), *sorted(others.items())]:
+        size = len(json.dumps(record))
+        if len(shown) < RESTORED_RECORDS_SHOWN and size <= room:
+            shown[identifier] = record
+            room -= size
+    return shown
+
+
 def restore_execution_commands(data: dict[str, Any], executed: Sequence[EnvironmentManifest],
                                retirable: Collection[str] = (), *, only: Collection[str] | None = None,
                                installs: bool = False) -> list[str]:
