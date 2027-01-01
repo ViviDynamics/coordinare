@@ -42,7 +42,9 @@ async def test_reviewer_receives_all_mandatory_contents_before_first_call():
         capabilities=CAPABILITIES, fetch=fetch, chat=chat)
     assert len(review_calls) == 1
     # The author's own repeated bindings are verified once per inspection; every role still fetches independently.
-    assert {path: fetched.count(path) for path in files} == {path: (7 if path == PATH else 4) for path in files}
+    # Files the author read beyond the scope are fetched by the author and the manifest reviewer only: the accepted
+    # scope is not reviewed again for them (ruling 2027-01-01).
+    assert {path: fetched.count(path) for path in files} == {path: (5 if path == PATH else 2) for path in files}
     assert review.inputs == manifest.inputs
 
 
@@ -104,13 +106,15 @@ async def test_revised_candidate_prefetches_expanded_input_set():
             return json.dumps({'tool':'read_file', 'path':PATH})
         if 'coverage_revision' in json.loads(messages[-1]['content']):
             return json.dumps({'tool':'read_file', 'path':'additional'})
-        return json.dumps({'manifest':candidate(), 'finding_responses': finding_responses() if context['finding_ledger']['records'] else []})
+        revising = any('coverage_revision' in message['content'] for message in messages if message['role'] == 'user')
+        return json.dumps({'manifest':candidate(), 'finding_responses': finding_responses() if revising else []})
     _, review = await discover_and_review(symphony_name='suite', commit=COMMIT, paths=list(files),
         capabilities=CAPABILITIES, fetch=fetch, chat=chat)
     assert review_starts == [{PATH}, {PATH, 'additional'}]
     assert set(review.inputs) == set(files)
-    assert fetched.count(PATH) == 8
-    assert fetched.count('additional') == 5
+    # One reviewer read, the author's read while revising and the second review's prefetch: no scope review repeats.
+    assert fetched.count(PATH) == 6
+    assert fetched.count('additional') == 3
 
 
 @pytest.mark.asyncio
@@ -130,11 +134,12 @@ async def test_additional_review_reads_cannot_bypass_context_cap():
         await discover_and_review(symphony_name='suite', commit=COMMIT, paths=[PATH, 'additional'],
             capabilities=CAPABILITIES, fetch=fetch, chat=chat, budget=budget,
             limits=DiscoveryLimits(max_review_context_bytes=100000, max_file_bytes=400000))
-    assert exc.value.code == 'scope_review_context_limit'
-    assert budget.scope_phase == 'review' and budget.scope_contract is None
-    assert budget.coverage_revisions == 1
+    # The manifest review's own cap refuses the read; the accepted scope is not reopened for it (ruling 2027-01-01).
+    assert exc.value.code == 'review_context_limit'
+    assert budget.scope_phase == 'accepted' and budget.scope_contract is not None
+    assert budget.coverage_revisions == 0
     assert review_calls == 1
-    assert budget.mandatory_inputs_delivered == 2
+    assert budget.mandatory_inputs_delivered == 1
 
 
 @pytest.mark.asyncio

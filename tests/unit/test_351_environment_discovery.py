@@ -143,8 +143,9 @@ async def test_review_can_inspect_additional_repository_evidence():
         return json.dumps({'manifest': manifest_proposal(candidate())})
     manifest, assessment = await discover(chat, budget=budget)
     assert assessment.verdict == "accept"
-    assert 'other/evidence' in manifest.scope_contract.all_inputs
-    assert budget.coverage_revisions == 1
+    # Ruling 2027-01-01: the file is evidence of this review and the accepted scope stands, with no revision spent.
+    assert 'other/evidence' in assessment.inputs and 'other/evidence' not in manifest.scope_contract.all_inputs
+    assert budget.coverage_revisions == 0 and budget.scope_revisions == 0
 
 
 @pytest.mark.asyncio

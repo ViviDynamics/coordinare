@@ -81,8 +81,9 @@ async def test_discovery_accepts_aggregate_and_escaped_inputs_within_shared_docu
 async def test_reviewer_can_read_more_context_than_the_verifier_transfer_budget():
     manifest, assessment = await _discover({"evidence": "tool must be usable"}, "x" * (256 * 1024))
     assert assessment.verdict == "accept"
-    assert set(manifest.inputs) == {"evidence", "additional-context"}
-    assert "additional-context" in manifest.scope_contract.all_inputs
+    # Ruling 2027-01-01: what only the reviewer read is evidence of its review. The scope and the manifest stand.
+    assert set(manifest.inputs) == {"evidence"}
+    assert "additional-context" not in manifest.scope_contract.all_inputs
     assert "additional-context" in assessment.inputs
 
 

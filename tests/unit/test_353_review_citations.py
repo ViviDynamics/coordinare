@@ -79,7 +79,7 @@ async def test_correcting_citations_can_read_additional_pinned_evidence():
     valid = assessment(candidate())
     valid['assessment']['sources'].append('other/evidence')
     replies = Replies([{'tool':'read_file', 'path':PATH}, {'manifest':candidate()},
-        invalid_review('accept'), {'tool':'read_file', 'path':'other/evidence'}, {'manifest': candidate()}, valid])
+        invalid_review('accept'), {'tool':'read_file', 'path':'other/evidence'}, valid])
     budget = AttemptBudget()
     _, review = await run(replies, budget=budget)
     assert set(review.sources) == {PATH, 'other/evidence'}

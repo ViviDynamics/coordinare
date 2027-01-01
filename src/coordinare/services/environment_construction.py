@@ -74,10 +74,11 @@ class ReviewedConstruction:
                     'are daemon-owned. Supply one complete executable manifest.'}
 
     def delta_scope_refusal(self, path: str) -> dict[str, str] | None:
-        """A delta repair reads only the reviewed scope: a source outside it would reopen scope review, which a delta
-        cannot survive (nare-native-017's delta read one test file outside scope, was rejected, and the full repair
-        it fell back to spent the rest of the attempt). The read is answered instead, so the delta goes on in scope;
-        a repair that needs the source fails as a delta and the full repair, which may reopen scope, takes over."""
+        """A delta repair reads only the reviewed scope. When this was written a source outside it reopened scope
+        review, which a delta cannot survive (nare-native-017's delta read one test file outside scope, was rejected,
+        and the full repair it fell back to spent the rest of the attempt). Such a read no longer reopens the scope,
+        but a delta still repairs failed commands from the sources already reviewed: the read is answered, the delta
+        goes on in scope, and a repair that needs the source fails as a delta so the full repair takes over."""
         scope = self.budget.scope_contract
         if not self.budget.repair_delta or scope is None or path in scope.all_inputs:
             return None
@@ -86,6 +87,7 @@ class ReviewedConstruction:
                             'from the scope sources and execution feedback you have.'}
 
     async def observe_sources(self, inputs: dict[str, str]) -> None:
+        """Sources an author or the manifest reviewer has read: each must agree with the reviewed scope's snapshot."""
         scope = self.budget.scope_contract
         if scope is None:
             self.context()
@@ -94,16 +96,15 @@ class ReviewedConstruction:
             message = 'source evidence differs from reviewed scope'
             raise EnvironmentDiscoveryError(message, code='source_identity')
         additional = {path: digest for path, digest in inputs.items() if path not in scope.all_inputs}
-        if not additional:
+        if not additional or additional.items() <= self.budget.scope_inputs.items():
             return
-        self.budget.reserve_repair('coverage')
+        # Maintainer ruling 2027-01-01 (Dettmore native-055): a source read outside the reviewed scope no longer
+        # reopens the scope review. Each such read cost a coverage revision, a fresh scope review and every author
+        # starting over: five of that run's eight revisions went to it and the manifest was reviewed four times. The
+        # file becomes a manifest input, which the manifest's independent reviewer must read (it is no input the scope
+        # review read for it), and the accepted scope stands. A release is still the scope reviewer's to grant.
         self.retain_inputs(additional)
-        self.budget.scope_contract = None
-        self.budget.scope_phase = "review"
-        self.budget.scope_revision_base_digest = None
         await self.budget.flush()
-        await self.prepare()
-        raise ScopeReopenedError
 
     def admit(self, candidate: dict[str, Any], inspected: dict[str, str]) -> EnvironmentManifest:
         proposal = EnvironmentManifestProposal.model_validate(candidate)

@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import copy
 import time
+from types import SimpleNamespace
 
 import pytest
 
 from coordinare.services.environment_attempt import AttemptBudget, EnvironmentDiscoveryError
-from coordinare.services.environment_discovery import DiscoveryLimits
+from coordinare.services.environment_discovery import DiscoveryLimits, _reopen_for_release
 from coordinare.services.environment_repair import (
     begin_attempt,
     restart_environment_attempt,
@@ -305,13 +306,13 @@ async def test_legacy_accepted_scope_migration_does_not_bypass_identity_validati
 
 
 @pytest.mark.asyncio
-async def test_new_construction_source_reopens_fresh_review_with_durable_original_budget(tmp_path):
+async def test_a_source_read_outside_the_reviewed_scope_is_kept_without_reopening_the_review(tmp_path):
+    """Dettmore native-055 (ruling 2027-01-01): each such read reopened the scope review, charged a coverage revision
+    and restarted every author; five of the run's eight revisions went to it. The accepted scope now stands and the
+    file is retained as an input the manifest's reviewer reads."""
     import hashlib
 
-    from coordinare.services.environment_construction import (
-        ReviewedConstruction,
-        ScopeReopenedError,
-    )
+    from coordinare.services.environment_construction import ReviewedConstruction
     from tests.unit.test_353_discovery_repair import CAPABILITIES
     from tests.unit.test_353_scope_contract import SOURCES
 
@@ -323,19 +324,24 @@ async def test_new_construction_source_reopens_fresh_review_with_durable_origina
     expiry = cache.environment_attempt['expires_at']
     async def fetch(path):
         return SOURCES.get(path)
-    chats = Replies([review(sources=list(SOURCES))])
+    chats = Replies([])
     construction = ReviewedConstruction(('suite', COMMIT), list(SOURCES), fetch, chats, DiscoveryLimits(), budget, CAPABILITIES)
-    with pytest.raises(ScopeReopenedError):
-        await construction.observe_sources({'odd/nest': hashlib.sha256(SOURCES['odd/nest'].encode()).hexdigest()})
+    digest = hashlib.sha256(SOURCES['odd/nest'].encode()).hexdigest()
+    await construction.observe_sources({'odd/nest': digest})
+    await construction.observe_sources({'odd/nest': digest})  # read again: nothing more to keep
     assert budget.scope_contract is not None and budget.scope_phase == 'accepted'
-    assert budget.scope_contract.digest() != original.digest()
-    assert budget.scope_contract.definition == original.definition
-    assert len(budget.scope_contract.finding_ledger.reviews) == 2
-    assert 'odd/nest' in budget.scope_contract.all_inputs
-    assert len(chats.messages) == 1 and 'Independently review source-defined scope' in chats.messages[0][0]['content']
-    assert cache.environment_attempt['coverage_revisions'] == 1 and budget.coverage_revisions == 1
+    assert budget.scope_contract.digest() == original.digest()
+    assert len(budget.scope_contract.finding_ledger.reviews) == 1 and chats.messages == []
+    assert 'odd/nest' not in budget.scope_contract.all_inputs
+    assert budget.scope_inputs['odd/nest'] == digest
+    assert cache.environment_attempt['scope_inputs']['odd/nest'] == digest
+    assert cache.environment_attempt['coverage_revisions'] == 0 and budget.coverage_revisions == 0
     assert cache.environment_attempt['expires_at'] == expiry
     assert cache.environment_attempt['scope_contract'] == budget.scope_contract.model_dump(mode='json')
+    # The snapshot is still one: the same path at another digest is refused.
+    with pytest.raises(EnvironmentDiscoveryError) as caught:
+        await construction.observe_sources({'odd/nest': '0' * 64})
+    assert caught.value.code == 'source_identity'
 
 
 @pytest.mark.asyncio
@@ -364,16 +370,21 @@ async def test_reopened_source_review_crash_retains_consumption_and_resumes_with
     budget.stage = stage
     budget.checkpoint = crash_checkpoint
     construction = ReviewedConstruction(('suite', COMMIT), list(SOURCES), fetch, Replies([]), DiscoveryLimits(), budget, CAPABILITIES)
+    # A source read outside the scope no longer reopens its review (ruling 2027-01-01); a release request still does.
+    await construction.observe_sources({'odd/nest': hashlib.sha256(SOURCES['odd/nest'].encode()).hexdigest()})
+    released = [budget.scope_contract.definition.criteria[0].id]
     with pytest.raises(Crash):
-        await construction.observe_sources({'odd/nest': hashlib.sha256(SOURCES['odd/nest'].encode()).hexdigest()})
-    assert cache.environment_attempt['coverage_revisions'] == 1
+        await _reopen_for_release(SimpleNamespace(budget=budget, construction=construction), released)
+    assert cache.environment_attempt['scope_revisions'] == 1 and cache.environment_attempt['coverage_revisions'] == 0
     assert cache.environment_attempt['diagnostics']['stage'] == stage
     resumed = begin_attempt(cache, DiscoveryLimits(), outer_seconds=3600)
     resumed.checkpoint = lambda: checkpoint(cache, resumed)
+    assert resumed.release_requests == released
     replies = Replies([review(sources=list(SOURCES))])
     construction.budget, construction.chat = resumed, replies
     await construction.prepare()
     assert len(replies.messages) == 1 and 'Independently review source-defined scope' in replies.messages[0][0]['content']
-    assert resumed.coverage_revisions == 1 and resumed.calls == 4
+    assert resumed.scope_revisions == 1 and resumed.coverage_revisions == 0 and resumed.calls == 4
+    assert resumed.release_requests == []
     assert cache.environment_attempt['expires_at'] == expiry
     assert 'odd/nest' in resumed.scope_contract.all_inputs

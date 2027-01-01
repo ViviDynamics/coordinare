@@ -250,8 +250,8 @@ class _FixedScopeConstruction(ReviewedConstruction):
 
 class _AdmissionRepairConstruction(_FixedScopeConstruction):
     """An admission repair's construction: its scope is the reused one, reviewed afresh and never authored, but its
-    manifest is authored, so a source read outside that scope reopens the scope review as discovery's does, charging
-    a coverage revision."""
+    manifest is authored, so a source read outside that scope is kept as discovery keeps it: an input of the manifest
+    review, with the reviewed scope standing."""
 
     async def observe_sources(self, inputs: dict[str, str]) -> None:
         await ReviewedConstruction.observe_sources(self, inputs)
