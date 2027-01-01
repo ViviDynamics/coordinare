@@ -141,6 +141,7 @@ async def test_a_shard_author_held_on_invalid_evidence_calls_starts_once_more_as
     """nare-native-046: one shard author's first reply spent its invalid-evidence allowance and held the run."""
     from coordinare_service_inference.environment.findings import FindingLedger
 
+    from coordinare.services import environment_shard_scope as shard_scope
     from coordinare.services.environment_agent import EnvironmentAgentContext
     from coordinare.services.environment_scope import _Request
     from coordinare.services.environment_shard_scope import ShardedScope
@@ -158,27 +159,68 @@ async def test_a_shard_author_held_on_invalid_evidence_calls_starts_once_more_as
                        entries=ENTRIES)
     scope = ShardedScope(request, ENTRIES, PLAN, 1)
     await scope.load_spine()
-    tasks = []
+    sessions = []
 
-    async def agent_phase(_inspection, _messages, task):
-        tasks.append(task.instance_id)
-        if len(tasks) == 1:
+    async def source_phase(_inspection, _messages, phase):
+        sessions.append((phase.role, phase.instance_id))
+        if len(sessions) == 1:
             raise EnvironmentDiscoveryError('Invalid evidence-call allowance exhausted.', code='agent_evidence_call_limit')
         raise EnvironmentDiscoveryError('held again', code='agent_evidence_call_limit')
 
-    monkeypatch.setattr(scope, 'agent_phase', agent_phase)
+    monkeypatch.setattr(shard_scope, 'run_source_phase', source_phase)
     shard = PLAN.shards[0]
     with pytest.raises(EnvironmentDiscoveryError, match='held again'):
         await scope.author_shard(shard)
-    assert tasks == ['', f'restart:{shard.id}']
-    assert 'shard_author_restarted' in budget.validation_codes
+    assert sessions == [('author', ''), ('author', 'restart:')]
+    assert budget.validation_codes.count('author_restarted') == 1
 
-    async def other_hold(_inspection, _messages, task):
-        tasks.append(task.instance_id)
+    async def other_hold(_inspection, _messages, phase):
+        sessions.append((phase.role, phase.instance_id))
         raise EnvironmentDiscoveryError('deadline', code='attempt_deadline')
 
-    monkeypatch.setattr(scope, 'agent_phase', other_hold)
-    tasks.clear()
+    monkeypatch.setattr(shard_scope, 'run_source_phase', other_hold)
+    sessions.clear()
     with pytest.raises(EnvironmentDiscoveryError, match='deadline'):
         await scope.author_shard(shard)
-    assert tasks == ['']
+    assert sessions == [('author', '')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('envelope', 'expected'), [
+    ('shard_checks', [('author', 'group:c01'), ('author', 'restart:group:c01')]),
+    ('assessment', [('reviewer', 'group:c01')]),
+])
+async def test_every_author_held_on_invalid_evidence_calls_starts_once_more_and_no_reviewer_does(
+        monkeypatch, envelope, expected):
+    """Dettmore native-057: a check group author spent its invalid-evidence allowance and held the attempt in
+    executable_checks, because only scope shard authors were started again. A reviewer's hold still stands."""
+    from coordinare_service_inference.environment.findings import FindingLedger
+
+    from coordinare.services import environment_shard_scope as shard_scope
+    from coordinare.services.environment_agent import EnvironmentAgentContext
+    from coordinare.services.environment_shard_scope import AgentContext, AgentTask, run_agent
+    from tests.unit.test_353_discovery_repair import COMMIT
+    from tests.unit.test_353_shard_scope import LIMITS
+
+    budget = AttemptBudget()
+    budget.finding_ledger = FindingLedger(source_commit=COMMIT)
+    budget.agent_context = EnvironmentAgentContext(object(), 'restart', 'a' * 64)
+    sessions = []
+
+    async def source_phase(_inspection, _messages, phase):
+        sessions.append((phase.role, phase.instance_id))
+        if len(sessions) == 1:
+            raise EnvironmentDiscoveryError('Invalid evidence-call allowance exhausted.', code='agent_evidence_call_limit')
+        return 'answer'
+
+    monkeypatch.setattr(shard_scope, 'run_source_phase', source_phase)
+    task = AgentTask(envelope, lambda data: data, instance_id='group:c01')
+    messages = [{'role': 'system', 'content': 's'}, {'role': 'user', 'content': '{}'}]
+    if len(expected) == 1:
+        with pytest.raises(EnvironmentDiscoveryError) as held:
+            await run_agent(AgentContext(budget, LIMITS, None), object(), messages, task)
+        assert held.value.code == 'agent_evidence_call_limit' and 'author_restarted' not in budget.validation_codes
+    else:
+        assert await run_agent(AgentContext(budget, LIMITS, None), object(), messages, task) == 'answer'
+        assert budget.validation_codes == ['author_restarted']
+    assert sessions == expected

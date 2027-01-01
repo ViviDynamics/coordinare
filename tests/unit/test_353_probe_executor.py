@@ -164,7 +164,9 @@ def test_probe_expands_environment_references_and_rejects_unknown_secrets():
     results = json.loads(result.stdout)
     assert '${PATH}' not in results[0]['output']
     assert '/' in results[0]['output']
-    assert results[1]['status'] == 'execution_error'
+    # Never run: the reference is reported as that probe's own result (resume-056d), by name and with no value.
+    assert results[1]['status'] == 'completed' and results[1]['exit_code'] == 127
+    assert results[1]['output'].startswith('unresolved environment reference ${SECRET_TOKEN}: the command did not run.')
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,8 @@ from coordinare.services.environment_probes import (
     ProbePlan,
     ProbeReport,
     probe_batch_timeout,
-    validate_probe_report,
+    validate_probe_identity,
+    validate_probe_observations,
 )
 from coordinare.services.environment_repair import abandon_probe, finish_probe, reserve_probe
 from coordinare.services.environment_source_provider import (
@@ -97,7 +98,7 @@ async def run_owned_probe(plan: ProbePlan, *, context: ProbeServiceContext) -> P
     async with asyncio.timeout_at(budget.deadline):
         await inspection.bind_verified(plan.inputs, phase="probe")
     report = await _run_batch(plan, context)
-    validate_probe_report(plan, report)
+    validate_probe_identity(plan, report)
     sanitized = report.model_copy(
         update={
             "results": [
@@ -107,6 +108,16 @@ async def run_owned_probe(plan: ProbePlan, *, context: ProbeServiceContext) -> P
         },
     )
     sanitized = ProbeReport.model_validate(sanitized.model_dump())
+    try:
+        validate_probe_observations(sanitized)
+    except EnvironmentDiscoveryError:
+        # The batch ran for this plan and its guest is gone, so the reservation is settled though nothing reusable was
+        # seen. Dettmore resume-056d raised here instead: the author's receipt stayed pending, the attempt held with
+        # agent_effect_pending and no detail, and the probe that failed was on no record. The caller settles its
+        # receipt on the returned report and then names the probe and the cause from it.
+        abandon_probe(cache, budget, plan, reason="observation_incomplete", cleanup_confirmed=True)
+        await budget.flush()
+        return sanitized
     finish_probe(cache, sanitized)
     await budget.flush()
     return sanitized

@@ -902,9 +902,10 @@ def reserve_probe(cache: EnvCacheState, plan: ProbePlan) -> None:
 
 
 def abandon_probe(cache: EnvCacheState, budget: AttemptBudget, plan: ProbePlan, *,
-                  reason: Literal['authorization_interrupted', 'cleanup_reconciled'],
+                  reason: Literal['authorization_interrupted', 'cleanup_reconciled', 'observation_incomplete'],
                   cleanup_confirmed: bool) -> None:
-    """Retain a cleaned reservation without refunding it or inventing a report."""
+    """Retain a cleaned reservation without refunding it or inventing a report. A batch that ran and saw nothing is
+    recorded under its own code, whatever the attempt last held on."""
     journal = journal_for(cache)
     history = [item.model_dump(mode='json') for item in journal.probe_abandonments]
     if (cleanup_confirmed is not True or journal.probe_owner != plan.digest()
@@ -913,7 +914,8 @@ def abandon_probe(cache: EnvCacheState, budget: AttemptBudget, plan: ProbePlan, 
             or budget.probe_batches != journal.probe_batches or budget.probe_abandonments != history):
         _refuse('pending probe ownership differs', code='probe_reservation_invalid')
     record = ProbeAbandonment(plan=plan, plan_digest=plan.digest(), reason=reason,
-                             error_code=budget.error_code or 'probe_authorization_interrupted',
+                             error_code=('probe_observation_incomplete' if reason == 'observation_incomplete'
+                                         else budget.error_code or 'probe_authorization_interrupted'),
                              recorded_at=time.time(), cleanup_confirmed=True)
     journal.probe_abandonments.append(record)
     journal.probe_owner = None

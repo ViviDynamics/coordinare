@@ -208,12 +208,15 @@ class ClosureAuthor(AuthorRecorder):
                 self.review_contexts.append(context)
             data = json.loads(await super().__call__(messages))
             if 'assessment' in data and self.verdict == 'revise':
-                # The first review opens a finding; each later one keeps it open.
+                # The first review opens a finding; each later one keeps it open. It names the check the repair
+                # narrowed: a repair's review judges what the repair changed, and an objection naming no record is
+                # set aside (maintainer ruling 2027-01-01).
                 ledger = context.get('finding_ledger') or {}
                 open_ids = [record['id'] for record in ledger.get('records') or []]
                 data['assessment'].update(verdict='revise', findings=[] if open_ids else [{
                     'category': 'coverage', 'sources': ['guide'],
-                    'issue': 'The narrowed payload check must still read the payload', 'affected_ids': []}],
+                    'issue': 'The narrowed payload check must still read the payload',
+                    'affected_ids': context['repair_review']['reviewable_ids'][:1]}],
                     decisions=[{'finding_id': identifier, 'status': 'open', 'rationale': 'Still unproven.',
                                 'sources': ['guide'], 'duplicate_of': None} for identifier in open_ids])
             return json.dumps(data)

@@ -11,8 +11,15 @@ import sys
 import time
 from typing import Any
 
-from coordinare_service_inference.environment.models import environment_order
-from coordinare_service_inference.environment.runner import _expand, command_tmpdir
+from coordinare_service_inference.environment.models import (
+    UNRESOLVED_PROBE_REFERENCE,
+    environment_order,
+)
+from coordinare_service_inference.environment.runner import (
+    _expand,
+    _unresolved_name,
+    command_tmpdir,
+)
 
 from .runtime_cli import run_cli
 from .runtime_observation import PrivateTeardownError, observe_private
@@ -93,8 +100,14 @@ def execute(command: dict[str, Any], seconds: float, *, runtime_env: dict[str, s
         # than ENOENT. nare-native-012 lost its probe batch to reading that as a probe machinery failure.
         result.update(status="completed", exit_code=127,
                       output="executable or working directory unavailable or not accessible to this user")
-    except (OSError, ValueError):
-        result["output"] = "probe process or environment could not be resolved"
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, ValueError) and (name := _unresolved_name(exc)):
+            # The command as written cannot start, which is what an install carrying it would meet: the author's to
+            # correct, with the other probes' observations kept. Dettmore resume-056d lost its batch, and the attempt,
+            # to dpkg-query's own ${Package} format text read as a probe machinery failure.
+            result.update(status="completed", exit_code=127, output=UNRESOLVED_PROBE_REFERENCE.format(name=name.strip()))
+        else:
+            result["output"] = "probe process or environment could not be resolved"
     finally:
         if process is not None:
             with contextlib.suppress(ProcessLookupError):

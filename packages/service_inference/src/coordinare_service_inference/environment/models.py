@@ -174,6 +174,14 @@ class Command(StrictModel):
         return value
 
 
+# What a probe author is told about a ${NAME} nothing supplies, before the batch runs or as that probe's own result.
+# {name} is the reference as written, for example ${Package}; no value is ever named.
+UNRESOLVED_PROBE_REFERENCE = (
+    "unresolved environment reference {name}: the command did not run. ${{NAME}} is replaced before the command starts "
+    "and nothing supplies this name. Write $name for a shell-local variable, declare the variable in this command's "
+    "env, or for a tool's own format text keep the dollar sign and the brace apart (in a shell, '$''{{Package}}').")
+
+
 class ProbeCommand(Command):
     """The command vocabulary restricted to independent required observations."""
 

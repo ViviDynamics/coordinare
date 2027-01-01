@@ -177,6 +177,7 @@ from coordinare.services.environment_proposal_patch import (
     PATCH_INSTRUCTION,
     apply_patch,
 )
+from coordinare.services.environment_repair_standing import repair_standing, settle_standing
 from coordinare.services.environment_repair_triage import (
     GLOBAL,
     RepairTriage,
@@ -279,6 +280,8 @@ if TYPE_CHECKING:
     from coordinare_service_inference.environment.findings import FindingRecord
     from coordinare_service_inference.environment.inventory import InventoryEntry
     from coordinare_service_inference.environment.scope import ScopeContract
+
+    from coordinare.services.environment_repair_standing import RepairStanding
 
 
 EVIDENCE_ON_DEMAND = (
@@ -728,7 +731,9 @@ def _patch_error(error: dict[str, Any], exc: EnvironmentDiscoveryError, reply: d
 PROBE_TOOL_DESCRIPTION = (
     'Execute a bounded, source-cited capability probe under domain policy. A probe observes the base image in a fresh '
     'carrier with no network: {cache} is empty and read-only, never an earlier install\'s cache, so installed tools '
-    'are not there. TMPDIR is the same container-local directory manifest commands get.')
+    'are not there. TMPDIR is the same container-local directory manifest commands get. ${NAME} is replaced before a '
+    'command starts, so it must name a variable that command\'s env declares (or PATH, HOME, TMPDIR, LANG); write $name '
+    'for a shell-local variable.')
 
 # Probe refusals an author may receive in one session before the phase holds with probe_limit_ignored.
 MAX_REFUSED_PROBES = 3
@@ -1677,10 +1682,26 @@ async def attempt_outcome(budget: AttemptBudget,
             diagnostics(budget.summary())
 
 
+def _repair_base(options: _DiscoveryOptions) -> EnvironmentManifest | None:
+    """The manifest a repair starts from: the attempt's established candidate, else the one the caller passes.
+
+    A delta repair is always measured against the manifest that failed. Dettmore resume-056b: one reviewer request of
+    four failed while the delta's draft was under review, the attempt resumed, and the draft (the established candidate
+    by then) was taken as the delta's base. Its digest is not the triage's, so the delta was refused as stale and a full
+    repair rewrote the manifest: the authored delta and three finished review parts were discarded. From the failed
+    manifest, the resumed attempt replays the saved delta and the finished review parts and asks only for what is
+    missing."""
+    budget = cast("AttemptBudget", options.budget)
+    failed, triage = options.previous_manifest, budget.repair_triage
+    if budget.repair_delta and failed is not None and triage is not None and failed.digest() == triage.manifest_digest:
+        return failed
+    return budget.coverage_manifest or failed
+
+
 async def _initial_repair(
     messages: list[dict[str, str]], options: _DiscoveryOptions, discovery: _Inspection, commit: str,
 ) -> tuple[list[EnvironmentManifest], dict[str, set[str]]]:
-    previous = cast("AttemptBudget", options.budget).coverage_manifest or options.previous_manifest
+    previous = _repair_base(options)
     if previous is not None and (previous.source_commit != commit or previous.inventory_digest != discovery.inventory_digest):
         message = "repair source identity changed"
         raise EnvironmentDiscoveryError(message, code="source_identity")
@@ -2359,30 +2380,51 @@ def _remember_round(attempt: _Attempt, assessment: CoverageAssessment) -> None:
     record_round(budget, "coverage", ledger.open_ids(), assessment.verdict, merged=merged_onto(ledger))
 
 
+def _repair_standing(attempt: _Attempt, manifest: EnvironmentManifest) -> RepairStanding | None:
+    """The standing of this candidate's records in an execution repair's review; None in any other review."""
+    # The manifest the triage was made on is the one review accepted and the installer ran, as _review_requirements
+    # reads it.
+    triage = attempt.budget.repair_triage
+    accepted = getattr(getattr(attempt, "options", None), "previous_manifest", None)
+    if triage is None or accepted is None or accepted.digest() != triage.manifest_digest:
+        return None
+    return repair_standing(accepted, manifest, triage.roots)
+
+
 def _refuse_unchanged_reopens(attempt: _Attempt, manifest: EnvironmentManifest, data: dict[str, Any],
                               reads: dict[str, str]) -> tuple[dict[str, Any], dict[str, str]]:
     """A resolved finding stays resolved while nothing it was decided on changed (maintainer ruling 2026-12-04): a
     reviewer reopening it is refused for that finding, which keeps its last resolved decision, and the refusal is
     recorded. A revision left with nothing open or new is then an acceptance."""
     budget, ledger = attempt.budget, attempt.budget.finding_ledger
-    if ledger is None or not ledger.reviews or data.get("verdict") != "revise":
+    if ledger is None or data.get("verdict") != "revise":
         return data, reads
     state = loop_state(budget, "coverage", coverage_identity(budget, attempt.identity))
-    last = ledger.reviews[-1]
-    prior = {decision.finding_id: decision.model_dump(mode="json") for decision in last.decisions}
+    last = ledger.reviews[-1] if ledger.reviews else None
+    prior = {decision.finding_id: decision.model_dump(mode="json") for decision in last.decisions} if last else {}
     decisions, refused = refuse_unchanged_reopens(
         list(data.get("decisions") or []), is_open=lambda decision: decision.get("status") == "open", prior=prior,
         refused_reopen=partial(reopen_refused, state, ledger, view=cited_records(manifest)))
-    if not refused:
+    findings = list(data.get("findings") or [])
+    dropped: list[list[str]] = []
+    if (standing := _repair_standing(attempt, manifest)) is not None:
+        # Maintainer ruling 2027-01-01: in an execution repair the acceptance of every record the repair left alone
+        # stands, whatever its prerequisites now are.
+        by_id, cited = {record.id: record for record in ledger.records}, _cited_ids(attempt)
+        settled, stood, dropped = settle_standing(
+            {"decisions": decisions, "findings": findings}, standing, prior=prior,
+            cited=lambda finding_id: cited(by_id[finding_id]) if finding_id in by_id else (),
+            records=partial(finding_records, manifest))
+        decisions, findings, refused = settled["decisions"], settled["findings"], [*refused, *stood]
+    if not refused and not dropped:
         return data, reads
     note_refused(budget, "coverage", refused)
     # The kept decision cites what its reviewer read; the source is pinned, so those reads stand.
     reads = {**reads, **{path: last.inputs[path] for finding_id in refused for path in prior[finding_id]["sources"]
-                         if path in last.inputs}}
+                         if last is not None and path in last.inputs}}
     categories = {record.id: record.proposal.category for record in ledger.records}
     open_ids = [decision["finding_id"] for decision in decisions if decision.get("status") == "open"]
-    findings = list(data.get("findings") or [])
-    updated = {**data, "decisions": decisions}
+    updated = {**data, "decisions": decisions, "findings": findings}
     if not findings and not open_ids:
         updated.update(verdict="accept", capability_unavailable=False)
     elif data.get("capability_unavailable") and not any(categories.get(fid) == "capability" for fid in open_ids) and not any(
@@ -2645,6 +2687,7 @@ async def _review(attempt: _Attempt, build: DividedConstruction | None,
             **retired_in_place(budget, manifest), **operator_edit_packet(budget.operator_edit, budget.operator_edit_restored),
             "fixed_ids": sorted(fixed_command_ids(budget.executed_manifests)),
             "retirable_check_ids": sorted(budget.retirable_checks),
+            **(standing.packet() if (standing := _repair_standing(attempt, manifest)) else {}),
             "finding_ledger": cast("FindingLedger", budget.finding_ledger).model_dump(mode='json'),
             "finding_responses": [response.model_dump(mode='json') for response in discovery.finding_responses],
             **url_check_evidence(missing)})},
@@ -3565,6 +3608,7 @@ async def _divided_review(build: DividedConstruction | _ReviewPlan, attempt: _At
     release_checks = release_check_ids(manifest)
     identity, mapping_facts = coverage_identity(budget, attempt.identity), criterion_mapping_facts(
         manifest, [criterion.id for criterion in build.scope.definition.criteria if criterion.applicability == 'required'])
+    standing = _repair_standing(attempt, manifest)
 
     async def judge(group: CheckGroup | None) -> tuple[str, _CoverageProposal, dict[str, str]]:
         owner = GLOBAL_OWNER if group is None else group.review_key
@@ -3592,7 +3636,8 @@ async def _divided_review(build: DividedConstruction | _ReviewPlan, attempt: _At
                   **restored_records(getattr(attempt, "delta", None), budget), **retired_in_place(budget, manifest),
                   **operator_edit_packet(budget.operator_edit, budget.operator_edit_restored),
                   'fixed_ids': sorted(fixed_command_ids(budget.executed_manifests)),
-                  'retirable_check_ids': sorted(budget.retirable_checks), **mapping_facts}
+                  'retirable_check_ids': sorted(budget.retirable_checks), **mapping_facts,
+                  **(standing.packet() if standing else {})}
         part = part_manifest_view(manifest, group, groups=groups, affected=affected)
         own: dict[str, Any] = {'part': part, 'mandatory_evidence': index,
              'assigned_findings': [record.model_dump(mode='json') for record in assigned],

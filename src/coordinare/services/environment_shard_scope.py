@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import copy
 import fnmatch
 import hashlib
 import time
@@ -174,8 +173,12 @@ SHARD_SCHEMA_REPAIRS = 2
 # Replies stopped for repetition per conversation, and fresh conversations after one is exhausted.
 AGENT_REPETITION_STOPS = 2
 AGENT_RESTARTS = 1
-# Holds a native shard author is started again for, once, as a new session with its own allowances.
-SHARD_AUTHOR_RESTARTABLE = frozenset({'agent_evidence_call_limit'})
+# Holds a native author is started again for, once, as a new session with its own allowances. nare-native-046: one scope
+# shard author's first reply spent its invalid-evidence allowance and held the run with 6.6 hours left. Dettmore
+# native-057: a check group author did the same, and only shard authors were started again. Every author is now; a
+# second hold stands. A reviewer is not: its independence is one session's.
+AUTHOR_RESTARTABLE = frozenset({'agent_evidence_call_limit'})
+AUTHOR_RESTART = 'restart:'
 SPINE_FRACTION = 4
 MAX_FOLLOW_UP_ROUNDS = 2
 MERGE_OWNER = 'merge'
@@ -527,6 +530,18 @@ class AgentContext:
     chat: ChatJson
 
 
+async def _author_restarted_once(inspection: SourceInspection, messages: list[dict[str, str]], phase: SourcePhase,
+                                budget: AttemptBudget) -> Any:
+    """A native phase; an author held on AUTHOR_RESTARTABLE starts once more from the same opening messages."""
+    try:
+        return await run_source_phase(inspection, messages, phase)
+    except EnvironmentDiscoveryError as exc:
+        if phase.role != 'author' or exc.code not in AUTHOR_RESTARTABLE or phase.instance_id.startswith(AUTHOR_RESTART):
+            raise
+    budget.validation_codes.append('author_restarted')
+    return await run_source_phase(inspection, messages, replace(phase, instance_id=AUTHOR_RESTART + phase.instance_id))
+
+
 async def run_agent(context: AgentContext, inspection: SourceInspection, messages: list[dict[str, str]],
                     task: AgentTask) -> Any:
     """One bounded agent conversation; its own correction allowance, the shared call and read budget."""
@@ -539,13 +554,14 @@ async def run_agent(context: AgentContext, inspection: SourceInspection, message
         schema = final_response_schema(task.envelope, review_decision_ids=task.decision_ids)
         if task.envelope == 'scope_assessment' and task.criterion_ids is not None:
             constrain_source_criteria(schema, list(task.criterion_ids))
+        phase = SourcePhase(envelope=task.envelope, schema=schema,
+            source_commit=ledger.source_commit, validate=task.validate,
+            role='reviewer' if task.envelope in {'assessment', 'scope_assessment', 'listing_triage'} else 'author',
+            listing_only=task.listing_only, shard_corrections=SHARD_SCHEMA_REPAIRS * (AGENT_RESTARTS + 1),
+            instance_id=task.instance_id, rejection_errors=lambda exc: _rejection_errors(exc, task.envelope),
+            read_key=task.read_key, review_requirements=task.review_requirements)
         try:
-            return await run_source_phase(inspection, messages, SourcePhase(envelope=task.envelope, schema=schema,
-                source_commit=ledger.source_commit, validate=task.validate,
-                role='reviewer' if task.envelope in {'assessment', 'scope_assessment', 'listing_triage'} else 'author',
-                listing_only=task.listing_only, shard_corrections=SHARD_SCHEMA_REPAIRS * (AGENT_RESTARTS + 1),
-                instance_id=task.instance_id, rejection_errors=lambda exc: _rejection_errors(exc, task.envelope),
-                read_key=task.read_key, review_requirements=task.review_requirements))
+            return await _author_restarted_once(inspection, messages, phase, budget)
         except EnvironmentDiscoveryError as exc:
             if exc.code.endswith('_context_limit'):
                 raise ShardOverflowError(None) from None
@@ -1026,16 +1042,7 @@ class ShardedScope:
                          'shard': {'id': shard.id, 'files': len(shard.paths)}, 'shard_files': self.file_list(shard.paths),
                          'shard_evidence': source_evidence_refs(inspection, evidence)})}]
         task = AgentTask('shard_summary', partial(self._validate_summary, inspection=inspection, shard=shard))
-        opening = copy.deepcopy(messages)
-        try:
-            summary: ShardSummary = await self.agent_phase(inspection, messages, task)
-        except EnvironmentDiscoveryError as exc:
-            if exc.code not in SHARD_AUTHOR_RESTARTABLE or self.budget.agent_context is None:
-                raise
-            # nare-native-046: one shard author's first reply spent its invalid-evidence allowance and held the run
-            # with 6.6 hours left. It starts once more as a new session, with its own allowance; a second hold stands.
-            self.budget.validation_codes.append('shard_author_restarted')
-            summary = await self.agent_phase(inspection, opening, replace(task, instance_id=f'restart:{shard.id}'))
+        summary: ShardSummary = await self.agent_phase(inspection, messages, task)
         completed = dict((self.budget.scope_shards or {}).get('summaries', {}))
         completed[shard.id] = summary.model_dump(mode='json')
         self._persist(summaries=completed)

@@ -9,8 +9,9 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Literal, Self
 
 from coordinare_service_inference.environment.models import (
-    ExecutionCapabilities,  # noqa: TC002 - pydantic resolves field types at runtime
-    ProbeCommand,  # noqa: TC002 - pydantic resolves field types at runtime
+    UNRESOLVED_PROBE_REFERENCE,
+    ExecutionCapabilities,
+    ProbeCommand,
 )
 from pydantic import (
     BaseModel,
@@ -25,6 +26,10 @@ from pydantic_core import PydanticCustomError
 from coordinare.services.environment_attempt import EnvironmentDiscoveryError
 
 MAX_PROBE_SECONDS = 30
+# What an outer probe's command may reference as ${NAME} besides its own env: the observer supplies nothing else. A
+# private-service probe also gets the runtime's variables, which only its guest knows, so that guest judges it.
+OUTER_PROBE_VARIABLES = frozenset({"PATH", "HOME", "TMPDIR", "LANG"})
+_REFERENCE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 MAX_QUESTION_CHARS = 512
 SHA256_LENGTH = 64
 
@@ -57,7 +62,21 @@ class ProbeRequest(ProbeBase):
         for command in self.commands:
             if not self.citations[command.id] or not 1 <= len(self.questions[command.id].strip()) <= MAX_QUESTION_CHARS:
                 raise PydanticCustomError("probe_cited_question", "each command requires nonempty citations and a nonblank question of 1 to 512 characters")
+        if self.execution_context == "outer":
+            self._references_supplied()
         return self
+
+    def _references_supplied(self) -> None:
+        """Dettmore resume-056d: dpkg-query's own ${Package} format text reached the observer, which read it as an
+        environment reference and reported a probe machinery failure; the batch and the attempt were lost. Refused
+        here, the author corrects the command and no batch is spent."""
+        for command in self.commands:
+            supplied = OUTER_PROBE_VARIABLES | command.env.keys()
+            for value in (*command.argv, command.cwd, *command.env.values()):
+                if missing := next((name for name in _REFERENCE.findall(value) if name not in supplied), None):
+                    raise PydanticCustomError(
+                        "probe_reference_unresolved", "commands[{command}]: {guidance}",
+                        {"command": command.id, "guidance": UNRESOLVED_PROBE_REFERENCE.format(name="${" + missing + "}")})
 
 
 # nare-native-005: a repair author called the probe tool with a question inside each command; the strict schema refused
@@ -143,7 +162,8 @@ class ProbeAbandonment(ProbeBase):
 
     plan: ProbePlan
     plan_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
-    reason: Literal["authorization_interrupted", "cleanup_reconciled"]
+    # observation_incomplete: the batch ran and was cleaned up, and a probe in it saw nothing (probe machinery failure).
+    reason: Literal["authorization_interrupted", "cleanup_reconciled", "observation_incomplete"]
     error_code: str | None = Field(default=None, max_length=128)
     recorded_at: float = Field(ge=0)
     cleanup_confirmed: bool

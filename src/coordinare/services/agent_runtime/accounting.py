@@ -183,6 +183,13 @@ class TransportContext:
 # other status, the failure stands. A deterministic 500 therefore costs at most this many extra requests.
 SERVER_ERROR_RESENDS = 2
 SERVER_ERROR_STATUS = 500
+# Dettmore resume-056b: one of four concurrent reviewer requests was answered 403 once; the other three, and the same
+# request sent again by the resumed attempt, were served. The refusal was the route's for that moment, not the key's or
+# the request's, and ending the phase on it cost the attempt its authored repair. A 403 is resent once; a refusal that
+# stands costs that one extra request.
+REFUSAL_RESENDS = 1
+REFUSAL_STATUS = 403
+GATEWAY_RESENDS = {SERVER_ERROR_STATUS: SERVER_ERROR_RESENDS, REFUSAL_STATUS: REFUSAL_RESENDS}
 
 
 def _status(exc: BaseException) -> int | None:
@@ -216,23 +223,24 @@ class BudgetTransport:
         self.supports_structured_output = bool(getattr(inner, 'supports_structured_output', False))
         self.structured_output_modes = getattr(inner, 'structured_output_modes',
             ('json_schema',) if self.supports_structured_output else ())
-        # Consecutive gateway 500s for the request in flight (transient); a reply resets it.
+        # Consecutive gateway 500s and 403s for the request in flight (transient); a reply resets it.
         self.server_errors = 0
 
     def transient(self, exc: BaseException) -> Transient | None:
         """Whether nare's loop may resend a failed request: the inner transport's rule (which this wrapper used to hide,
         so the Anthropic rail lost its own 500 and overloaded_error rule), else nare's shared one, plus a gateway 500
-        resent at most SERVER_ERROR_RESENDS times in a row. Every resend is a new physical request this seam reserves."""
+        or 403 resent at most GATEWAY_RESENDS times in a row. Every resend is a new physical request this seam reserves."""
         hook = getattr(self.inner, 'transient', None)
         found = hook(exc) if callable(hook) else transient(exc)
-        if found is not None or _status(exc) != SERVER_ERROR_STATUS:
+        status = _status(exc)
+        if found is not None or status not in GATEWAY_RESENDS:
             return found
-        if self.server_errors >= SERVER_ERROR_RESENDS:
+        if self.server_errors >= GATEWAY_RESENDS[status]:
             return None
         self.server_errors += 1
-        self.bridge.budget.agent_retry_statuses[str(SERVER_ERROR_STATUS)] = (
-            self.bridge.budget.agent_retry_statuses.get(str(SERVER_ERROR_STATUS), 0) + 1)
-        return Transient('status', status=SERVER_ERROR_STATUS)
+        self.bridge.budget.agent_retry_statuses[str(status)] = (
+            self.bridge.budget.agent_retry_statuses.get(str(status), 0) + 1)
+        return Transient('status', status=status)
 
     def check_response_schema(self, schema: dict[str, Any]) -> None:
         vet = getattr(self.inner, 'check_response_schema', None)
