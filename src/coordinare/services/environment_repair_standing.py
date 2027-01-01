@@ -84,8 +84,8 @@ def settle_standing(data: Mapping[str, Any], standing: RepairStanding, *, prior:
     for decision in _items(data.get("decisions")):
         finding_id = decision.get("finding_id") if isinstance(decision, dict) else None
         before = prior.get(finding_id) if isinstance(finding_id, str) else None
-        if (before is not None and before.get("status") == "resolved" and decision.get("status") == "open"
-                and standing.stands(records(cited(finding_id)))):
+        if (isinstance(finding_id, str) and before is not None and before.get("status") == "resolved"
+                and decision.get("status") == "open" and standing.stands(records(cited(finding_id)))):
             kept.append(dict(before))
             refused.append(finding_id)
         else:
