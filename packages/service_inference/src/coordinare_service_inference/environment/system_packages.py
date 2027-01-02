@@ -48,7 +48,7 @@ from typing import TYPE_CHECKING, Any
 from .cache_links import shared_target
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterator, Mapping, Sequence
 
 ENV_FILE = "system-packages.env"
 # The carrier's own interpreter, where this package is installed (agent/performer/Dockerfile.base is python:3.12-slim).
@@ -259,6 +259,32 @@ def _is_elf(path: Path) -> bool:
         return False
 
 
+_PROGRAM_DIRS = frozenset({"bin", "sbin"})
+# Where a package ships the commands it means to be run by name. {into}/bin is left out: the launchers are written there.
+_COMMAND_DIRS = ("usr/bin", "usr/sbin", "sbin")
+
+
+def _runs(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def _wrapper_names(into: Path) -> set[str]:
+    """Commands a package ships as a script (or a link to one) in one of its command directories."""
+    return {path.name for part in _COMMAND_DIRS for path in (into / part).glob("*") if _runs(path) and not _is_elf(path)}
+
+
+def _wrapped(candidates: Mapping[str, Sequence[Path]]) -> dict[str, Path]:
+    """The one compiled program each wrapper command stands for: the one in a directory of the command's own name when
+    several share it, and none when that still leaves a choice."""
+    chosen: dict[str, Path] = {}
+    for name, programs in candidates.items():
+        own = [program for program in programs if program.parent.name == name]
+        picked = own if len(own) == 1 else programs
+        if len(picked) == 1:
+            chosen[name] = picked[0]
+    return chosen
+
+
 def write_launchers(into: Path, library_dirs: Sequence[Path]) -> list[str]:
     """A launcher in ``into``/bin for each unpacked ELF program, by name; the names written.
 
@@ -266,25 +292,38 @@ def write_launchers(into: Path, library_dirs: Sequence[Path]) -> list[str]:
     relocated, and the real usr/lib/postgresql/17/bin/psql could not load the unpacked libpq.so.5. A launcher sets
     LD_LIBRARY_PATH for its own process only and runs the ELF program; nothing global ever sets it. A program in a
     usr/bin or usr/sbin directory wins over one of the same name elsewhere.
+
+    Dettmore resume-056j: chromium's usr/bin/chromium is a shell script that runs /usr/lib/chromium/chromium by its
+    installed path, so the cache had no chromium command. A command shipped as a script whose name no bin or sbin
+    directory holds a compiled program for gets a launcher for the one compiled program of that name elsewhere, with
+    the program's own directory first among its libraries, as such a wrapper provides.
     """
     found: dict[str, Path] = {}
-    for path in sorted(into.rglob("*"), key=lambda item: (item.parent.name not in {"bin", "sbin"},
+    elsewhere: dict[str, list[Path]] = {}
+    wrappers = _wrapper_names(into)
+    for path in sorted(into.rglob("*"), key=lambda item: (item.parent.name not in _PROGRAM_DIRS,
                                                           item.parent.parent.name != "usr", str(item))):
-        if (path.parent.name not in {"bin", "sbin"} or path.name in found or into / "bin" in path.parents
-                or not path.is_file() or not os.access(path, os.X_OK) or not _is_elf(path)):
+        listed = path.parent.name in _PROGRAM_DIRS
+        if (path.name in found or into / "bin" in path.parents or not (listed or path.name in wrappers)
+                or not _runs(path) or not _is_elf(path)):
             continue
-        found[path.name] = path.resolve()
+        if listed:
+            found[path.name] = path.resolve()
+        elif not path.is_symlink():
+            elsewhere.setdefault(path.name, []).append(path.resolve())
+    wrapped = _wrapped(elsewhere)
     target = into / "bin"
     target.mkdir(exist_ok=True)
-    libraries = ":".join(shlex.quote(str(directory)) for directory in library_dirs)
-    for name, program in sorted(found.items()):
+    for name, program in sorted({**wrapped, **found}.items()):
+        own = [program.parent] if name not in found else []
+        libraries = ":".join(shlex.quote(str(directory)) for directory in (*own, *library_dirs))
         launcher = target / name
         launcher.write_text("#!/bin/sh\n# Written by coordinare_service_inference.environment.system_packages: runs the "
                             "unpacked program with its unpacked libraries.\n"
                             f'LD_LIBRARY_PATH="{libraries}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}" '
                             f"exec {shlex.quote(str(program))} \"$@\"\n")
         launcher.chmod(0o755)
-    return sorted(found)
+    return sorted({*found, *wrapped})
 
 
 def environment_file(into: Path, triplet_name: str) -> str:
