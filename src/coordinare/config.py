@@ -8,11 +8,14 @@ from collections import Counter
 from datetime import date
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Any, ClassVar, Literal, get_args
+from typing import Any, ClassVar, Literal, Self, get_args
 from urllib.parse import urlparse
 
 import structlog
 import yaml
+from coordinare_service_inference.environment.runtime import (
+    RuntimePolicy,  # noqa: TC002 - pydantic resolves this field at runtime
+)
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -35,6 +38,7 @@ from coordinare.services.board_provider import (
     DEFAULT_ARCHIVE_DONE_AFTER_DAYS,
     MAX_ARCHIVE_DONE_AFTER_DAYS,
 )
+from coordinare.services.environment_attempt import REPAIR_LIMITS
 from coordinare.services.event_store_settings import EventStoreConfig
 from coordinare.services.observer import OBSERVER_TRIGGERS
 from coordinare.services.otlp_settings import ObservabilityConfig
@@ -451,6 +455,28 @@ class ConductingConfig(BaseModel):
     # extended thinking isn't enabled.  Default low because the conducting brain
     # runs short one-shot prompts where extra reasoning budget is mostly waste.
     effort: Literal["low", "medium", "high"] | None = "low"
+    # Environment bootstrap's native route raises a low effort to medium for a repair author once an execution has
+    # failed (medium, not high: ruling 2026-12-14). First drafts, reviewers and scope phases keep `effort` (reviewers: ruling 2026-12-09, more invalid
+    # reviews at high effort in the reviewer bake-off).
+    # Issue 376 (research item 5, ruling 2026-12-09): laddering beat a uniform effort in the only study measuring it.
+    effort_ladder: bool = True
+    # Environment bootstrap's native route seats this model, at the same endpoint and credential, in every independent
+    # review (scope and executable). Authors keep `model`. Unset, one model does both.
+    # Issue 376, effort test 051 (2026-12-30): GLM-5.3-Flash authored well and accepted one manifest in six with a
+    # known defect, where a second open-weight model refused the same contract both times.
+    reviewer_model: str | None = None
+    # The review phases reviewer_model seats; empty seats every review. ('review',) leaves scope review on `model`.
+    reviewer_phases: tuple[str, ...] = ()
+    # Per-request read timeout (seconds) for the native API transport; None keeps the transport's default (600 s).
+    # nare-native-048: at medium effort 26 calls outlasted the default on a slow self-hosted model.
+    request_timeout: float | None = Field(default=None, gt=0, le=3600)
+    # Ask the native OpenAI-compatible transport for each reply as a stream. request_timeout then bounds each wait for
+    # bytes, not the whole reply. Dettmore resume-056c and 056d: a repair author's reply of up to 25 minutes needed a
+    # 60 minute whole-reply limit, so a request the route had stopped serving was only noticed an hour later. Streamed,
+    # a long reply that keeps arriving is never cut off and a silent one is resent after request_timeout. The
+    # transport also stops a reply that starts repeating itself while it is still arriving. Off by default; the native
+    # Anthropic transport refuses it.
+    streaming: bool = False
     # CLI overrides for subprocess backends (claude_cli / codex_cli / opencode).
     executable: str | None = None
     # OpenAI-compatible base URL override (lets you point openai_api at proxies / Azure).
@@ -459,6 +485,8 @@ class ConductingConfig(BaseModel):
     # OPENAI_API_KEY; set to e.g. "LITELLM_MASTER_KEY" when pointing base_url at
     # a proxy that uses a different env var.
     api_key_env: str | None = None
+    # Explicit provider capability; local environment validation is unchanged.
+    structured_transport: Literal["json_schema", "tool_call", "json_object"] = "json_schema"
 
     @field_validator("temperature")
     @classmethod
@@ -1108,6 +1136,13 @@ class ServiceInferenceConfig(BaseModel):
     web_search_enabled: bool = False
 
 
+ONE_HOUR_SECONDS = 3600
+# Maintainer ruling for sharded source discovery (issue 353): calls, reads and the attempt deadline.
+SHARDED_BUDGET_DEFAULTS = {"manifest_max_model_calls": 1024, "manifest_max_total_reads": 8192,
+                           "manifest_attempt_timeout_seconds": 6 * 3600.0,
+                           "manifest_max_coverage_revisions": 8, "manifest_max_scope_revisions": 8}
+
+
 class EnvCacheConfig(BaseModel):
     """Env-cache bootstrap configuration (spec 063+).
 
@@ -1119,6 +1154,7 @@ class EnvCacheConfig(BaseModel):
     """
 
     inference: ServiceInferenceConfig = Field(default_factory=ServiceInferenceConfig)
+    private_service_runtime: RuntimePolicy | None = None
 
     # 116: master switch for the coordinare-managed stateful-service subsystem
     # (091→115: deb-fetch persona, rendered services-{start,health,stop}.sh, the
@@ -1134,7 +1170,61 @@ class EnvCacheConfig(BaseModel):
     manifest_max_file_bytes: int = Field(default=256 * 1024, ge=1, le=4 * 1024 * 1024)
     manifest_max_source_bytes: int = Field(default=4 * 1024 * 1024, ge=1, le=16 * 1024 * 1024)
     manifest_max_inventory_entries: int = Field(default=100_000, ge=1, le=1_000_000)
-    manifest_phase_timeout_seconds: float = Field(default=120.0, gt=0, le=3600)
+    # Over one hour only for sharded discovery; one phase may take up to four hours of an attempt's six.
+    manifest_phase_timeout_seconds: float = Field(default=120.0, gt=0, le=4 * 3600)
+    # An execution repair's phases, once a repair is under way; unset keeps manifest_phase_timeout_seconds. Dettmore
+    # native-011 (Jason, 2026-12-11): repair 2's high-effort authors ran about 7 minutes a call on a shared model
+    # server and held on the two-hour phase limit before answering.
+    manifest_repair_phase_timeout_seconds: float | None = Field(default=None, gt=0, le=4 * 3600)
+    # Up to one hour; sharded discovery (manifest_shard_context_tokens set) may run up to eight
+    # (environment_attempt.MAX_SHARDED_ATTEMPT_SECONDS); its defaults keep six.
+    manifest_attempt_timeout_seconds: float = Field(default=600.0, gt=0, le=8 * 3600)
+    manifest_max_model_calls: int = Field(default=128, ge=1, le=4096)
+    manifest_max_total_reads: int = Field(default=512, ge=1, le=8192)
+    manifest_max_review_context_bytes: int = Field(default=1024 * 1024, ge=1, le=16 * 1024 * 1024)
+    # Sharded source discovery: the model context size that sets each agent's share (unset keeps one conversation).
+    manifest_shard_context_tokens: int | None = Field(default=None, ge=8192, le=4_000_000)
+    manifest_agent_concurrency: int = Field(default=12, ge=1, le=16)
+    manifest_max_repairs: int | None = Field(default=None, ge=0, le=2, exclude=True)
+    manifest_max_schema_repairs: int = Field(default=2, ge=0, le=REPAIR_LIMITS["schema"])
+    # Executable review revisions (the name predates the scope budget) and scope review revisions, counted separately.
+    manifest_max_coverage_revisions: int = Field(default=2, ge=0, le=REPAIR_LIMITS["coverage"])
+    manifest_max_scope_revisions: int = Field(default=8, ge=0, le=REPAIR_LIMITS["scope"])
+    manifest_max_execution_repairs: int = Field(default=REPAIR_LIMITS["execution"], ge=0, le=REPAIR_LIMITS["execution"])
+    # An execution repair re-authors only its failure closure (changed and added records). False restores the full repair.
+    manifest_delta_repair: bool = True
+
+    @model_validator(mode="after")
+    def _attempt_ceiling(self) -> Self:
+        if self.manifest_shard_context_tokens is None and self.manifest_attempt_timeout_seconds > ONE_HOUR_SECONDS:
+            message = "attempts over one hour require sharded discovery (manifest_shard_context_tokens)"
+            raise ValueError(message)
+        if self.manifest_shard_context_tokens is None and max(
+                self.manifest_phase_timeout_seconds, self.manifest_repair_phase_timeout_seconds or 0) > ONE_HOUR_SECONDS:
+            message = "phases over one hour require sharded discovery (manifest_shard_context_tokens)"
+            raise ValueError(message)
+        return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sharded_budget_defaults(cls, data: Any) -> Any:
+        """Sharded discovery gets the maintainer's larger shared budget unless a value is set explicitly."""
+        if not isinstance(data, dict) or data.get("manifest_shard_context_tokens") is None:
+            return data
+        return {**SHARDED_BUDGET_DEFAULTS, **data}
+
+    @model_validator(mode="before")
+    @classmethod
+    def _legacy_repair_limit(cls, data: Any) -> Any:
+        if not isinstance(data, dict) or data.get("manifest_max_repairs") is None:
+            return data
+        fields = ("manifest_max_schema_repairs", "manifest_max_coverage_revisions", "manifest_max_scope_revisions",
+                  "manifest_max_execution_repairs")
+        if any(name in data for name in fields):
+            message = "cannot combine legacy and category manifest repair limits"
+            raise ValueError(message)
+        return {**data, **dict.fromkeys(fields, data["manifest_max_repairs"])}
+
 
 
     # 234: the bounds on one frozen env cache. A cache over either is refused at freeze (or at a later check),
@@ -1421,6 +1511,7 @@ class ProjectConfiguration(BaseSettings):
     kubernetes_cache_claim: str | None = None
     kubernetes_image_pull_secrets: list[str] = Field(default_factory=list)
     # 265: daemon-owned verifier image. Reviewed cache consumers must use this image too.
+    kubernetes_verifier_platform: str | None = Field(default=None, pattern=r"^linux/(x86_64|aarch64)$")
     kubernetes_verifier_image: str | None = Field(
         default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9._/:@-]*$",
     )
@@ -1541,7 +1632,7 @@ class ProjectConfiguration(BaseSettings):
     # re-dispatches it (automatic retry).  Set to 0 to restore the legacy
     # ~2 h behaviour (no early reap).  Tune up for slow single-tenant
     # backends whose first-run install legitimately exceeds the default.
-    bootstrap_max_seconds: int = Field(default=3600, ge=0, le=21600)
+    bootstrap_max_seconds: int = Field(default=3600, ge=0, le=8 * 3600)
 
     # Bootstrap silence outside a tool call is bounded separately from installs.
     # Open tools get a 45 minute ceiling; the job wall clock still applies.

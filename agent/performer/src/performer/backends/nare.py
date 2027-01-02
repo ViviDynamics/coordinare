@@ -84,6 +84,10 @@ _SECRET_NAME = re.compile(r"KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL", re.IGNORECASE
 _MIN_SECRET_CHARS = 8
 
 #: nare's built-in tool names, mapped to the names the 148 activity-feed summary knows.
+# Event types recorded as model text under their own transcript type (spec 129).
+_TEXT_RECORDS: dict[str, transcript.TranscriptType] = {
+    "output": "assistant_text", "thinking": "thinking", "error": "error",
+}
 _SUMMARY_TOOL_NAMES = {
     "bash": "Bash",
     "read": "Read",
@@ -424,17 +428,12 @@ class NareBackend:
                 "tool_result", text=text, tool_name=str(detail.get("tool", "")) or None,
                 call_id=call_id, input_data=detail, is_error=tool_result.get("is_error") is True,
             )
-        if raw_type == "output":
-            return transcript.emit("assistant_text", text=text, input_data=event)
-        if raw_type == "thinking":
-            return transcript.emit("thinking", text=text, input_data=event)
         if raw_type == "cost":
             return self._emit_usage(detail, "nare cost event: one model request", "message")
-        if raw_type == "error":
-            return transcript.emit("error", text=text, input_data=event)
         # Status progress and unrecognised types are not model text; they keep
         # their raw payload as system records.
-        return transcript.emit("system", text=text, input_data=event)
+        kind = _TEXT_RECORDS.get(raw_type, "system")
+        return transcript.emit(kind, text=text, input_data=event)
 
     @transcript.best_effort
     def _record_outcome(self, raw: dict[str, Any] | None) -> None:

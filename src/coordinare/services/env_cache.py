@@ -7,9 +7,11 @@ import contextlib
 import hashlib
 import json
 import re
+import shutil
+import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
@@ -20,12 +22,24 @@ from coordinare_service_inference.cache_key import (
     forced_regen_cache_key,
     parse_prior_manifest,
 )
+from coordinare_service_inference.environment.execution_source import (
+    ExecutionSourceError,
+    ExecutionSourceIdentity,
+    bundle_inventory,
+)
+from coordinare_service_inference.environment.guest_selection import pinned_requirements
+from coordinare_service_inference.environment.render import render_activate, render_verify
 from coordinare_service_inference.manual_override import SERVICES_SUBDIR
+from coordinare_service_inference.schema import ServicesManifest
+from coordinare_service_inference.templater import render as render_service_scripts
 
-from coordinare.lib.redaction import redact_state_value
+from coordinare.lib.redaction import redact_command_text, redact_state_value
 from coordinare.models.env_cache import BootstrapJobPayload, EnvCacheState
 from coordinare.models.notification import EventType, NotificationEvent, NotificationSeverity
 from coordinare.models.performer_endpoint import VolumeMount
+
+# Called through the module, so a caller that replaces one of its functions is honoured at the call.
+from coordinare.services import environment_capabilities as capability_service
 from coordinare.services.bootstrap_history import (
     ACT_BUDGET_RESET,
     ACT_EXHAUSTED,
@@ -65,6 +79,44 @@ from coordinare.services.environment_acceptance import (
     immutable_verifier_image,
     saved_execution_accepted,
 )
+from coordinare.services.environment_agent_lifecycle import (
+    bootstrap_agent_context,
+)
+from coordinare.services.environment_attempt import EnvironmentDiscoveryError
+from coordinare.services.environment_capabilities import EnvironmentCapabilityError
+from coordinare.services.environment_operator_edit import operator_edit_record
+from coordinare.services.environment_repair import (
+    begin_attempt,
+    dispatch_refusal,
+    finish_attempt,
+    hold_uncertain_execution,
+    journal_for,
+    prepare_repair,
+    release_execution_source,
+    repair_context,
+    reserve_execution_source,
+    save_attempt,
+)
+from coordinare.services.environment_runtime import (
+    RuntimeVerifierInput,
+    RuntimeVerifierSource,
+    runtime_verifier_context,
+    runtime_verifier_options,
+    unpack_verifier_input,
+    unpack_verifier_source,
+    verifier_deadline,
+)
+from coordinare.services.environment_scope_reuse import inventory_digest as source_inventory_digest
+from coordinare.services.environment_source_provider import (
+    checkpoint_source_ownership,
+    ensure_execution_source,
+)
+from coordinare.services.environment_source_provider import (
+    source_refusal as _source_refusal,
+)
+from coordinare.services.environment_source_transport import execution_input
+from coordinare.services.environment_url_check import missing_install_urls
+from coordinare.services.environment_verification import verification_environment
 from coordinare.services.kubernetes_provenance import parse_summary, validate_summary
 from coordinare.services.kubernetes_verifier import (
     VerifierConfigurationError,
@@ -87,24 +139,144 @@ from coordinare.services.test_env_loader import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Coroutine, Mapping, Sequence
+    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Mapping, Sequence
     from typing import Protocol
 
-    from coordinare_service_inference.schema import ServicesManifest
+    from coordinare_service_inference.environment.execution_source import ExecutionSourceBundle
+    from coordinare_service_inference.environment.models import (
+        CoverageAssessment,
+        EnvironmentManifest,
+        ExecutionCapabilities,
+    )
 
-    from coordinare.services.env_manifest_llm import ChatJson
+    from coordinare.services.agent_runtime.configuration import AgentModelConfig
+    from coordinare.services.environment_discovery import ChatJson
+    from coordinare.services.environment_probes import ProbePlan, ProbeReport
+    from coordinare.services.environment_runtime import RuntimeVerifierContext
 
     class _GitHubFileReader(Protocol):
         async def get_file_content(self, org: str, repo: str, path: str, *, ref: str = "HEAD") -> str | None: ...
 
     class _GitHubService(_GitHubFileReader, Protocol):
+        async def prepare_execution_source(
+            self, owner: str, repo: str, *, commit: str, destination: Path, deadline: float,
+        ) -> ExecutionSourceBundle: ...
         async def get_file_blob_sha(self, org: str, repo: str, path: str) -> str | None: ...
         async def get_branch_head_sha(self, branch_name: str = "main") -> str | None: ...
         async def get_repository_paths(
             self, owner: str, repo: str, *, ref: str, max_entries: int = 100_000,
         ) -> list[str]: ...
 
+    # Moves a saved accepted contract onto the current capabilities: (manifest, assessment, changed binding fields).
+    Rebinder = Callable[[EnvironmentManifest, CoverageAssessment, ExecutionCapabilities],
+                        tuple[EnvironmentManifest, CoverageAssessment, list[str]]]
+    # A gating resume's review (environment_resume_review.review_rebound_manifest): the rebound manifest and the
+    # assessment its fresh independent review accepted it with.
+    ContractReviewer = Callable[..., Awaitable[tuple[EnvironmentManifest, CoverageAssessment]]]
+
 logger = structlog.get_logger(__name__)
+
+
+@dataclass(frozen=True)
+class ContractTarget:
+    """Where one attempt's environment contract is prepared and published."""
+
+    symphony_name: str
+    repo: str
+    github_org: str
+    github_service: Any
+    cache_state: EnvCacheState
+    cache_dir: Path
+    cache_mount_path: str
+    performer_mounts: Sequence[Path]
+
+    @property
+    def commit(self) -> str:
+        if not self.cache_state.bootstrap_commit_sha:
+            message = "environment discovery requires an immutable source commit"
+            raise EnvironmentDiscoveryError(message)
+        return self.cache_state.bootstrap_commit_sha
+
+
+@dataclass(frozen=True)
+class SavedContract:
+    """An earlier run's accepted contract and the execution source it was accepted for (harness resume only)."""
+
+    manifest: EnvironmentManifest
+    assessment: CoverageAssessment
+    source_execution: Mapping[str, Any]
+    # A debug resume's operator edit record (edited_ids, reason), shown to and judged by its coverage reviewers.
+    operator_edit: Mapping[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class ResumeReviewer:
+    """A gating resume's fresh independent review, and the model it calls (a chat, or the native agent's model)."""
+
+    review: ContractReviewer
+    llm_chat: ChatJson | None = None
+    agent_model: Callable[[], AgentModelConfig] | None = None
+
+
+def _saved_execution_source(cache_state: EnvCacheState, saved: SavedContract) -> ExecutionSourceIdentity:
+    """The saved contract's execution source, refused unless it was accepted at this commit."""
+    if not cache_state.bootstrap_commit_sha or saved.manifest.source_commit != cache_state.bootstrap_commit_sha:
+        message = "saved accepted contract was reviewed at a different source commit"
+        raise EnvironmentDiscoveryError(message, code="resume_source_mismatch")
+    try:
+        return ExecutionSourceIdentity.model_validate(dict(saved.source_execution))
+    except ValueError:
+        message = "saved execution source identity is missing or invalid"
+        raise EnvironmentDiscoveryError(message, code="resume_source_mismatch") from None
+
+
+def _require_saved_source(paths: Sequence[str], bundle: ExecutionSourceBundle, manifest: EnvironmentManifest,
+                          saved_source: ExecutionSourceIdentity) -> None:
+    """The current source inventory and execution source equal the ones the saved contract was accepted against."""
+    if source_inventory_digest(paths) != manifest.inventory_digest:
+        message = "current source inventory differs from the saved accepted contract's"
+        raise EnvironmentDiscoveryError(message, code="resume_source_mismatch")
+    if bundle.identity.digest() != saved_source.digest():
+        message = "current execution source differs from the saved accepted run's"
+        raise EnvironmentDiscoveryError(message, code="resume_source_mismatch")
+
+
+def _require_admitted(cache_state: EnvCacheState, manifest: EnvironmentManifest, assessment: CoverageAssessment,
+                      capabilities: ExecutionCapabilities) -> None:
+    """The acceptance check execution applies, before anything is published or the attempt executes."""
+    trial = cache_state.model_copy(update={
+        "environment_manifest": manifest.model_dump(mode="json"),
+        "environment_assessment": assessment.model_dump(mode="json"),
+        "environment_capabilities": capabilities.model_dump(mode="json")})
+    if (accepted_environment(trial) is None or manifest.capabilities_digest != capabilities.digest()
+            or (manifest.runtime.policy if manifest.runtime is not None else None) != capabilities.runtime):
+        message = "rebound contract is not accepted by the current acceptance check"
+        raise EnvironmentDiscoveryError(message, code="resume_rebind_refused")
+
+
+def _reset_environment_contract(cache_state: EnvCacheState) -> None:
+    """Clear every published contract field before a new attempt can publish its own."""
+    cache_state.environment_capabilities = None
+    cache_state.environment_guest = None
+    cache_state.environment_runtime_artifacts = None
+    cache_state.environment_manifest = None
+    cache_state.environment_assessment = None
+    cache_state.environment_verification = None
+    cache_state.rendered_verify_sh = None
+    cache_state.rendered_activate_sh = None
+    cache_state.cache_dir_ready = False
+    cache_state.last_bootstrap_succeeded = None
+
+
+async def _pinned_inventory(github_service: Any, org: str, repo: str, *, limit: int,
+                            bundle: Any) -> tuple[list[str], dict[str, Any]]:
+    """Sizes, modes and link targets come from the verified pinned bundle; paths must agree with the provider."""
+    paths = await github_service.get_repository_paths(org, repo, ref=bundle.identity.source_commit, max_entries=limit)
+    entries = await asyncio.to_thread(bundle_inventory, bundle.payload_path, expected=bundle.identity)
+    if set(paths) != set(entries):
+        message = 'pinned bundle inventory differs from the repository inventory'
+        raise ExecutionSourceError(message, code='source_identity')
+    return sorted(paths), entries
 
 
 def _remember_manifest(cache: EnvCacheState | None, items: list[dict[str, Any]]) -> None:
@@ -189,6 +361,14 @@ def sanitise_symphony_name(name: str) -> str:
         slug = "symphony"
     suffix = hashlib.sha1(name.encode()).hexdigest()[:6]
     return f"{slug}-{suffix}"
+
+
+def _repair_pending(cache_state: EnvCacheState) -> bool:
+    """The attempt journal granted a repair for this commit: the failure continues the same attempt."""
+    if cache_state.environment_attempt is None:
+        return False
+    journal = journal_for(cache_state)
+    return journal.status == "repair_pending" and journal.source_commit == cache_state.bootstrap_commit_sha
 
 
 def bootstrap_hold_detail(cache_state: EnvCacheState) -> str:
@@ -322,10 +502,28 @@ def _mount_for(
     return state.cache_dir, f"{container_devenv_root}/{state.sanitised_name}"
 
 
+async def _resolve_bootstrap_commit(github: _GitHubService, config: Any, cache: EnvCacheState) -> bool:
+    cache.bootstrap_commit_sha = None
+    commit = await github.get_branch_head_sha(str(getattr(config, "base_branch", None) or "main"))
+    if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40,64}", commit) is None:
+        message = "could not resolve the bootstrap repository commit"
+        raise ProvenanceTransientError(message)
+    cache.bootstrap_commit_sha = commit
+    refusal = dispatch_refusal(cache, commit)
+    if refusal is not None:
+        cache.last_bootstrap_error = redact_state_value(refusal)
+        cache.cache_dir_ready = False
+        return False
+    return True
+
+
 def _clear_reviewed_environment(cache: EnvCacheState) -> None:
     """Drop every readiness artifact before producing a replacement contract."""
     cache.rendered_verify_sh = None
     cache.rendered_activate_sh = None
+    cache.environment_capabilities = None
+    cache.environment_runtime_artifacts = None
+    cache.environment_execution_source = None
     cache.environment_manifest = None
     cache.environment_assessment = None
     cache.environment_verification = None
@@ -641,7 +839,15 @@ async def verify_env_cache_clean(
     if not daemon_sees_performer_cache(state):
         ec = (state.get("env_cache") or {}).get(symphony_name)
         ready = isinstance(ec, EnvCacheState) and kubernetes_cache_verified(ec)
-        return ready, "kubernetes readiness requires verifier success and frozen provenance"
+        if ready and isinstance(ec, EnvCacheState):
+            try:
+                capabilities = await capability_service.resolve_execution_capabilities(state, symphony_name)
+                ready = (capability_service.capabilities_match(ec, capabilities)
+                         and (ec.environment_verification or {}).get("image_ref") == capabilities.image_ref
+                         and (ec.environment_verification or {}).get("platform") == capabilities.platform)
+            except (ValueError, OSError, RuntimeError):
+                ready = False
+        return ready, "kubernetes readiness requires current capabilities, verifier success and frozen provenance"
     return await _verify_cache_clean(state, symphony_name, svc, performer_mounts=performer_mounts)
 
 
@@ -677,19 +883,24 @@ async def _verify_cache_clean(
     daemon method and the dispatch-time readiness gate (093) share one source of
     truth with no drift. Emits observability with NAMES/PATHS only.
     """
-    from coordinare.services.http_performer_service import HTTPPerformerService
 
     ec = (state.get("env_cache") or {}).get(symphony_name)
     if not isinstance(ec, EnvCacheState):
         return None, "no env-cache state for symphony"
+
+    try:
+        runtime_context = runtime_verifier_context(ec)
+    except ValueError as exc:
+        ec.environment_verification = None
+        return False, str(exc)
     ec.environment_verification = None
-    cache_dir = Path(ec.cache_dir)
     # 218: the script that decides success is the one the DAEMON rendered, kept in daemon
     # memory and the snapshot. The copy in the cache is never executed. Every refusal here is
     # False, not None: None is degraded and would let a performer-caused refusal pass.
     script = ec.rendered_verify_sh
     refusal = None
-    if accepted_environment(ec) is None:
+    contract = accepted_environment(ec)
+    if contract is None:
         refusal = "no independently accepted environment contract; rebuild the cache"
     elif script is None:
         refusal = "no daemon-rendered verify.sh on record for this cache"
@@ -708,10 +919,53 @@ async def _verify_cache_clean(
             detail="the docker daemon did not answer; the clean verify was not run",
         )
         return None, "the docker daemon is not reachable; the clean verify was not run"
+    if runtime_context is not None:
+        return await _verify_cache_runtime(state, symphony_name, svc, performer_mounts,
+                                           runtime_context=runtime_context)
+    return await _verify_cache_runtime(state, symphony_name, svc, performer_mounts)
+
+
+async def _verify_cache_runtime(state: Mapping[str, Any], symphony_name: str, svc: Any,
+                                performer_mounts: Sequence[Path], *,
+                                runtime_context: RuntimeVerifierContext | None = None) -> tuple[bool | None, str]:
+    cache = state['env_cache'][symphony_name]
+    with tempfile.TemporaryDirectory(prefix='coordinare-verify-source-') as temporary:
+        reserve_execution_source(cache, temporary)
+        try:
+            await checkpoint_source_ownership(state)
+            if runtime_context is not None:
+                return await _verify_cache_runtime_with_source(state, symphony_name, svc, performer_mounts,
+                                                               RuntimeVerifierSource(Path(temporary), runtime_context))
+            return await _verify_cache_runtime_with_source(state, symphony_name, svc, performer_mounts, Path(temporary))
+        finally:
+            # The context exits after finally; remove before releasing durable ownership.
+            shutil.rmtree(temporary)
+            release_execution_source(cache, identity=cache.environment_execution_source)
+            await checkpoint_source_ownership(state)
+
+
+async def _verify_cache_runtime_with_source(
+    state: Mapping[str, Any], symphony_name: str, svc: Any, performer_mounts: Sequence[Path],
+    source: Path | RuntimeVerifierSource,
+) -> tuple[bool | None, str]:
+    ec = state["env_cache"][symphony_name]
+    contract = accepted_environment(ec)
+    script = str(ec.rendered_verify_sh)
+    source_root, runtime_context = unpack_verifier_source(source)
+    try:
+        runtime_context, deadline = verifier_deadline(ec, runtime_context, _VERIFY_TIMEOUT_S)
+    except ValueError as exc:
+        return False, str(exc)
+    from coordinare.services.http_performer_service import HTTPPerformerService
+
+    cache_dir = Path(ec.cache_dir)
+    capabilities, refusal = await _clean_capabilities(state, symphony_name, ec)
+    if capabilities is None:
+        return False, refusal
     devenv_root = (
         svc.devenv_root if isinstance(svc, HTTPPerformerService) else DEFAULT_DEVENV_ROOT
     )
-    image = getattr(getattr(svc, "_config", None), "image", None) or "coordinare-performer:full"
+    image = capabilities.image_ref
     # Mount at the SAME container path the bootstrap used, since activate.sh /
     # verify.sh hardcode that absolute DEVEENV path.
     container_path = f"{devenv_root}/{ec.sanitised_name}"
@@ -729,20 +983,27 @@ async def _verify_cache_clean(
         "-e", "_DEVENV_SOURCED=1",
         "-e", "_DEVENV_SKIP_SERVICES=1",
         "-v", f"{cache_dir}:{container_path}:ro",
-        "--entrypoint", "bash", str(image),
-        "-s",
+        "--entrypoint", "/usr/local/bin/python", str(image),
+        "-I", "-m", "coordinare_service_inference.environment.execution_source_stdin",
     ]
-    from coordinare.services.environment_verification import (
-        source_setup,
-        verification_environment,
-        verification_sources,
-    )
+    if runtime_context is not None and contract is not None:
+
+        cmd[2:2] = runtime_verifier_options(contract)
 
     try:
         immutable_verifier_image(image)
-        files = await verification_sources(state, symphony_name, ec)
-        credentials = await verification_environment(state, symphony_name, ec, performer_mounts)
-        script = source_setup(files) + credentials + script
+
+        bundle = await ensure_execution_source(state, symphony_name, ec,
+            destination=source_root/'payload', deadline=deadline)
+        if runtime_context is not None:
+            credentials = await verification_environment(state, symphony_name, ec, performer_mounts,
+                                                          runtime_context=runtime_context)
+        else:
+            credentials = await verification_environment(state, symphony_name, ec, performer_mounts)
+        script_input = execution_input(bundle, credentials+script,
+            review_inputs=contract.inputs if contract is not None else {})
+        if deadline <= time.monotonic():
+            return False, 'clean verification deadline exhausted while preparing inputs'
     except (ValueError, OSError, RuntimeError) as exc:
         return False, f"clean verification inputs refused: {exc}"
     try:
@@ -759,17 +1020,55 @@ async def _verify_cache_clean(
             error=str(exc),
         )
         return None, f"clean verify could not run: {exc}"
-    outcome = await _verify_outcome(proc, name, symphony_name, script, cache=ec)
-    if outcome[0] is True:
-        if not await _remove_verify_container(name):
-            outcome = None, "clean verifier container removal was not confirmed"
-        elif ec.environment_verification is not None:
-            ec.environment_verification["image_ref"] = image
+    value = RuntimeVerifierInput(script_input, max(0, deadline-time.monotonic())) if runtime_context is not None else script_input
+    outcome = await _verify_outcome(proc, name, symphony_name, value, cache=ec)
+    return await _finish_clean_verification(ec, capabilities, outcome, name)
+
+
+async def _clean_capabilities(state: Mapping[str, Any], symphony_name: str,
+                             cache: EnvCacheState) -> tuple[ExecutionCapabilities | None, str]:
+    try:
+        capabilities = await capability_service.resolve_execution_capabilities(state, symphony_name)
+    except (ValueError, OSError, RuntimeError):
+        return None, 'clean verification runtime capabilities are unavailable'
+    if not capability_service.capabilities_match(cache, capabilities):
+        return None, 'clean verification runtime capabilities changed; rebuild the cache'
+    return capabilities, ''
+
+
+async def _finish_clean_verification(cache: EnvCacheState, capabilities: ExecutionCapabilities,
+                                     outcome: tuple[bool | None, str], name: str) -> tuple[bool | None, str]:
+    if outcome[0] is None:
+        return outcome
+    if not await _remove_verify_container(name):
+        return None, 'clean verifier container removal was not confirmed'
+    if cache.environment_verification is not None:
+        if cache.environment_verification.get('platform') != capabilities.platform:
+            cache.environment_verification = None
+            return False, 'clean verification platform differs from accepted capabilities'
+        cache.environment_verification['image_ref'] = capabilities.image_ref
     return outcome
 
 
+def _incomplete_summary(out: str) -> str | None:
+    """Conditions, failed ids and status counts of an incomplete runtime report: ids and codes only, no output."""
+    try:
+        raw = json.loads(out)
+    except ValueError:
+        return None
+    conditions = raw.get('runtime_incomplete') if isinstance(raw, dict) else None
+    if not isinstance(conditions, list) or not conditions:
+        return None
+    results = [item for item in raw.get('results', []) if isinstance(item, dict)]
+    statuses = [str(item.get('status')) for item in results]
+    counts = ', '.join(f'{status}={statuses.count(status)}' for status in dict.fromkeys(statuses))
+    failed = [str(item.get('id'))[:128] for item in results if item.get('status') in ('fail', 'indeterminate')][:20]
+    return (f"runtime incomplete: {', '.join(str(item)[:32] for item in conditions[:10])}; results {counts}; "
+            f"failed: {', '.join(failed) or 'none'}")
+
+
 async def _verify_outcome(
-    proc: asyncio.subprocess.Process, name: str, symphony_name: str, script: str,
+    proc: asyncio.subprocess.Process, name: str, symphony_name: str, script: str | bytes | RuntimeVerifierInput,
     *, cache: EnvCacheState | None = None,
 ) -> tuple[bool | None, str]:
     """218 (review round 3): the verdict for a verify container that started.
@@ -777,9 +1076,10 @@ async def _verify_outcome(
     A run past the budget is a real failure, and its container is removed by name. An exit 125 means
     docker could not start the container, which is infrastructure. Any other exit is the verify's verdict.
     """
+    script, timeout = unpack_verifier_input(script, _VERIFY_TIMEOUT_S)
     try:
         out_b, _ = await asyncio.wait_for(
-            proc.communicate(input=script.encode()), timeout=_VERIFY_TIMEOUT_S,
+            proc.communicate(input=script.encode() if isinstance(script, str) else script), timeout=timeout,
         )
     except asyncio.CancelledError:
         # 218 (round 4): the daemon task was cancelled. The container must still be killed and removed.
@@ -795,7 +1095,7 @@ async def _verify_outcome(
             removed=removed,
         )
         state_note = "removed" if removed else "NOT confirmed removed"
-        return False, f"clean verify timed out after {_VERIFY_TIMEOUT_S:.0f}s; its container was {state_note}"
+        return False, f"clean verify timed out after {timeout:.0f}s; its container was {state_note}"
     if proc.returncode == _DOCKER_RUN_START_FAILED:
         logger.warning(
             "env_cache.clean_verify_errored",
@@ -813,16 +1113,23 @@ async def _verify_outcome(
         except ValueError as exc:
             if passed:
                 return False, str(exc)
+            incomplete = _incomplete_summary(out)
+            if incomplete is not None:
+                # An incomplete consumer run is never published; keep its typed outcome in the hold detail.
+                logger.info("env_cache.clean_verify_incomplete", symphony=symphony_name, detail=incomplete)
+                return False, incomplete
+    redacted = redact_command_text(out)
     logger.info(
         "env_cache.clean_verify_result",
         symphony=symphony_name,
         passed=passed,
         returncode=proc.returncode,
-        output_tail=out[-500:],
+        output_tail=redacted[-500:],
     )
-    # Concise reason for the dashboard: the FAIL lines verify.sh emitted.
-    fails = [ln.strip() for ln in out.splitlines() if "FAIL" in ln.upper()][:5]
-    detail = "; ".join(fails) if fails else (out[-300:].strip() or "verify.sh non-zero")
+    # Concise reason for the dashboard: the FAIL lines verify.sh emitted. A crash traceback can carry guest console
+    # text, so the whole output is redacted before any clipping, and only then reaches state or files.
+    fails = [ln.strip() for ln in redacted.splitlines() if "FAIL" in ln.upper()][:5]
+    detail = "; ".join(fails) if fails else (redacted[-300:].strip() or "verify.sh non-zero")
     return passed, detail
 
 
@@ -849,9 +1156,6 @@ def write_service_scripts(
     if not service_models:
         return False
     try:
-        from coordinare_service_inference.schema import ServicesManifest
-        from coordinare_service_inference.templater import render as render_service_scripts
-
         svc_manifest = ServicesManifest(
             services=service_models,
             cache_inputs=["score.json"],
@@ -956,6 +1260,27 @@ class _Completion:
 MAX_CONSECUTIVE_STAT_REFUSALS = 3
 
 
+def _timeout_label(attempt_expired: bool, stage: str) -> tuple[str, str]:
+    """Only the attempt's own timer is its deadline; an inner bounded step that timed out is distinct."""
+    if attempt_expired:
+        return "attempt_deadline", "environment discovery budget deadline exceeded"
+    return "step_timeout", f"environment {stage} step exceeded its own time limit"
+
+
+@dataclass(frozen=True)
+class _BootstrapPreparation:
+    symphony_name: str
+    symphony_config: Any
+    github_service: _GitHubService
+    eff_config: Any
+    current_sha: str
+    cache_state: EnvCacheState
+    dispatch_fn: Callable[[str, BootstrapJobPayload], Coroutine[Any, Any, None]]
+    container_devenv_root: str
+    llm_chat: ChatJson | None
+    agent_model: Callable[[], AgentModelConfig] | None
+
+
 class EnvCacheService:
     """Manages per-symphony env-cache bootstrapping and SHA change detection."""
 
@@ -963,6 +1288,7 @@ class EnvCacheService:
         self._coordinare_config = coordinare_config
         # 088: strong refs to in-flight exhaustion-notification tasks (prevents GC).
         self._notify_tasks: set[asyncio.Task[Any]] = set()
+        self._bootstrap_preparing: set[str] = set()
         # 088 (US5): symphonies whose cache has been verified (or freshly
         # bootstrapped) IN THIS PROCESS.  Per-process by design: an empty set
         # means a fresh coordinare boot, which is exactly when a persisted
@@ -970,6 +1296,9 @@ class EnvCacheService:
         # verify.sh) instead of blindly trusted — trusting the snapshot alone
         # would re-open the phantom-success hole 23dd839 closed.
         self._restart_verified: set[str] = set()
+        # Repair trials per symphony (repair-trial-amendment.md): registered only by an executor owner that keeps the
+        # failed generation's trial disk, today the validation harness. Production registers none.
+        self.repair_trials: dict[str, Callable[..., Awaitable[Any]]] = {}
         # 234 review 3: no manifest is held. The stat digest per symphony (manifest digest, stat digest) is small.
         self._stat: dict[str, tuple[str, str]] = {}
         # 234: monotonic time of the last full re-hash per symphony. Absent after a restart, so the first
@@ -1127,6 +1456,9 @@ class EnvCacheService:
         )
         return str(key)[:12]
 
+    def is_preparing(self, symphony_name: str) -> bool:
+        return symphony_name in self._bootstrap_preparing
+
     async def check_and_trigger(
         self,
         symphony_name: str,
@@ -1138,14 +1470,15 @@ class EnvCacheService:
         llm_chat: ChatJson | None = None,
         clean_verify_fn: Callable[[str], Coroutine[Any, Any, tuple[bool | None, str]]]
         | None = None,
+        agent_model: Callable[[], AgentModelConfig] | None = None,
     ) -> None:
-        """Check for README SHA changes and dispatch bootstrap if needed.
+        """Check pinned environment inputs and dispatch reviewed bootstrap if needed.
 
         FR-008: returns immediately if symphony has no env_bootstrap configured.
 
-        ``llm_chat`` (optional) is wired by the daemon to the coordinare's LLM and
-        used for the best-effort README pass that augments the deterministic
-        manifest with system packages described only in prose.
+        ``agent_model`` binds the daemon's configured conducting route to native
+        scope, author and independent reviewer sessions. ``llm_chat`` remains
+        only for callers of the old loops pending their acceptance-gated removal.
 
         ``clean_verify_fn`` (optional, 088 US5) runs the cache's verify.sh in a
         clean consumer-context container and returns ``(passed, detail)`` —
@@ -1155,6 +1488,8 @@ class EnvCacheService:
         <2 min) or blindly trusted.
         """
         if symphony_config.env_bootstrap_performer_id is None:
+            return
+        if symphony_name in self._bootstrap_preparing:
             return
 
         env_cache: dict[str, Any] = state.get("env_cache") or {}
@@ -1222,6 +1557,7 @@ class EnvCacheService:
                     dispatch_fn=dispatch_fn,
                     container_devenv_root=container_devenv_root,
                     llm_chat=llm_chat,
+                    agent_model=agent_model,
                 )
             finally:
                 # _do_dispatch returns without dispatching when a spec file
@@ -1434,6 +1770,7 @@ class EnvCacheService:
             dispatch_fn=dispatch_fn,
             container_devenv_root=container_devenv_root,
             llm_chat=llm_chat,
+            agent_model=agent_model,
         )
 
     async def _do_dispatch(
@@ -1448,14 +1785,27 @@ class EnvCacheService:
         dispatch_fn: Callable[[str, BootstrapJobPayload], Coroutine[Any, Any, None]],
         container_devenv_root: str = DEFAULT_DEVENV_ROOT,
         llm_chat: ChatJson | None = None,
+        agent_model: Callable[[], AgentModelConfig] | None = None,
     ) -> None:
+        if symphony_name in self._bootstrap_preparing:
+            return
+        self._bootstrap_preparing.add(symphony_name)
+        try:
+            await self._prepare_and_dispatch(_BootstrapPreparation(symphony_name=symphony_name, symphony_config=symphony_config,
+                github_service=github_service, eff_config=eff_config, current_sha=current_sha, cache_state=cache_state,
+                dispatch_fn=dispatch_fn, container_devenv_root=container_devenv_root, llm_chat=llm_chat, agent_model=agent_model))
+        finally:
+            self._bootstrap_preparing.discard(symphony_name)
+
+    async def _prepare_and_dispatch(self, preparation: _BootstrapPreparation) -> None:
+        symphony_name, symphony_config = preparation.symphony_name, preparation.symphony_config
+        github_service, eff_config = preparation.github_service, preparation.eff_config
+        current_sha, cache_state = preparation.current_sha, preparation.cache_state
+        dispatch_fn, container_devenv_root = preparation.dispatch_fn, preparation.container_devenv_root
+        llm_chat, agent_model = preparation.llm_chat, preparation.agent_model
         repo = eff_config.project_name or symphony_name
-        cache_state.bootstrap_commit_sha = None
-        commit = await github_service.get_branch_head_sha(str(getattr(eff_config, "base_branch", None) or "main"))
-        if not isinstance(commit, str) or re.fullmatch(r"[0-9a-f]{40,64}", commit) is None:
-            message = "could not resolve the bootstrap repository commit"
-            raise ProvenanceTransientError(message)
-        cache_state.bootstrap_commit_sha = commit
+        if not await _resolve_bootstrap_commit(github_service, eff_config, cache_state):
+            return
         env_spec_contents: dict[str, str] = {}
         for spec_file in symphony_config.env_spec_files:
             try:
@@ -1472,6 +1822,7 @@ class EnvCacheService:
                 )
                 return
 
+        self.prepare_bootstrap_generation(cache_state)
         cache_mount_path = f"{container_devenv_root}/{cache_state.sanitised_name}"
 
         # Service declarations are evidence for the reviewed generic lifecycle.
@@ -1508,9 +1859,12 @@ class EnvCacheService:
                 cache_dir=cache_state.cache_dir,
                 cache_mount_path=cache_mount_path,
                 llm_chat=llm_chat,
+                agent_model=agent_model,
                 declared_services=declared_services,
                 cache_state=cache_state,
             )
+
+            target_capabilities = capability_service.installer_capabilities(cache_state)
         except (RuntimeError, ValueError, OSError) as exc:
             cache_state.readme_sha = current_sha
             cache_state.bootstrap_budget_sha = current_sha
@@ -1522,86 +1876,110 @@ class EnvCacheService:
             return
 
 
-        # 092: load the symphony's configured test-environment so the bootstrap
-        # performer's start-phase dry-run (which runs INSIDE this performer) sees
-        # the secret-like vars and clears the unset-secret gate (e.g. the website
-        # symphony's POSTGRESQL_PASSWORD). A configured-but-missing file is a clear
-        # coordinare-side error, not a silent empty dict — abort dispatch so the
-        # operator fixes config instead of getting a confusing QA failure later.
-        try:
-            test_env_vars = await self._load_test_env_vars(
+        async with self._bootstrap_execution_window(cache_state):
+            # 092: load the symphony's configured test-environment so the bootstrap
+            # performer's start-phase dry-run (which runs INSIDE this performer) sees
+            # the secret-like vars and clears the unset-secret gate (e.g. the website
+            # symphony's POSTGRESQL_PASSWORD). A configured-but-missing file is a clear
+            # coordinare-side error, not a silent empty dict — abort dispatch so the
+            # operator fixes config instead of getting a confusing QA failure later.
+            try:
+                test_env_vars = await self._load_test_env_vars(
+                    symphony_name=symphony_name,
+                    symphony_config=symphony_config,
+                    github_org=eff_config.github_org,
+                    repo=repo,
+                    github_service=github_service,
+                    fallback_source=cache_state.test_env_source,
+                )
+            except TestEnvFileError as exc:
+                # The error message carries only the resolved path + field, never values.
+                logger.error(
+                    "env_cache.test_env_load_failed",
+                    symphony=symphony_name,
+                    error=str(exc),
+                )
+                return
+
+            payload = BootstrapJobPayload(
                 symphony_name=symphony_name,
-                symphony_config=symphony_config,
-                github_org=eff_config.github_org,
-                repo=repo,
-                github_service=github_service,
-                fallback_source=cache_state.test_env_source,
+                symphony_org=eff_config.github_org,
+                symphony_repo=repo,
+                env_spec_files=symphony_config.env_spec_files,
+                env_spec_contents=env_spec_contents,
+                cache_mount_path=cache_mount_path,
+                # 077: feed the prior attempt's verification failure back to the agent
+                # so it fixes the specific gap (e.g. a pinned Ruby version) on retry.
+                last_failure=cache_state.last_bootstrap_error,
+                environment_execution_source=cache_state.environment_execution_source,
+                environment_attempt_expires_at=(cache_state.environment_attempt or {}).get("expires_at"),
+                environment_manifest=cache_state.environment_manifest,
+                environment_assessment=cache_state.environment_assessment,
+                environment_manifest_digest=(cache_state.environment_assessment["manifest_digest"]
+                                             if cache_state.environment_assessment is not None else None),
+                environment_verification_image=target_capabilities.image_ref,
+                environment_verification_platform=target_capabilities.platform,
+                dependency_checklist=dependency_checklist,
+                verify_provided=verify_provided,
+                activate_provided=activate_provided,
+                declared_services=declared_services,
+                test_env_vars=test_env_vars,
+                coordinare_manages_services=manages_services,
+                # 265: the daemon's rendered scripts ride the dispatch. The bootstrap pod cannot read the daemon's cache.
+                rendered_verify_sh=cache_state.rendered_verify_sh,
+                rendered_activate_sh=cache_state.rendered_activate_sh,
             )
-        except TestEnvFileError as exc:
-            # The error message carries only the resolved path + field, never values.
-            logger.error(
-                "env_cache.test_env_load_failed",
+
+            # Mark in-flight BEFORE dispatching. dispatch_fn may fail SYNCHRONOUSLY
+            # (e.g. a readiness timeout inside dispatch_card) and call
+            # on_bootstrap_complete(False) itself — which clears bootstrap_in_flight.
+            # If we set bootstrap_in_flight=True AFTER dispatch_fn returns, we clobber
+            # that reset and wedge in_flight=True forever with no container and no poll
+            # task: a stale-in-flight deadlock that blocks every consumer AND the
+            # auto-retry (its `if bootstrap_in_flight: return` guard). Setting it first
+            # lets the in-handler reset stick; the async-success path leaves it True
+            # until the poll task fires completion.
+            cache_state.bootstrap_budget_sha = cache_state.forced_manifest_sha if cache_state.bootstrap_forced else current_sha
+            cache_state.readme_sha = current_sha
+            cache_state.bootstrap_in_flight = True
+            logger.info(
+                "env_cache.bootstrap_dispatched",
                 symphony=symphony_name,
-                error=str(exc),
+                performer_id=symphony_config.env_bootstrap_performer_id,
+                new_sha=current_sha,
             )
-            return
+            try:
+                await dispatch_fn(symphony_config.env_bootstrap_performer_id, payload)
+            except Exception as exc:
+                logger.warning(
+                    "env_cache.dispatch_failed",
+                    symphony=symphony_name,
+                    error=str(exc),
+                )
+                # Roll back the optimistic in-flight state so the next cycle retries
+                # instead of wedging on a dispatch that never produced a job.
+                cache_state.bootstrap_in_flight = False
+                cache_state.readme_sha = None
+                return
 
-        payload = BootstrapJobPayload(
-            symphony_name=symphony_name,
-            symphony_org=eff_config.github_org,
-            symphony_repo=repo,
-            env_spec_files=symphony_config.env_spec_files,
-            env_spec_contents=env_spec_contents,
-            cache_mount_path=cache_mount_path,
-            # 077: feed the prior attempt's verification failure back to the agent
-            # so it fixes the specific gap (e.g. a pinned Ruby version) on retry.
-            last_failure=cache_state.last_bootstrap_error,
-            environment_manifest=cache_state.environment_manifest,
-            environment_assessment=cache_state.environment_assessment,
-            environment_manifest_digest=(cache_state.environment_assessment["manifest_digest"]
-                                         if cache_state.environment_assessment is not None else None),
-            dependency_checklist=dependency_checklist,
-            verify_provided=verify_provided,
-            activate_provided=activate_provided,
-            declared_services=declared_services,
-            test_env_vars=test_env_vars,
-            coordinare_manages_services=manages_services,
-            # 265: the daemon's rendered scripts ride the dispatch. The bootstrap pod cannot read the daemon's cache.
-            rendered_verify_sh=cache_state.rendered_verify_sh,
-            rendered_activate_sh=cache_state.rendered_activate_sh,
-        )
-
-        # Mark in-flight BEFORE dispatching. dispatch_fn may fail SYNCHRONOUSLY
-        # (e.g. a readiness timeout inside dispatch_card) and call
-        # on_bootstrap_complete(False) itself — which clears bootstrap_in_flight.
-        # If we set bootstrap_in_flight=True AFTER dispatch_fn returns, we clobber
-        # that reset and wedge in_flight=True forever with no container and no poll
-        # task: a stale-in-flight deadlock that blocks every consumer AND the
-        # auto-retry (its `if bootstrap_in_flight: return` guard). Setting it first
-        # lets the in-handler reset stick; the async-success path leaves it True
-        # until the poll task fires completion.
-        cache_state.bootstrap_budget_sha = cache_state.forced_manifest_sha if cache_state.bootstrap_forced else current_sha
-        cache_state.readme_sha = current_sha
-        cache_state.bootstrap_in_flight = True
-        logger.info(
-            "env_cache.bootstrap_dispatched",
-            symphony=symphony_name,
-            performer_id=symphony_config.env_bootstrap_performer_id,
-            new_sha=current_sha,
-        )
+    @contextlib.asynccontextmanager
+    async def _bootstrap_execution_window(self, cache: EnvCacheState) -> AsyncIterator[None]:
+        """Preparation and dispatch share the same expiry as discovery and polling."""
+        deadline = max(0.0, journal_for(cache).expires_at - time.time())
         try:
-            await dispatch_fn(symphony_config.env_bootstrap_performer_id, payload)
-        except Exception as exc:
-            logger.warning(
-                "env_cache.dispatch_failed",
-                symphony=symphony_name,
-                error=str(exc),
-            )
-            # Roll back the optimistic in-flight state so the next cycle retries
-            # instead of wedging on a dispatch that never produced a job.
-            cache_state.bootstrap_in_flight = False
-            cache_state.readme_sha = None
-            return
+            async with asyncio.timeout(deadline):
+                yield
+        except asyncio.CancelledError:
+            hold_uncertain_execution(cache)
+            raise
+        except TimeoutError:
+            state = dict(self._kubernetes_state) or {"env_cache": {cache.symphony_name: cache}}
+            self.record_bootstrap_execution(cache.symphony_name, state, None, cleanup_confirmed=False)
+            self.on_bootstrap_complete(cache.symphony_name, False, state,
+                error="environment bootstrap preparation or dispatch deadline exceeded")
+        except Exception:
+            hold_uncertain_execution(cache)
+            raise
 
     async def _current_manifest_sha(
         self, symphony_name: str, symphony_config: Any, github_service: Any,
@@ -2205,14 +2583,12 @@ class EnvCacheService:
         if not content:
             return []
         try:
-            from coordinare_service_inference.schema import ServicesManifest
-
             manifest = ServicesManifest.model_validate_json(content)
         except Exception as exc:
             logger.info(
                 "env_cache.declared_services_unparseable",
                 symphony=symphony_name,
-                error=str(exc),
+                error_type=type(exc).__name__,
             )
             return []
         services = [svc.model_dump() for svc in manifest.services]
@@ -2224,6 +2600,167 @@ class EnvCacheService:
                 kinds=sorted({svc.get("kind", "generic") for svc in services}),
             )
         return services
+
+    def prepare_bootstrap_generation(self, cache_state: EnvCacheState, reuse_planned: bool = False) -> None:
+        """Prepare rejected execution's fresh generation before computing mount paths."""
+        if cache_state.environment_attempt is None:
+            return
+
+        journal = journal_for(cache_state)
+        if journal.source_commit == cache_state.bootstrap_commit_sha and journal.status == "repair_pending":
+            prepare_repair(cache_state, reuse_planned=reuse_planned)
+
+    async def _checkpoint_environment_attempt(self, cache_state: EnvCacheState, budget: Any) -> None:
+        """Await durable reservations; a failed state write prevents external work."""
+
+        save_attempt(cache_state, budget)
+        save = self._kubernetes_state.get("snapshot_checkpoint_fn") or self._kubernetes_state.get("snapshot_save_fn")
+        if callable(save):
+            try:
+                await save()
+            except Exception:
+                message = "environment run checkpoint could not be persisted"
+                raise EnvironmentDiscoveryError(message, code="attempt_persistence") from None
+
+    def _discovery_limits(self) -> tuple[Any, float]:
+        """The configured discovery limits and the outer bootstrap wall clock."""
+        from coordinare.services.environment_discovery import DiscoveryLimits
+
+        cfg = getattr(self._coordinare_config.global_config, "env_cache", None)
+        limits = DiscoveryLimits(
+            max_reads=getattr(cfg, "manifest_max_reads", 256),
+            max_file_bytes=getattr(cfg, "manifest_max_file_bytes", 256 * 1024),
+            max_source_bytes=getattr(cfg, "manifest_max_source_bytes", 4 * 1024 * 1024),
+            max_inventory_entries=getattr(cfg, "manifest_max_inventory_entries", 100_000),
+            phase_timeout_seconds=getattr(cfg, "manifest_phase_timeout_seconds", 120.0),
+            attempt_timeout_seconds=getattr(cfg, "manifest_attempt_timeout_seconds", 600.0),
+            max_model_calls=getattr(cfg, "manifest_max_model_calls", 128),
+            max_total_reads=getattr(cfg, "manifest_max_total_reads", 512),
+            max_review_context_bytes=getattr(cfg, "manifest_max_review_context_bytes", 1024 * 1024),
+            max_schema_repairs=getattr(cfg, "manifest_max_schema_repairs", 2),
+            max_coverage_revisions=getattr(cfg, "manifest_max_coverage_revisions", 2),
+            max_scope_revisions=getattr(cfg, "manifest_max_scope_revisions", 8),
+            max_execution_repairs=getattr(cfg, "manifest_max_execution_repairs", DiscoveryLimits.max_execution_repairs),
+            delta_repair=getattr(cfg, "manifest_delta_repair", True),
+            shard_context_tokens=getattr(cfg, "manifest_shard_context_tokens", None),
+            agent_concurrency=getattr(cfg, "manifest_agent_concurrency", 12),
+        )
+        outer_budget = getattr(cfg, "bootstrap_max_seconds",
+            getattr(self._coordinare_config.global_config, "bootstrap_max_seconds", 3600))
+        return limits, outer_budget
+
+    @contextlib.asynccontextmanager
+    async def _guarded_attempt(self, cache_state: EnvCacheState, budget: Any,
+                               symphony_name: str) -> AsyncIterator[Path]:
+        """Own the attempt's temporary source and deadline, and journal every hold before it propagates.
+
+        Yields the temporary source directory. On exit the source is removed and released, the journal is saved
+        and checkpointed, and errors are mapped to the hold codes the attempt records.
+        """
+        source_temporary = tempfile.TemporaryDirectory(prefix='coordinare-discovery-source-')
+        reserve_execution_source(cache_state, source_temporary.name)
+        attempt_timer = asyncio.timeout_at(budget.deadline)
+        try:
+            async with attempt_timer:
+                yield Path(source_temporary.name)
+        except TimeoutError:
+            budget.error_code, message = _timeout_label(attempt_timer.expired(), budget.stage)
+            raise EnvironmentDiscoveryError(message, code=budget.error_code) from None
+        except EnvironmentDiscoveryError as exc:
+            budget.error_code = exc.code
+            budget.error_detail = exc.detail or budget.error_detail
+            raise
+        except ExecutionSourceError as exc:
+            budget.error_code = exc.code
+            raise EnvironmentDiscoveryError(str(exc), code=exc.code) from None
+        except EnvironmentCapabilityError as exc:
+            budget.error_code = exc.code
+            raise EnvironmentDiscoveryError(str(exc), code=exc.code) from None
+        except (ValueError, OSError, RuntimeError):
+            budget.error_code = "capability_unavailable" if budget.stage == "capabilities" else "inventory_unavailable"
+            message = "environment runtime or source inventory is unavailable"
+            raise EnvironmentDiscoveryError(message, code=budget.error_code) from None
+        finally:
+            source_temporary.cleanup()
+            release_execution_source(cache_state, identity=cache_state.environment_execution_source)
+            save_attempt(cache_state, budget)
+            # The terminal hold (status, last_error) must reach the snapshot, not only memory; the original error still wins.
+            with contextlib.suppress(EnvironmentDiscoveryError):
+                await self._checkpoint_environment_attempt(cache_state, budget)
+            logger.info("env_cache.manifest_attempt", symphony=symphony_name, **budget.summary())
+
+    async def _prepare_execution_target(
+        self, target: ContractTarget, budget: Any, limits: Any, capabilities: Any, source_root: Path,
+    ) -> tuple[ExecutionSourceBundle, list[str], dict[str, Any], ExecutionCapabilities]:
+        """Pin the execution source and inventory, select the guest, and resolve the capabilities it runs on.
+
+        Returns ``(source_bundle, paths, entries, capabilities)``. Every step runs before any model call.
+        """
+        cache_state, commit = target.cache_state, target.commit
+        budget.stage = 'execution_source'
+        await budget.flush()
+        prepare_source = getattr(target.github_service, 'prepare_execution_source', None)
+        if prepare_source is None:
+            _source_refusal('complete execution source provider unavailable', code='execution_source_unavailable')
+        source_bundle = await prepare_source(target.github_org, target.repo, commit=commit,
+            destination=source_root/'payload', deadline=budget.deadline)
+        if source_bundle.identity.source_commit != commit:
+            _source_refusal('complete execution source commit differs')
+        cache_state.environment_execution_source = source_bundle.identity.model_dump(mode='json')
+        budget.stage = "inventory"
+        paths, entries = await _pinned_inventory(target.github_service, target.github_org, target.repo,
+            limit=limits.max_inventory_entries, bundle=source_bundle)
+        # The guest is decided from the pinned source before any capability, probe or model step.
+        budget.stage = "guest"
+        guest_requirements = await asyncio.to_thread(
+            pinned_requirements, source_bundle.payload_path, paths, expected=source_bundle.identity)
+        cache_state.environment_guest = guest_requirements
+        budget.guest = dict(guest_requirements)
+        budget.stage = "capabilities"
+        if capabilities is None:
+            capability_state = dict(self._kubernetes_state)
+            capability_state.setdefault("coordinare_config", self._coordinare_config)
+            capability_state.setdefault("env_cache", {target.symphony_name: cache_state})
+            capabilities = await capability_service.resolve_execution_capabilities(capability_state, target.symphony_name)
+        budget.guest = {**budget.guest, "guest_platform": (
+            capabilities.runtime.identity.guest_platform if capabilities.runtime is not None else capabilities.platform)}
+        logger.info("env_cache.guest_selected", symphony=target.symphony_name, **budget.guest)
+        capability_service.require_cache_mount(capabilities, target.cache_mount_path)
+        return source_bundle, paths, entries, capabilities
+
+    async def _publish_accepted_contract(
+        self, target: ContractTarget, budget: Any, manifest: Any, assessment: Any, capabilities: Any,
+    ) -> str:
+        """Write the informational cache copies, then publish the accepted contract and save the attempt as executing."""
+        cache_state, cache_dir, symphony_name = target.cache_state, target.cache_dir, target.symphony_name
+        activation = render_activate(manifest, cache_mount_path=target.cache_mount_path)
+        verification = render_verify(manifest, cache_mount_path=target.cache_mount_path)
+        mounts = _env_cache_mounts(cache_dir, target.performer_mounts)
+        anchored_mkdir(cache_dir, mounts=mounts)
+        try:
+            for name, text in (("activate.sh", activation), ("verify.sh", verification),
+                               ("manifest.json", manifest.model_dump_json())):
+                replace_mounted_file(
+                    cache_dir / name, text.encode(), mounts=mounts,
+                    mode=_EXECUTABLE_MODE if name.endswith(".sh") else None,
+                )
+        except MountedFileRefusedError as exc:
+            logger.error("env_cache.write_refused", symphony=symphony_name,
+                         cache_dir=str(cache_dir), reason=str(exc))
+            raise
+        # Publication occurs only after the complete, independently accepted contract
+        # and all informational cache copies have been written successfully.
+        cache_state.environment_capabilities = capabilities.model_dump(mode="json")
+        cache_state.environment_manifest = manifest.model_dump(mode="json")
+        cache_state.environment_assessment = assessment.model_dump(mode="json")
+        cache_state.manifest_items = [requirement.model_dump(mode="json") for requirement in manifest.requirements]
+        cache_state.rendered_activate_sh = activation
+        cache_state.rendered_verify_sh = verification
+        save_attempt(cache_state, budget, executing=True)
+        await self._checkpoint_environment_attempt(cache_state, budget)
+        logger.info("env_cache.manifest_accepted", symphony=symphony_name,
+                    digest=manifest.digest(), requirements=len(manifest.requirements))
+        return "ACCEPTED ENVIRONMENT CONTRACT\n" + str(manifest.model_dump_json(indent=2))
 
     async def _build_manifest_artifacts(
         self,
@@ -2240,6 +2777,8 @@ class EnvCacheService:
         llm_chat: ChatJson | None,
         declared_services: list[dict[str, Any]] | None = None,
         cache_state: EnvCacheState | None = None,
+        capabilities: Any = None,
+        agent_model: Callable[[], AgentModelConfig] | None = None,
     ) -> tuple[str | None, bool, bool]:
         """Derive the manifest, write an authoritative verify.sh AND activate.sh
         into the cache, and return ``(dependency_checklist, verify_provided,
@@ -2248,72 +2787,158 @@ class EnvCacheService:
         Discovery and independent review are mandatory. Any incomplete evidence
         holds bootstrap; no parser or agent-written script can supply readiness.
         """
-        from coordinare_service_inference.environment.render import render_activate, render_verify
-
-        from coordinare.services.environment_discovery import (
-            DiscoveryLimits,
-            EnvironmentDiscoveryError,
-            discover_and_review,
-        )
+        from coordinare.services.environment_discovery import discover_and_review
 
         if cache_state is None or not cache_state.bootstrap_commit_sha:
             message = "environment discovery requires an immutable source commit"
             raise EnvironmentDiscoveryError(message)
-        cache_state.environment_manifest = None
-        cache_state.environment_assessment = None
-        cache_state.environment_verification = None
-        cache_state.rendered_verify_sh = None
-        cache_state.rendered_activate_sh = None
-        cache_state.cache_dir_ready = False
-        cache_state.last_bootstrap_succeeded = None
-        commit = cache_state.bootstrap_commit_sha
-
+        _reset_environment_contract(cache_state)
+        target = ContractTarget(symphony_name=symphony_name, repo=repo, github_org=github_org,
+            github_service=github_service, cache_state=cache_state, cache_dir=cache_dir,
+            cache_mount_path=cache_mount_path, performer_mounts=performer_mounts)
+        commit = target.commit
         async def fetch(path: str) -> str | None:
             return await _bootstrap_file_content(github_service, github_org, repo, path, commit)
 
-        cfg = getattr(self._coordinare_config.global_config, "env_cache", None)
-        limits = DiscoveryLimits(
-            max_reads=getattr(cfg, "manifest_max_reads", 256),
-            max_file_bytes=getattr(cfg, "manifest_max_file_bytes", 256 * 1024),
-            max_source_bytes=getattr(cfg, "manifest_max_source_bytes", 4 * 1024 * 1024),
-            max_inventory_entries=getattr(cfg, "manifest_max_inventory_entries", 100_000),
-            phase_timeout_seconds=getattr(cfg, "manifest_phase_timeout_seconds", 120.0),
-        )
-        outer_budget = getattr(cfg, "bootstrap_max_seconds", 3600)
-        deadline = min(limits.phase_timeout_seconds * 2, outer_budget) if outer_budget > 0 else limits.phase_timeout_seconds * 2
-        async with asyncio.timeout(deadline):
-            paths = await github_service.get_repository_paths(
-                github_org, repo, ref=commit, max_entries=limits.max_inventory_entries,
-            )
+        limits, outer_budget = self._discovery_limits()
+        budget = begin_attempt(cache_state, limits, outer_seconds=outer_budget)
+        limits = self._repair_phase_limits(limits, budget)
+        previous, feedback = repair_context(cache_state)
+
+        async def checkpoint() -> None:
+            await self._checkpoint_environment_attempt(cache_state, budget)
+
+        budget.checkpoint = checkpoint
+
+        async with self._guarded_attempt(cache_state, budget, symphony_name) as source_root:
+            if agent_model is not None:
+
+                budget.agent_context = bootstrap_agent_context(model=agent_model(), cache=cache_state,
+                    state=self._kubernetes_state, config=self._coordinare_config.global_config,
+                    performer_mounts=self._performer_mounts())
+            source_bundle, paths, entries, capabilities = await self._prepare_execution_target(
+                target, budget, limits, capabilities, source_root)
+            probe_executor = self._probe_executor(cache_state, fetch, budget, limits, source_bundle)
             manifest, assessment = await discover_and_review(
                 symphony_name=symphony_name, commit=commit, paths=paths,
-                fetch=fetch, chat=llm_chat, declared_services=declared_services, limits=limits,
+                fetch=fetch, chat=llm_chat, capabilities=capabilities, declared_services=declared_services,
+                limits=limits, budget=budget, previous_manifest=previous, execution_feedback=feedback, probe_executor=probe_executor,
+                trial_executor=self.repair_trials.get(symphony_name) if previous is not None else None, require_preflight=True,
+                execution_source_digest=source_bundle.identity.digest(), entries=entries,
+                url_checker=missing_install_urls,
             )
-        activation = render_activate(manifest, cache_mount_path=cache_mount_path)
-        verification = render_verify(manifest, cache_mount_path=cache_mount_path)
-        mounts = _env_cache_mounts(cache_dir, performer_mounts)
-        anchored_mkdir(cache_dir, mounts=mounts)
-        try:
-            for name, text in (("activate.sh", activation), ("verify.sh", verification),
-                               ("manifest.json", manifest.model_dump_json())):
-                replace_mounted_file(
-                    cache_dir / name, text.encode(), mounts=mounts,
-                    mode=_EXECUTABLE_MODE if name.endswith(".sh") else None,
-                )
-        except MountedFileRefusedError as exc:
-            logger.error("env_cache.write_refused", symphony=symphony_name,
-                         cache_dir=str(cache_dir), reason=str(exc))
-            raise
-        # Publication occurs only after the complete, independently accepted contract
-        # and all informational cache copies have been written successfully.
-        cache_state.environment_manifest = manifest.model_dump(mode="json")
-        cache_state.environment_assessment = assessment.model_dump(mode="json")
-        cache_state.manifest_items = [requirement.model_dump(mode="json") for requirement in manifest.requirements]
-        cache_state.rendered_activate_sh = activation
-        cache_state.rendered_verify_sh = verification
-        logger.info("env_cache.manifest_accepted", symphony=symphony_name,
-                    digest=manifest.digest(), requirements=len(manifest.requirements))
-        return "ACCEPTED ENVIRONMENT CONTRACT\n" + manifest.model_dump_json(indent=2), True, True
+        text = await self._publish_accepted_contract(target, budget, manifest, assessment, capabilities)
+        return text, True, True
+
+    def _repair_phase_limits(self, limits: Any, budget: Any) -> Any:
+        """An execution repair's phases get manifest_repair_phase_timeout_seconds when it is set."""
+        cfg = getattr(self._coordinare_config.global_config, "env_cache", None)
+        seconds = getattr(cfg, "manifest_repair_phase_timeout_seconds", None)
+        if not seconds or not getattr(budget, "execution_repairs", 0):
+            return limits
+        return replace(limits, phase_timeout_seconds=seconds)
+
+    def _probe_executor(self, cache_state: EnvCacheState, fetch: Callable[[str], Awaitable[str | None]], budget: Any,
+                        limits: Any, source_bundle: ExecutionSourceBundle) -> Callable[[ProbePlan], Awaitable[ProbeReport]]:
+        """Run an approved probe plan on this attempt's guest, owned and journaled as discovery owns it."""
+        from coordinare.services.environment_probe_service import (
+            ProbeServiceContext,
+            run_owned_probe,
+        )
+
+        probe_state = {**self._kubernetes_state,
+            "probe_backend": "docker" if daemon_sees_performer_cache(self._kubernetes_state) else "kubernetes"}
+
+        async def probe_executor(plan: ProbePlan) -> ProbeReport:
+            return await run_owned_probe(plan, context=ProbeServiceContext(cache_state, probe_state, fetch, budget, limits, source_bundle))
+
+        return probe_executor
+
+    async def adopt_accepted_artifacts(self, target: ContractTarget, saved: SavedContract, rebind: Rebinder,
+                                       *, capabilities: Any = None) -> list[str]:
+        """Debug harness only: adopt an earlier run's accepted contract and go straight to execution.
+
+        The attempt begins and the target is prepared exactly as in discovery, but no model is called. The saved
+        contract is refused unless its commit, inventory and execution source equal the current ones; ``rebind`` then
+        moves its runtime binding to the current capabilities and must return a contract that the acceptance check
+        admits. The result is published and the attempt saved as executing, as after an accepted review. Returns the
+        binding fields ``rebind`` changed. Never called by the daemon: a rebound contract had no fresh review.
+        """
+        cache_state = target.cache_state
+        manifest, assessment = saved.manifest, saved.assessment
+        saved_source = _saved_execution_source(cache_state, saved)
+        _reset_environment_contract(cache_state)
+        limits, outer_budget = self._discovery_limits()
+        budget = begin_attempt(cache_state, limits, outer_seconds=outer_budget)
+
+        async def checkpoint() -> None:
+            await self._checkpoint_environment_attempt(cache_state, budget)
+
+        budget.checkpoint = checkpoint
+        async with self._guarded_attempt(cache_state, budget, target.symphony_name) as source_root:
+            source_bundle, paths, _entries, capabilities = await self._prepare_execution_target(
+                target, budget, limits, capabilities, source_root)
+            budget.stage = "resume"
+            _require_saved_source(paths, source_bundle, manifest, saved_source)
+            try:
+                manifest, assessment, changed = rebind(manifest, assessment, capabilities)
+            except ValueError as exc:
+                message = f"saved accepted contract cannot be rebound: {exc}"
+                raise EnvironmentDiscoveryError(message, code="resume_rebind_refused") from None
+            # Checked here as well as by the rebinder, before anything is published or the attempt executes.
+            _require_admitted(cache_state, manifest, assessment, capabilities)
+            # As after an accepted review: the established candidate and its closed findings are the attempt's.
+            budget.coverage_manifest = manifest
+            budget.finding_ledger = assessment.finding_ledger
+            budget.operator_edit = operator_edit_record(saved.operator_edit, manifest)
+        await self._publish_accepted_contract(target, budget, manifest, assessment, capabilities)
+        return list(changed)
+
+    async def review_saved_contract(self, target: ContractTarget, saved: SavedContract, reviewer: ResumeReviewer,
+                                    *, capabilities: Any = None) -> None:
+        """Gating harness resume (issue 376): rebind an earlier run's accepted manifest and accept it only through a
+        fresh independent review in this attempt.
+
+        The attempt begins and the target is prepared exactly as in discovery. The saved manifest is refused unless
+        its commit, inventory and execution source equal the current ones; ``reviewer.review`` then binds it to this
+        run (capabilities, a freshly reviewed reuse of the source run's scope, current admission) and returns it with
+        the assessment a fresh review accepted it with. The saved assessment is never published: only the new one,
+        after the acceptance check execution applies. Nothing is authored, so a refusal or a non-accepting verdict
+        holds with its code, except that a saved manifest current admission refuses may be repaired by authoring when
+        the attempt allows an execution repair (maintainer ruling 2026-11-29): the reviewer is given this attempt's
+        probe executor for that. Never called by the daemon.
+        """
+        cache_state = target.cache_state
+        saved_source = _saved_execution_source(cache_state, saved)
+        _reset_environment_contract(cache_state)
+        limits, outer_budget = self._discovery_limits()
+        budget = begin_attempt(cache_state, limits, outer_seconds=outer_budget)
+        commit = target.commit
+
+        async def checkpoint() -> None:
+            await self._checkpoint_environment_attempt(cache_state, budget)
+
+        async def fetch(path: str) -> str | None:
+            return await _bootstrap_file_content(target.github_service, target.github_org, target.repo, path, commit)
+
+        budget.checkpoint = checkpoint
+        async with self._guarded_attempt(cache_state, budget, target.symphony_name) as source_root:
+            if reviewer.agent_model is not None:
+                budget.agent_context = bootstrap_agent_context(model=reviewer.agent_model(), cache=cache_state,
+                    state=self._kubernetes_state, config=self._coordinare_config.global_config,
+                    performer_mounts=self._performer_mounts())
+            source_bundle, paths, entries, capabilities = await self._prepare_execution_target(
+                target, budget, limits, capabilities, source_root)
+            budget.stage = "resume_review"
+            _require_saved_source(paths, source_bundle, saved.manifest, saved_source)
+            manifest, assessment = await reviewer.review(
+                saved=saved.manifest, source_identity=(target.symphony_name, commit), paths=paths, fetch=fetch,
+                chat=reviewer.llm_chat, capabilities=capabilities, limits=limits, budget=budget, entries=entries,
+                execution_source_digest=source_bundle.identity.digest(), url_checker=missing_install_urls,
+                probe_executor=self._probe_executor(cache_state, fetch, budget, limits, source_bundle),
+                require_preflight=True)
+            _require_admitted(cache_state, manifest, assessment, capabilities)
+        await self._publish_accepted_contract(target, budget, manifest, assessment, capabilities)
 
     def mark_runtime_health_failed(
         self,
@@ -2583,6 +3208,15 @@ class EnvCacheService:
         )
         self._flush_bootstrap_snapshot(state, symphony_name)
 
+    def record_bootstrap_execution(
+        self, symphony_name: str, state: dict[str, Any], evidence: dict[str, Any] | None,
+        *, cleanup_confirmed: bool,
+    ) -> None:
+        """Admit rejected execution separately from publishing bootstrap completion."""
+        cache = (state.get("env_cache") or {}).get(symphony_name)
+        if cache is not None and cache.environment_attempt is not None:
+            finish_attempt(cache, False, evidence, cleanup_confirmed=cleanup_confirmed)
+
     def on_bootstrap_complete(
         self,
         symphony_name: str,
@@ -2608,42 +3242,17 @@ class EnvCacheService:
         cache_state.bootstrap_in_flight = False
         cache_state.last_bootstrap_at = datetime.now(UTC)
 
-        # 092: a bootstrap that reports success but leaves the mount holding only
-        # the three coordinare-seeded files installed the toolchain in the wrong
-        # place (the agent treated the absolute cache_mount_path as cwd-relative
-        # and built under <cwd>/devenv/<name> instead). The real mount is empty,
-        # so consumers would get no toolchain. Downgrade to failure LOUDLY here
-        # rather than letting cache_dir_ready flip True on an empty cache; the
-        # failure flows through the normal attempt-counter/exhaust path below.
-        accepted_contract = accepted_environment(cache_state)
-        if success and accepted_contract is None:
-            success = False
-            error = "no independently accepted environment manifest; rebuild the cache"
-        refusal_error = self._cache_refusal_error(symphony_name, cache_state) if success else None
-        if success and refusal_error is not None:
-            # 219 review: a refused cache dir is not "wrong location". Say what was refused.
-            success = False
-            error = refusal_error
-        elif (success and not (accepted_contract is not None and accepted_contract.empty_reason)
-              and daemon_sees_performer_cache(state) and not _cache_dir_is_populated(
-            cache_state.cache_dir, performer_mounts=self._performer_mounts(),
-        )):
-            # 265 (review B3): on Kubernetes the daemon's cache_dir is the seed directory, so this check would always
-            # downgrade a real success. The clean-room verifier pod has already checked the claim.
-            success = False
-            error = (
-                "env-cache mount contains only coordinare-seeded files "
-                "(activate.sh, manifest.json, verify.sh) after a reported-"
-                "successful bootstrap — the toolchain was installed in the "
-                f"wrong location; the absolute mount {cache_state.cache_dir} is "
-                "empty. The bootstrap agent likely treated the absolute "
-                "cache_mount_path as a cwd-relative path. Cache rejected."
-            )
-            logger.error(
-                "env_cache.bootstrap_mount_empty",
-                symphony=symphony_name,
-                cache_dir=str(cache_state.cache_dir),
-            )
+        # A transport's boolean cannot waive independent review, executable
+        # evidence or frozen provenance. The accepted generic contract decides
+        # installed layout; a verified flat file is as valid as a directory.
+        refusal_error = self._completion_refusal(symphony_name, cache_state) if success else None
+        if refusal_error is not None:
+            success, error = False, refusal_error
+
+        try:
+            finish_attempt(cache_state, success, None, cleanup_confirmed=False)
+        except (ValueError, RuntimeError):
+            success, error = False, "environment run deadline or evidence refused completion"
 
         cache_state.last_bootstrap_succeeded = success
         if not success:
@@ -2666,6 +3275,12 @@ class EnvCacheService:
         if not success and infra_failure:
             # 218 (review round 3): an infrastructure failure spends its own budget, not the verdict budget.
             self._record_infra_failure(symphony_name, cache_state, state, error)
+        elif not success and _repair_pending(cache_state):
+            # Dettmore e2e-70: each failed execution spent the breaker, so three tripped it while the attempt still
+            # had two repairs and two hours. A repair the journal granted continues one attempt, which the journal's
+            # repair count and deadline bound; the breaker is spent when the attempt ends held or out of repairs.
+            logger.info("env_cache.breaker_deferred_to_repair", symphony=symphony_name,
+                        execution_repairs=journal_for(cache_state).execution_repairs)
         elif not success:
             self._spend_breaker_attempt(symphony_name, cache_state, state)
 
@@ -2710,6 +3325,15 @@ class EnvCacheService:
                 )
 
         self._flush_bootstrap_snapshot(state, symphony_name)
+
+    def _completion_refusal(self, symphony_name: str, cache_state: EnvCacheState) -> str | None:
+        if accepted_environment(cache_state) is None:
+            return "no independently accepted environment manifest; rebuild the cache"
+        if not saved_execution_accepted(cache_state):
+            return "required clean consumer execution is missing or failed; rebuild the cache"
+        if cache_state.provenance_digest is None:
+            return "frozen environment provenance is missing; rebuild the cache"
+        return self._cache_refusal_error(symphony_name, cache_state)
 
     def _flush_bootstrap_snapshot(self, state: dict[str, Any], symphony_name: str) -> None:
         """Save completion without waiting for a later lifecycle transition."""

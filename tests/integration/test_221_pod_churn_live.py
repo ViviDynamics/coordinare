@@ -9,8 +9,7 @@ A lightweight image is used rather than the 4 GB performer: what is under test i
 Pod lifecycle under contention, not anything the performer serves. Using the real
 image would make this slow without making it stronger.
 
-**Skipped, not failed, when no cluster is reachable**, with the skip naming the
-command that creates one.
+Runs only on the disposable development or CI kind cluster.
 """
 
 from __future__ import annotations
@@ -23,22 +22,26 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.utils.kind_cluster import kind_context
+
+CONTEXT = kind_context()
+KUBECTL = ("kubectl", "--context", CONTEXT)
 NAMESPACE = "default"
 LIGHT_IMAGE = "registry.k8s.io/pause:3.10"
 LABEL = "coordinare.vividynamics.com/performer-id"
 
 SKIP_REASON = (
-    "no reachable Kubernetes cluster. Create one:\n  kind create cluster --name coordinare-dev"
+    "no disposable Coordinare kind cluster selected and reachable. Create one:\n  kind create cluster --name coordinare-dev"
 )
 
 
 def _cluster_available() -> bool:
     """Never raises: a hung or unrunnable kubectl is "no cluster" (issue #229)."""
-    if shutil.which("kubectl") is None:
+    if not CONTEXT or shutil.which("kubectl") is None:
         return False
     try:
         result = subprocess.run(
-            ["kubectl", "get", "nodes"], capture_output=True, text=True, timeout=15,
+            [*KUBECTL, "get", "nodes"], capture_output=True, text=True, timeout=15,
         )
     except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
         return False
@@ -64,14 +67,17 @@ def _config(performer_id: str, **overrides):
 
 @pytest.fixture
 def runtime():
+    from kubernetes import client, config
+
     from coordinare.services.kubernetes_runtime import KubernetesRuntime
 
-    return KubernetesRuntime(namespace=NAMESPACE, owner=f"churn-e2e-{uuid.uuid4().hex[:8]}")
+    config.load_kube_config(context=CONTEXT)
+    return KubernetesRuntime(namespace=NAMESPACE, owner=f"churn-e2e-{uuid.uuid4().hex[:8]}", core_v1=client.CoreV1Api())
 
 
 def _pods_for(prefix: str) -> list[str]:
     result = subprocess.run(
-        ["kubectl", "-n", NAMESPACE, "get", "pods", "-o", "name"],
+        [*KUBECTL, "-n", NAMESPACE, "get", "pods", "-o", "name"],
         capture_output=True,
         text=True,
         timeout=30,
@@ -138,7 +144,7 @@ def test_a_restart_while_the_predecessor_is_terminating(runtime) -> None:
 
         # Request deletion and do NOT wait, so the next start races the grace period.
         subprocess.run(
-            ["kubectl", "-n", NAMESPACE, "delete", "pod", first.handle, "--wait=false"],
+            [*KUBECTL, "-n", NAMESPACE, "delete", "pod", first.handle, "--wait=false"],
             capture_output=True,
             timeout=30,
         )

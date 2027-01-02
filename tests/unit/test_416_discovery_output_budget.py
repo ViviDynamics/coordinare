@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
+from coordinare_service_inference.environment.models import ExecutionCapabilities
 
 from coordinare.config import ConductingConfig
 from coordinare.daemon import CoordinareDaemon
@@ -24,10 +25,10 @@ from coordinare.services.conductor_calls import (
 from coordinare.services.environment_discovery import (
     DiscoveryLimits,
     EnvironmentDiscoveryError,
-    discover_and_review,
     discovery_output_tokens,
 )
 from coordinare.services.run_transcript import TranscriptCollector
+from tests.unit.scope_chat_fixture import discover_with_fixture_scope
 
 COMMIT = "a" * 40
 PATH = "README.md"
@@ -62,10 +63,40 @@ def _sent_budget(client: MagicMock) -> int:
     return payload.get("max_completion_tokens", payload.get("max_tokens"))
 
 
+CAPABILITIES = ExecutionCapabilities(schema_version=1, image_ref="trusted/global@sha256:" + "a" * 64,
+    platform="linux/x86_64", cache_mount_path="/devenv/suite", install_network="enabled", verify_network="disabled")
+
+
+def _serve(monkeypatch, content: str, finish_reason: str, *, status: int = 200) -> list[dict]:
+    """Answer every chat completion with ``content``, streamed when the request asks for a stream (discovery
+    streams its calls). Returns the request payloads as they are sent."""
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        sent.append(payload)
+        if status != 200:
+            return httpx.Response(status, json={"error": {"message": "refused"}})
+        if not payload.get("stream"):
+            return httpx.Response(200, json={"choices": [
+                {"message": {"content": content}, "finish_reason": finish_reason}]})
+        frames = [{"model": "m", "choices": [{"delta": {"content": content}, "finish_reason": None}]},
+                  {"model": "m", "choices": [{"delta": {"content": ""}, "finish_reason": finish_reason}]}]
+        body = b"".join(f"data: {json.dumps(frame)}\n\n".encode() for frame in frames) + b"data: [DONE]\n\n"
+        return httpx.Response(200, content=body)
+
+    real = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: real(transport=httpx.MockTransport(handler), **kwargs))
+    return sent
+
+
 async def _discover(chat):
+    """Discovery over one file. The scope stages are answered by the shared fixture, so ``chat`` gets the
+    discovery and review calls only."""
     async def fetch(path):
         return "zog --version must report 7" if path == PATH else None
-    return await discover_and_review(symphony_name="suite", commit=COMMIT, paths=[PATH], fetch=fetch, chat=chat)
+    return await discover_with_fixture_scope(symphony_name="suite", commit=COMMIT, paths=[PATH], fetch=fetch,
+        chat=chat, capabilities=CAPABILITIES)
 
 
 class TestBudget:
@@ -209,15 +240,54 @@ class TestTruncation:
 
 class TestDiscoveryReports:
     @pytest.mark.asyncio
-    async def test_a_truncated_discovery_reply_is_reported_as_truncation(self):
+    async def test_a_truncated_discovery_reply_is_reported_as_truncation(self, monkeypatch):
+        sent = _serve(monkeypatch, '{"manifest": {"schema_version": 1, "requi', "length")
         chat = discovery_chat(ConductingConfig(backend="openai_api", model="m"), api_key="k")
-        with patch("httpx.AsyncClient", return_value=_client('{"manifest": {"schema_version": 1, "requi', "length")), \
-                pytest.raises(EnvironmentDiscoveryError) as caught:
+        with pytest.raises(EnvironmentDiscoveryError) as caught:
             await _discover(chat)
         message = str(caught.value)
         assert message.startswith("discovery output was truncated at 64000 tokens")
         assert "discovery_max_tokens" in message
         assert "malformed" not in message
+        assert len(sent) == 1
+
+    @pytest.mark.asyncio
+    async def test_cut_off_replies_that_use_up_the_corrections_are_reported_as_cut_off(self, monkeypatch):
+        # Without a response schema the cut-off text reaches the decoder, which corrects it (427) until the
+        # allowance is spent. The error then names the cut-off, not only the spent allowance.
+        sent = _serve(monkeypatch, '{"manifest": {"schema_version": 1, "requi', "length")
+        chat = discovery_chat(ConductingConfig(backend="openai_api", model="m", structured_transport="json_object"),
+                              api_key="k")
+        with pytest.raises(EnvironmentDiscoveryError) as caught:
+            await _discover(chat)
+        message = str(caught.value)
+        assert "cut off at its output limit" in message
+        assert "malformed" not in message
+        assert len(sent) == DiscoveryLimits().max_schema_repairs + 1
+
+    @pytest.mark.asyncio
+    async def test_a_phase_cut_off_at_its_own_cap_is_not_told_to_raise_the_budget(self):
+        from coordinare.services.environment_attempt import truncation_message
+        from coordinare.services.model_output_cap import OUTPUT_CAPS
+
+        phase, cap = next(iter(OUTPUT_CAPS.items()))
+        assert "discovery_max_tokens" not in truncation_message(phase, cap)
+        assert "discovery_max_tokens" in truncation_message(phase, cap + 1)
+
+    @pytest.mark.asyncio
+    async def test_a_refused_request_from_the_daemon_chat_names_its_status_and_the_budget(self, monkeypatch):
+        # Discovery sends a 400 once more after a pause; the pause is not what this test is about.
+        monkeypatch.setattr("coordinare.services.conducting.BAD_REQUEST_RETRY_SECONDS", 0)
+        sent = _serve(monkeypatch, "", "stop", status=400)
+        chat = discovery_chat(ConductingConfig(backend="openai_api", model="m"), api_key="k")
+        with pytest.raises(EnvironmentDiscoveryError) as caught:
+            await _discover(chat)
+        message = str(caught.value)
+        assert "http_400" in message
+        assert "64000" in message
+        assert "conducting.discovery_max_tokens" in message
+        assert caught.value.code == "provider_request_failed"
+        assert sent
 
     @pytest.mark.asyncio
     async def test_any_chat_callable_can_report_truncation_with_its_budget(self):
@@ -255,10 +325,14 @@ class TestDiscoveryReports:
         assert "conducting.discovery_max_tokens" in message
 
     @pytest.mark.asyncio
-    async def test_a_complete_reply_within_the_output_limit_is_still_decoded(self):
-        # A reply under max_output_bytes with finish_reason stop reaches the decoder unchanged.
-        chat = discovery_chat(ConductingConfig(backend="openai_api", model="m"), api_key="k")
-        body = json.dumps({"tool": "execute"})
-        with patch("httpx.AsyncClient", return_value=_client(body, "stop")), \
-                pytest.raises(EnvironmentDiscoveryError, match="unsupported tool"):
+    async def test_a_complete_reply_within_the_output_limit_is_still_decoded(self, monkeypatch):
+        # A reply under max_output_bytes with finish_reason stop reaches the decoder unchanged: it is rejected
+        # for what it says (an unsupported tool), and nothing reports it as cut off.
+        _serve(monkeypatch, json.dumps({"tool": "execute"}), "stop")
+        chat = discovery_chat(ConductingConfig(backend="openai_api", model="m", structured_transport="json_object"),
+                              api_key="k")
+        with pytest.raises(EnvironmentDiscoveryError) as caught:
             await _discover(chat)
+        assert "cut off" not in str(caught.value)
+        assert "truncated" not in str(caught.value)
+        assert "unsupported tool" in str(caught.value.__context__)

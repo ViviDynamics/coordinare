@@ -2,18 +2,15 @@
 
 The command forms are found by one linear pass over the words of a line (not by a
 pattern that scans to the end of the line from every program name, which is what
-made ``docker login`` repeated a quadratic cost). The timing assertions compare a
-large input with a ten times smaller one, so a slow CI machine does not move them.
+made ``docker login`` repeated a quadratic cost).
 """
 from __future__ import annotations
-
-import time
-from collections.abc import Callable
 
 import pytest
 from performer import models as performer_models
 
 from coordinare.lib.redaction import redact_command_text
+from tests.unit.redaction_timing import assert_redaction_scales_linearly
 
 # (command, the literal that must not survive)
 CLIENT_SECRETS = [
@@ -68,22 +65,9 @@ CLIENT_SCAN_UNITS = [
 ]
 
 
-def _best_of(function: Callable[[str], str], text: str, runs: int = 3) -> float:
-    best = float("inf")
-    for _ in range(runs):
-        start = time.perf_counter()
-        function(text)
-        best = min(best, time.perf_counter() - start)
-    return best
-
-
 @pytest.mark.parametrize("unit", CLIENT_SCAN_UNITS)
 def test_repeated_client_starts_scan_linearly(unit: str) -> None:
-    """A 1 MB line against 100 KB: linear is about tenfold, quadratic a hundredfold."""
-    small = unit * (100_000 // len(unit))
-    large = unit * (1_000_000 // len(unit))
-    growth = _best_of(redact_command_text, large) / _best_of(redact_command_text, small)
-    assert growth < 30, f"1 MB took {growth:.1f}x the 100 KB time for {unit!r}"
+    assert_redaction_scales_linearly(unit)
 
 
 def test_repeated_docker_login_with_secrets_redacts_every_one_at_a_megabyte() -> None:

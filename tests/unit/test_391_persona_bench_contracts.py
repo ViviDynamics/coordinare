@@ -17,6 +17,10 @@ import sys
 from pathlib import Path
 
 import pytest
+from coordinare_service_inference.environment.models import ExecutionCapabilities
+
+from tests.unit.env_manifest_fixture import manifest_proposal
+from tests.unit.scope_chat_fixture import ScopeChatFixture
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
@@ -170,6 +174,18 @@ class TestSecurityScanRequest:
 README = "Install: pip install -e .[test]\nRun tests: pytest -q\n"
 
 
+CAPABILITIES = ExecutionCapabilities(schema_version=1, image_ref="trusted/bench@sha256:" + "a" * 64,
+    platform="linux/x86_64", cache_mount_path=persona_bench.BOOTSTRAP_CACHE_PATH, install_network="enabled",
+    verify_network="disabled")
+PATHS = ["README.md", "pyproject.toml"]
+
+
+def scoped(chat):
+    """``chat`` behind the shared scope fixture: discovery reviews source scope first (376), and the fixture answers
+    those stages so the scripted model gets the discovery and review calls."""
+    return ScopeChatFixture(chat, "README.md")
+
+
 class ScriptedChat:
     """A discovery model that reads README.md and returns a fixed manifest."""
 
@@ -177,9 +193,12 @@ class ScriptedChat:
         self.commit = commit
         self.calls = 0
         self.manifest = {
+            "inventory_digest": hashlib.sha256(json.dumps(sorted(PATHS), separators=(",", ":")).encode()).hexdigest(),
+            "capabilities_digest": CAPABILITIES.digest(),
             "schema_version": 1, "policy_version": "351-v1", "symphony_name": "conductor-bench",
             "source_commit": commit, "inputs": {"README.md": hashlib.sha256(README.encode()).hexdigest()},
-            "requirements": [{"id": "pytest", "description": "pytest runs", "source": "README.md",
+            # A requirement may not share its id with a check (376).
+            "requirements": [{"id": "req-pytest", "description": "pytest runs", "source": "README.md",
                               "checks": ["pytest"], "required": True}],
             "install": [], "checks": [{"id": "pytest", "argv": ["python", "-m", "pytest", "--version"],
                                        "required": True}],
@@ -187,16 +206,13 @@ class ScriptedChat:
         }
 
     async def __call__(self, messages):
-        from coordinare_service_inference.environment.models import EnvironmentManifest
-
         self.calls += 1
         if self.calls in (1, 3):
             return json.dumps({"tool": "read_file", "path": "README.md"})
         if self.calls == 2:
-            return json.dumps({"manifest": copy.deepcopy(self.manifest)})
+            return json.dumps({"manifest": manifest_proposal(copy.deepcopy(self.manifest))})
         return json.dumps({"assessment": {
-            "schema_version": 1, "policy_version": "351-v1", "source_commit": self.commit,
-            "manifest_digest": EnvironmentManifest.model_validate(self.manifest).digest(),
+            "findings": [], "decisions": [], "capability_unavailable": False,
             "verdict": "accept", "rationale": "README documents pytest", "sources": ["README.md"],
         }})
 
@@ -214,7 +230,7 @@ def snapshot(tmp_path):
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "x"], check=True, env=env)
     commit = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True,
                             capture_output=True, text=True).stdout.strip()
-    return repo, commit, ["README.md", "pyproject.toml"]
+    return repo, commit, list(PATHS)
 
 
 class TestBootstrapContract:
@@ -223,8 +239,9 @@ class TestBootstrapContract:
 
         repo, commit, paths = snapshot
         ctx = persona_bench.bootstrap_card_context(
-            repo_dir=repo, commit=commit, paths=paths, repo_url=REPO_URL, chat=ScriptedChat(commit),
-            backend="nare", gh_token="ghs", model_block={"model": "m", "endpoint_kind": "litellm"})
+            repo_dir=repo, commit=commit, paths=paths, repo_url=REPO_URL, chat=scoped(ScriptedChat(commit)),
+            backend="nare", gh_token="ghs", capabilities=CAPABILITIES,
+            model_block={"model": "m", "endpoint_kind": "litellm"})
         payload = persona_bench.build_job_payload(ctx, gh_token="ghs")
         assert payload["role"] == "env_bootstrap"
         assert payload["env_cache_path"] == persona_bench.BOOTSTRAP_CACHE_PATH
@@ -234,6 +251,9 @@ class TestBootstrapContract:
         assert "_github_token" not in payload["metadata"]
         manifest = accepted_manifest(payload["metadata"])
         assert manifest.source_commit == commit
+        # 376: the contract is accepted for the cell's own runtime image.
+        assert manifest.capabilities_digest == CAPABILITIES.digest()
+        assert payload["metadata"]["environment_verification_image"] == CAPABILITIES.image_ref
         assert payload["repo_url"] == REPO_URL
 
     def test_discovery_that_does_not_accept_raises(self, snapshot):
@@ -245,10 +265,14 @@ class TestBootstrapContract:
             reply = await original(messages)
             return reply.replace('"accept"', '"revise"')
 
-        with pytest.raises(Exception, match="revise"):
+        from coordinare.services.environment_attempt import EnvironmentDiscoveryError
+
+        # A review that never accepts ends discovery with its own error (376: once the corrections asked of the
+        # reviewer are spent), and no dispatch context is built.
+        with pytest.raises(EnvironmentDiscoveryError):
             persona_bench.bootstrap_card_context(
-                repo_dir=repo, commit=commit, paths=paths, repo_url=REPO_URL, chat=revise,
-                backend="nare", gh_token="ghs")
+                repo_dir=repo, commit=commit, paths=paths, repo_url=REPO_URL, chat=scoped(revise),
+                backend="nare", gh_token="ghs", capabilities=CAPABILITIES)
 
     def test_no_discovery_model_is_a_harness_failure(self, monkeypatch):
         monkeypatch.setattr(persona_bench, "discovery_chat", lambda *a: None)
@@ -626,7 +650,8 @@ class TestCopilotRound:
             def __init__(self, **kw):
                 seen.update(kw)
 
-            async def chat_json_checked(self, messages):
+            # Discovery takes the chat that returns the finish reason with the reply (376).
+            async def chat_json_with_metadata(self, messages, **request):
                 return "{}"
 
         monkeypatch.setattr(conducting, "OpenAiApiBackend", FakeBackend)

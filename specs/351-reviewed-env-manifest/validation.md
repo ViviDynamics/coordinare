@@ -19,8 +19,15 @@ coverage assessment and 1,000-result verification report, verifies their shared
 identity, aggregates required outcomes and invokes the daemon’s execution-report
 admission path, including required-check coverage. It excludes
 agent calls, subprocess execution, network, source reads and provenance walks.
-Ten warmup iterations precede 100 measured iterations; p95 uses the nearest-rank
-95th sample. The process exits nonzero when p95 exceeds 250 ms.
+Ten warmup iterations precede 100 measured iterations. The command above uses
+elapsed time and exits nonzero when the 95th fastest sample exceeds 250 ms.
+
+The shared-runner unit test passes `--clock cpu` to measure process CPU time.
+This isolates the cost of synchronous contract processing from time spent waiting
+for the scheduler. Both modes time the same iterations and report `wall_p95_ms`
+and `cpu_p95_ms`. The `clock` field identifies which measurement determines
+`median_ms`, `p95_ms`, `max_ms`, `passed` and the exit status. Use the default
+command on an isolated runner to verify the SC-006 elapsed-time target.
 
 Measured hardware: Apple M1 Ultra, arm64, 20 logical CPUs, 128 GiB memory,
 macOS 26.5.2, Python 3.14.6. This is the development host, **not a CI runner**.

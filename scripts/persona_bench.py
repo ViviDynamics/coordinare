@@ -24,8 +24,7 @@ the judge (an LLM over the LiteLLM proxy) rules on behavioural correctness using
 a per-role rubric and the known ground truth. A cell is PASS only when both
 agree.
 
-Fixtures live in the ``conductor-bench`` repo (see that repo's BENCH.md). The
-clone URL and per-role PR URLs come from ``--repo`` and ``--prs <json>`` (the
+Fixtures live in an operator-selected synthetic repository. The clone URL and per-role PR URLs come from ``--repo`` and ``--prs <json>`` (the
 JSON is produced by ``scripts/bench_setup.sh``).
 
 391: every payload is built by the production builders in
@@ -898,17 +897,20 @@ def discovery_chat(config_path: str | None, dotenv: dict, judge_cfg: dict | None
 
 
 def bootstrap_card_context(*, repo_dir: Path, commit: str, paths: list[str], repo_url: str,
-                           chat, backend: str, gh_token: str, model_block: dict | None = None,
+                           chat, backend: str, gh_token: str, capabilities,
+                           model_block: dict | None = None,
                            orchestration: dict | None = None, workflow: str = "",
-                           cache_mount_path: str = BOOTSTRAP_CACHE_PATH,
                            symphony_name: str = BOOTSTRAP_SYMPHONY) -> dict:
     """The bootstrap dispatch dict the daemon hands the transport (391).
 
     ``discover_and_review`` derives the manifest and its independent review
-    from the snapshot exactly as ``EnvCacheService._build_manifest_artifacts``
-    does; the payload is ``BootstrapJobPayload.model_dump()`` plus the role's
-    backend, model block, orchestration, workflow and GitHub token, as
-    ``_dispatch_bootstrap`` adds them. Raises when discovery does not accept."""
+    from the snapshot for ``capabilities``, the runtime image, platform and
+    cache mount the contract is accepted for (376), as
+    ``EnvCacheService._build_manifest_artifacts`` does; the payload is
+    ``BootstrapJobPayload.model_dump()`` plus the role's backend, model block,
+    orchestration, workflow and GitHub token, as ``_dispatch_bootstrap`` adds
+    them. Raises when discovery does not accept."""
+    cache_mount_path = capabilities.cache_mount_path
     from coordinare_service_inference.environment.render import render_activate, render_verify
 
     from coordinare.models.env_cache import BootstrapJobPayload
@@ -930,6 +932,7 @@ def bootstrap_card_context(*, repo_dir: Path, commit: str, paths: list[str], rep
 
     manifest, assessment = asyncio.run(discover_and_review(
         symphony_name=symphony_name, commit=commit, paths=paths, fetch=fetch, chat=chat,
+        capabilities=capabilities,
     ))
     readme = asyncio.run(fetch("README.md"))
     payload = BootstrapJobPayload(
@@ -939,6 +942,8 @@ def bootstrap_card_context(*, repo_dir: Path, commit: str, paths: list[str], rep
         environment_manifest=manifest.model_dump(mode="json"),
         environment_assessment=assessment.model_dump(mode="json"),
         environment_manifest_digest=assessment.manifest_digest,
+        environment_verification_image=capabilities.image_ref,
+        environment_verification_platform=capabilities.platform,
         dependency_checklist="ACCEPTED ENVIRONMENT CONTRACT\n" + manifest.model_dump_json(indent=2),
         verify_provided=True, activate_provided=True,
         rendered_verify_sh=render_verify(manifest, cache_mount_path=cache_mount_path),
@@ -1156,7 +1161,7 @@ class PreparedCell:
 
 def prepare_cell(task: RoleTask, *, backend: str, repo_url: str, gh_token: str,
                  dispatch: dict, persona: str | None, prs: dict, dotenv: dict,
-                 judge_cfg: dict | None, config_path: str | None) -> PreparedCell:
+                 judge_cfg: dict | None, config_path: str | None, image: str = IMAGE) -> PreparedCell:
     """Everything a cell needs before its ``/jobs`` POST (391).
 
     Raises ``BenchSetupError`` when a fixture is missing, so the cell is graded
@@ -1173,12 +1178,20 @@ def prepare_cell(task: RoleTask, *, backend: str, repo_url: str, gh_token: str,
             raise BenchSetupError(
                 "env_bootstrap needs a discovery model: set conducting.backend: openai_api "
                 "in the config, or pass --judge-model")
+        from coordinare.services.environment_capabilities import image_capabilities
+
+        try:
+            # 376: a contract is accepted for one runtime, so the cell's own image names it.
+            capabilities = asyncio.run(image_capabilities(image, BOOTSTRAP_CACHE_PATH))
+        except Exception as exc:
+            raise BenchSetupError(f"env_bootstrap needs an image with a repository digest: {exc}"[:240]) from exc
         with tempfile.TemporaryDirectory(prefix="bench-bootstrap-") as tmp:
             try:
                 commit, paths = clone_snapshot(repo_url, gh_token, Path(tmp) / "repo")
                 context = bootstrap_card_context(
                     repo_dir=Path(tmp) / "repo", commit=commit, paths=paths, repo_url=repo_url,
-                    chat=chat, backend=backend, gh_token=gh_token, model_block={**model_block, "model": model},
+                    chat=chat, backend=backend, gh_token=gh_token, capabilities=capabilities,
+                    model_block={**model_block, "model": model},
                     orchestration=orchestration, workflow=workflow)
             except Exception as exc:
                 raise BenchSetupError(f"environment discovery did not accept: {exc}"[:240]) from exc
@@ -1343,7 +1356,7 @@ def run_cell(task: RoleTask, endpoint: dict, cfg: dict, dotenv: dict,
             prepared = prepare_cell(
                 task, backend=backend, repo_url=repo_url, gh_token=gh_token, dispatch=_dispatch,
                 persona=prod_persona, prs=prs, dotenv=dotenv, judge_cfg=judge_cfg,
-                config_path=config_path)
+                config_path=config_path, image=image)
         except BenchSetupError as exc:
             res["detail"] = str(exc)
             res["category"] = "FAIL_HARNESS"

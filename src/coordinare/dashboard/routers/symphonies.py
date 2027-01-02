@@ -1,7 +1,6 @@
 """Symphony CRUD and bootstrap routes (436)."""
 from __future__ import annotations
 
-import asyncio  # noqa: F401
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -15,6 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import ValidationError as PydanticValidationError
 
 from coordinare.config import UnknownPersonaRoleError
+from coordinare.dashboard.bootstrap_reset import reset_bootstrap_budget_response
 from coordinare.dashboard.guards import _version_headers, _version_refusal
 from coordinare.dashboard.routers.personas import _session_actor
 from coordinare.dashboard.secret_overrides import (
@@ -24,7 +24,7 @@ from coordinare.dashboard.secret_overrides import (
 )
 from coordinare.services.config_documents import symphony_documents
 from coordinare.services.config_write_service import _validate_candidate, atomic_write_yaml
-from coordinare.services.env_bootstrap_control import reset_env_bootstrap_breaker
+from coordinare.services.environment_findings import coverage_summary
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -152,7 +152,7 @@ def _register_get_symphony(app: FastAPI, ctx: DashboardContext) -> None:
                     ),
                     "last_bootstrap_succeeded": getattr(ec, "last_bootstrap_succeeded", None),
                     "last_bootstrap_error": getattr(ec, "last_bootstrap_error", None),
-                    "environment_assessment": getattr(ec, "environment_assessment", None),
+                    "environment_assessment": coverage_summary(getattr(ec, "environment_assessment", None)),
                     "environment_verification": getattr(ec, "environment_verification", None),
                     # 063 T026d: service-inference summary
                     "last_inference_at": (
@@ -718,15 +718,11 @@ def _register_trigger_env_bootstrap(app: FastAPI, ctx: DashboardContext) -> None
                     status_code=409,
                 )
 
-            next_reset = reset_env_bootstrap_breaker(
+            refusal = await reset_bootstrap_budget_response(
                 daemon.state, name, cache_state, _session_actor(request), ctx.store.activity_log,
             )
-            if next_reset is not None:
-                allowed_at = next_reset.isoformat()
-                return JSONResponse({
-                    "error": f"Manual bootstrap reset cooldown; next reset is allowed at {allowed_at}",
-                    "status": "bootstrap_reset_cooldown", "next_reset_at": allowed_at,
-                }, status_code=429)
+            if refusal is not None:
+                return refusal
             # Force the next cycle to detect a SHA mismatch and re-dispatch.
             cache_state.readme_sha = None
             if hasattr(daemon, "_webhook_trigger"):

@@ -330,6 +330,8 @@ def test_the_fold_holds_for_any_title_length_run_count_and_banner(
     expect(page.locator("#activity-feed .af-row")).to_have_count(ACTIVITY_ROWS, timeout=_WAIT_LIVE)
     if banner:
         expect(page.locator("#attention-panel")).to_be_visible(timeout=_WAIT_LIVE)
+    # Measure the live countdown, which otherwise appears on the next timer tick.
+    page.evaluate("refreshFreshness()")
     for selector in _FOLD_SELECTORS:
         box = page.locator(selector).bounding_box()
         assert box is not None, selector
@@ -434,6 +436,11 @@ def test_a_running_card_has_one_view_run_link_on_its_tile_only(
 def test_the_active_runs_header_does_not_repeat_the_freshness_timing(
     page: Page, live_server_url: str, store: DashboardStore,
 ) -> None:
+    # The countdown must be present before the first timer tick. Adding it
+    # later wraps the status strip and can move Workflow during a click.
+    now = datetime.now(UTC)
+    page.clock.install(time=now - timedelta(minutes=1))
+    page.clock.pause_at(now)
     _show_the_layout(page, live_server_url, store)
     expect(page.locator("#last-checked")).to_have_count(0)
     expect(page.locator("#connection-detail")).to_contain_text("next check in")
@@ -529,6 +536,7 @@ def test_the_fold_still_holds_with_the_description_on_its_own_line(
     expect(page.locator("#phase")).not_to_be_empty(timeout=_WAIT_SSE)
     store.broadcaster.broadcast(_scenario_snapshot(runs, long_title, banner))
     expect(page.locator("#active-performer-tiles .ap-tile")).to_have_count(runs, timeout=_WAIT_LIVE)
+    page.evaluate("refreshFreshness()")
     for selector in _FOLD_SELECTORS:
         box = page.locator(selector).bounding_box()
         assert box is not None, selector
