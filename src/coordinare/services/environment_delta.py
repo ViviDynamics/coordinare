@@ -135,7 +135,7 @@ def _same_field(name: str, value: Any, original: Any) -> bool:
         return bool(value == original)
 
 
-def _restore_activation(base: Mapping[str, Any], candidate: Any, releasable: Collection[str] = ()) -> dict[str, Any]:
+def restore_activation(base: Mapping[str, Any], candidate: Any, releasable: Collection[str] = ()) -> dict[str, Any]:
     """Frozen activation as it was, with the author's growth the guard allows: new PATH entries after the existing
     ones, in the author's order, and new environment keys. nare-native-028: the global delta author reordered the
     PATH entries, was refused nine times, and the delta was rejected.
@@ -499,7 +499,7 @@ class DeltaPlan:
             return candidate
         restored = dict(candidate)
         if ACTIVATION in frozen and isinstance(base.get('activation'), dict):
-            restored['activation'] = _restore_activation(base['activation'], candidate.get('activation'),
+            restored['activation'] = restore_activation(base['activation'], candidate.get('activation'),
                                                          releasable_paths(before, self.triage.closure_ids))
         frozen &= set(before.commands)
         for key in ('install', 'checks'):

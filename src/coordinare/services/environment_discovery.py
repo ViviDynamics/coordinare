@@ -230,6 +230,15 @@ from coordinare.services.environment_review_resume import (
     forget_awaited,
     save_awaited,
 )
+from coordinare.services.environment_reviewed_pin import (
+    REVIEWED_RECORDS_CODE,
+    kept_ids,
+    record_ids,
+    restore_reviewed,
+    reviewed_base,
+    reviewed_feedback,
+    show_kept,
+)
 from coordinare.services.environment_scope import (
     DEPLOYMENT_IMAGE_RULE,
     FINDING_LEDGER_RULES,
@@ -1314,6 +1323,10 @@ class _CandidateValidator:
     group_sources: dict[str, str] = field(default_factory=dict)
     # Commands the candidate now being admitted changed and the daemon put back; a refusal's correction names them.
     restored_now: set[str] = field(default_factory=set)
+    # A single-author full execution repair's failed reviewed manifest, whose records outside the failure stay as
+    # reviewed (environment_reviewed_pin, set by _keep_reviewed), and those of restored_now that were put back for it.
+    reviewed: EnvironmentManifest | None = None
+    kept_restored: set[str] = field(default_factory=set)
 
     def __post_init__(self) -> None:
         for previous in self.prior_manifests:
@@ -1433,15 +1446,39 @@ class _CandidateValidator:
             self.budget.restored_commands.update(restored)
             self.restored_now.update(restored)
 
+    def restore_reviewed(self, data: dict[str, Any]) -> None:
+        """In a single-author full execution repair, each record the failure did not implicate and no open finding
+        names is put back exactly as the failed reviewed manifest has it (environment_reviewed_pin).
+
+        Dettmore resume-056j: the author rewrote the whole manifest, and review opened 52 findings on records it had
+        accepted before. After restore_passing, so a passing command is named as one."""
+        self.kept_restored = set()
+        if (failed := self.reviewed) is None or self.budget.repair_triage is None:
+            return
+        kept = _kept_reviewed(failed, self.budget)
+        # A record a finding released is its author's again: review is no longer told the daemon put it back.
+        self.budget.restored_commands -= record_ids(failed) - kept - self.budget.passed_commands
+        if restored := restore_reviewed(data, failed, kept, self.budget.retirable_checks):
+            self.budget.validation_codes.append(REVIEWED_RECORDS_CODE)
+            self.budget.restored_commands.update(restored)
+            self.restored_now.update(restored)
+            self.kept_restored = set(restored)
+
     def restored_feedback(self) -> list[dict[str, Any]]:
-        """One correction entry for the commands the refused candidate's admission put back, each as it ran; taken
-        once, so a later refusal that restored nothing does not repeat it."""
-        restored, self.restored_now = sorted(self.restored_now), set()
-        if not restored:
-            return []
-        return [{'location': [], 'code': RESTORED_COMMANDS_CODE, 'command_ids': restored[:64],
-                 'guidance': RESTORED_COMMANDS_GUIDANCE,
-                 'fixed_records': executed_records(self.budget.executed_manifests, restored)}]
+        """The correction entries for what the refused candidate's admission put back: the passing commands, each as
+        it ran, and the kept reviewed records, each as reviewed. Taken once, so a later refusal that restored nothing
+        does not repeat them."""
+        restored, self.restored_now = self.restored_now, set()
+        kept = restored & self.kept_restored
+        ran = sorted(restored - kept)
+        entries: list[dict[str, Any]] = []
+        if ran:
+            entries.append({'location': [], 'code': RESTORED_COMMANDS_CODE, 'command_ids': ran[:64],
+                            'guidance': RESTORED_COMMANDS_GUIDANCE,
+                            'fixed_records': executed_records(self.budget.executed_manifests, ran)})
+        if kept and self.reviewed is not None:
+            entries.append(reviewed_feedback(self.reviewed, kept))
+        return entries
 
     def restore_operator_edits(self, data: dict[str, Any]) -> None:
         """In a debug resume with an operator edit, each edited record the candidate changed is put back exactly as the
@@ -1501,6 +1538,7 @@ class _CandidateValidator:
         # Before the lock and every preservation rule, which would refuse the rewrite the conversion makes legal.
         self.retire_rewrites(data)
         self.restore_passing(data)
+        self.restore_reviewed(data)
         self.refuse_removed_endpoints(data)
         if errors := _omitted_activation_path(self.last_activation_path(), data):
             raise ValidationError.from_exception_data('EnvironmentManifestProposal', errors)
@@ -2381,6 +2419,23 @@ def _restore_authored(attempt: _Attempt, saved: Mapping[str, Any]) -> None:
         attempt.delta.restored.update(saved.get('delta_restored') or ())
 
 
+def _keep_reviewed(attempt: _Attempt, build: DividedConstruction | None, validate: object) -> None:
+    """Before each candidate: a single-author full execution repair keeps the records its failure did not implicate
+    (environment_reviewed_pin), and its author's brief names them as they stand now. A divided build, a delta and a
+    scope reviewed again keep none, and a brief that named some no longer does."""
+    if not isinstance(validate, _CandidateValidator) or (attempt.budget.repair_triage is None and validate.reviewed is None):
+        return
+    validate.reviewed = failed = reviewed_base(attempt, build)
+    show_kept(attempt.messages, None if failed is None or attempt.budget.repair_triage is None
+              else _kept_reviewed(failed, attempt.budget))
+
+
+def _kept_reviewed(failed: EnvironmentManifest, budget: AttemptBudget) -> set[str]:
+    """The records a single-author full repair keeps now (kept_ids): none that an execution fixed."""
+    return kept_ids(failed, cast("RepairTriage", budget.repair_triage), budget.finding_ledger,
+                    fixed_command_ids(budget.executed_manifests))
+
+
 async def _next_candidate(attempt: _Attempt, build: DividedConstruction | None,
                           validate: Callable[[dict[str, Any]], Any]) -> dict[str, Any]:
     """The candidate a resume found awaiting review, once and without an author call; otherwise its authors'.
@@ -2388,6 +2443,7 @@ async def _next_candidate(attempt: _Attempt, build: DividedConstruction | None,
     The saved candidate is admitted again first and must be the manifest that was awaiting review. One that is not is
     forgotten, and the repair goes on as a resume without one does: a delta falls back to the full repair."""
     saved = awaited_review(attempt.budget)
+    _keep_reviewed(attempt, build, validate)
     if saved is None or attempt.resumed_review is not None:
         return await _author_candidate(attempt, build, validate)
     attempt.resumed_review = str(saved['manifest_digest'])

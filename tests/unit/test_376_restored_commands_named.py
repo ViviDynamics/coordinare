@@ -132,6 +132,7 @@ def _merge_validator(executed: env.EnvironmentManifest) -> Any:
 
     validator = object.__new__(Refusing)
     validator.restored_now, validator.group_sources = set(), {}
+    validator.reviewed, validator.kept_restored = None, set()
     validator.budget = AttemptBudget()
     validator.budget.executed_manifests = [executed]
     return validator
