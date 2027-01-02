@@ -113,8 +113,13 @@ def test_reviewers_are_told_an_added_check_has_not_run_and_see_the_trials():
 def test_a_rejected_delta_says_why():
     budget = AttemptBudget(max_calls=8, max_reads=8, max_coverage_revisions=8, max_schema_repairs=1)
     budget.delta_revisions, budget.coverage_revisions = 1, 2
+    # Dettmore resume-056j: one revision is the limit only while a finding is open that the delta cannot answer.
+    detail = discovery.delta_rejection_detail('revise', budget, [], ['F0012', 'F0006'], ['F0012'])
+    assert detail == ('open finding outside the delta; delta revisions 1/1; coverage revisions 2/8; outside F0012; '
+                      'open F0006,F0012')
+    budget.delta_revisions = discovery.DELTA_REVISION_LIMIT
     detail = discovery.delta_rejection_detail('revise', budget, [], ['F0012', 'F0006'])
-    assert detail == 'delta revisions exhausted; delta revisions 1/1; coverage revisions 2/8; open F0006,F0012'
+    assert detail == 'delta revisions exhausted; delta revisions 3/3; coverage revisions 2/8; open F0006,F0012'
     assert discovery.delta_rejection_detail('revise', budget, ['S3'], []).startswith('release requested; ')
     assert discovery.delta_rejection_detail('indeterminate', budget, [], ['F0001']).startswith('review verdict indeterminate')
     budget.delta_revisions = 0

@@ -347,8 +347,9 @@ async def test_replay_nare_review_001_an_overreaching_author_changes_only_the_re
 
 @pytest.mark.asyncio
 async def test_a_rejected_closure_limited_repair_holds_without_the_full_repair(tmp_path, monkeypatch):
-    """A reviewed resume never falls back to the full repair: after its one delta revision round a rejected
-    closure-limited repair holds."""
+    """A reviewed resume never falls back to the full repair: once its delta revision rounds are spent a rejected
+    closure-limited repair holds. The open finding names a closure record, so the delta is revised while a coverage
+    revision is left (Dettmore resume-056j), here the attempt's two."""
     from tests.unit.test_353_bootstrap_pipeline import probe_transport
 
     monkeypatch.setattr('coordinare.services.environment_probe_service.execute_environment_probe', probe_transport)
@@ -358,9 +359,10 @@ async def test_a_rejected_closure_limited_repair_holds_without_the_full_repair(t
     with pytest.raises(EnvironmentDiscoveryError) as held:
         await resume(tmp_path, source, chat=Chat(proposal), manifest=slow, repairs=1)
     assert held.value.code == 'resume_review_held'
-    assert held.value.detail.startswith('admission repair: repair_delta_rejected; delta revisions exhausted')
-    # The delta and its one revision, each reviewed; never a full repair.
-    assert proposal.delta_replies == 2 and proposal.review_starts == 2 and proposal.full_repairs == 0
+    assert held.value.detail.startswith(
+        'admission repair: repair_delta_rejected; coverage revisions exhausted; delta revisions 2/3; coverage revisions 2/2')
+    # The delta and its two revisions, each reviewed; never a full repair.
+    assert proposal.delta_replies == 3 and proposal.review_starts == 3 and proposal.full_repairs == 0
 
 
 @pytest.mark.asyncio

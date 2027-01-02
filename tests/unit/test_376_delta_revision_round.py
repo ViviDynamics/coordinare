@@ -252,3 +252,84 @@ def test_a_delta_revision_widens_the_closure_to_never_run_records_its_findings_n
     assert build.delta is attempt.delta and budget.repair_triage is attempt.delta.triage
     assert attempt.delta.triage.digest == triage.digest
     assert discovery_module._widen_delta(attempt, build, ledger) == []  # type: ignore[arg-type]
+
+
+# ----- Dettmore resume-056j: further revision rounds while the delta can still answer every open finding -----
+
+def _closure_review(round_number: int, verdict: str, affected: list[str]) -> dict[str, Any]:
+    """Review ``round_number`` resolves every earlier finding and, rejecting, raises one more about ``affected``."""
+    from tests.unit.test_353_discovery_repair import PATH
+
+    decisions = [{"finding_id": f"F{number:04d}", "status": "resolved", "rationale": "Independent source decision",
+                  "sources": [PATH], "duplicate_of": None} for number in range(1, round_number)]
+    # A new finding never repeats a retained one (same category and records), so each round's is of another category.
+    category = ("coverage", "execution_definition", "activation", "service_lifecycle")[(round_number - 1) % 4]
+    findings = [{"category": category, "issue": f"Required executable coverage is incomplete in part {round_number}",
+                 "sources": [PATH], "affected_ids": affected}] if verdict == "revise" else []
+    return {"assessment": {"verdict": verdict, "rationale": "Review source for required executable coverage",
+                           "sources": [PATH], "capability_unavailable": False, "findings": findings,
+                           "decisions": decisions}}
+
+
+def _closure_chat(verdicts: list[tuple[str, list[str]]], kinds: list[str]) -> Any:
+    from tests.unit.test_353_discovery_repair import PATH
+
+    reviews = 0
+
+    async def chat(messages: list[dict[str, str]]) -> str:
+        nonlocal reviews
+        context = json.loads(messages[1]["content"])
+        if "manifest" in context:
+            reviews += 1
+            verdict, affected = verdicts.pop(0)
+            return json.dumps(_closure_review(reviews, verdict, affected))
+        if "repair_delta" not in context:
+            kinds.append("full")
+            responses = [{"finding_id": f"F{number:04d}", "rationale": "Resolved using source", "sources": [PATH],
+                          "affected_ids": []} for number in range(1, reviews + 1)]
+            return json.dumps({"manifest": candidate(), "finding_responses": responses})
+        kinds.append("delta")
+        mapping = {criterion["id"]: ["version"] for criterion in context["scope_contract"]["definition"]["criteria"]}
+        responses = ([{"finding_id": f"F{reviews:04d}", "rationale": "Resolved using source", "sources": [PATH],
+                       "affected_ids": ["version"]}] if reviews else [])
+        check = {"id": "version", "argv": ["zog", "--version"], "required": True, "timeout_seconds": 600 + reviews}
+        return json.dumps({"manifest_delta": {"criterion_checks": mapping, "checks": [check]},
+                           "finding_responses": responses})
+    return chat
+
+
+@pytest.mark.asyncio
+async def test_a_delta_whose_revision_draws_a_new_finding_on_a_closure_record_is_revised_again() -> None:
+    kinds: list[str] = []
+    budget = AttemptBudget(max_coverage_revisions=8, max_schema_repairs=8)
+    verdicts = [("revise", ["version"]), ("revise", ["version"]), ("accept", [])]
+    await delta_run(_closure_chat(verdicts, kinds), budget=budget)
+
+    assert kinds == ["delta", "delta", "delta"]
+    assert budget.delta_revisions == 2 and budget.coverage_revisions == 2
+    assert budget.delta_fallback is False and budget.repair_delta is True
+
+
+@pytest.mark.asyncio
+async def test_a_delta_rejected_after_its_last_revision_falls_back_and_says_the_rounds_ran_out() -> None:
+    kinds: list[str] = []
+    budget = AttemptBudget(max_coverage_revisions=8, max_schema_repairs=8)
+    verdicts = [("revise", ["version"])] * 4 + [("accept", [])]
+    await delta_run(_closure_chat(verdicts, kinds), budget=budget)
+
+    assert kinds == ["delta"] * 4 + ["full"]
+    assert budget.delta_revisions == 3 and budget.delta_fallback is True
+    assert (budget.delta_fallback_detail or "").startswith("delta revisions exhausted; delta revisions 3/3; ")
+
+
+@pytest.mark.asyncio
+async def test_a_finding_the_delta_cannot_answer_ends_its_revisions_after_the_first() -> None:
+    kinds: list[str] = []
+    budget = AttemptBudget(max_coverage_revisions=8, max_schema_repairs=8)
+    verdicts = [("revise", ["version"]), ("revise", []), ("accept", [])]
+    await delta_run(_closure_chat(verdicts, kinds), budget=budget)
+
+    assert kinds == ["delta", "delta", "full"]
+    assert budget.delta_revisions == 1 and budget.delta_fallback is True
+    assert (budget.delta_fallback_detail or "").startswith(
+        "open finding outside the delta; delta revisions 1/1; coverage revisions 1/8; outside F0002; open F0002")

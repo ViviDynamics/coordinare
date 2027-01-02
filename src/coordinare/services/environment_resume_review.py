@@ -417,8 +417,9 @@ async def _repair_admission(construction: _FixedScopeConstruction, options: _Dis
     Every other record stays exactly as saved (restore_frozen puts changes back, drops additions and reports both to
     review; guard_repair_diff refuses the rest). The authors receive current admission's refusal as daemon feedback
     (admission_refusal), never execution feedback: nothing executed, so no command is fixed and no check retirable.
-    Every candidate meets current admission, then a fresh executable review, with one delta revision round
-    (DELTA_REVISION_ROUNDS). A delta failure that discovery would hand to the full repair holds here instead.
+    Every candidate meets current admission, then a fresh executable review, with the delta's revision rounds
+    (DELTA_REVISION_ROUNDS, and to DELTA_REVISION_LIMIT while it can answer every open finding). A delta failure that
+    discovery would hand to the full repair holds here instead.
     """
     budget = cast('AttemptBudget', options.budget)
     if budget.executed_manifests or budget.retirable_checks or budget.repair_triage is not None:

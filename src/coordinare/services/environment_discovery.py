@@ -2433,6 +2433,20 @@ async def _author_candidate(attempt: _Attempt, divided_build: DividedConstructio
 # nare-native-028: a delta review rejected fell straight back to the full repair (about 50 minutes) though the findings
 # named a few closure records. A rejected delta now goes back to its authors this many times first.
 DELTA_REVISION_ROUNDS = 1
+# Dettmore resume-056j: the one revision closed its finding and its review raised one more, on a closure record. The
+# delta fell back and the full repair then ran five hours without an accepted candidate. A rejected delta now keeps
+# going back, to this many revisions in all, while every open finding names a record it may change.
+DELTA_REVISION_LIMIT = 3
+DELTA_DETAIL_CHARS = 500
+
+
+def delta_unanswerable(plan: DeltaPlan, ledger: FindingLedger) -> list[str]:
+    """Open findings that name no record this delta may change: none in its closure, and none that never ran, which a
+    revision adds to it (_widen_delta). A record an execution fixed keeps its command, so it answers nothing."""
+    open_ids = set(ledger.open_ids())
+    changeable = (plan.closure | frozenset(plan.triage.consequences)) - plan.fixed
+    return sorted(record.id for record in ledger.records
+                  if record.id in open_ids and not changeable.intersection(record.proposal.affected_ids))
 
 
 async def _require_delta_accepted(attempt: _Attempt, build: DividedConstruction | None,
@@ -2449,7 +2463,8 @@ async def _require_delta_accepted(attempt: _Attempt, build: DividedConstruction 
     budget.finding_ledger = ledger
     releases = release_requests(ledger, attempt.prior_manifests[-1], attempt.construction.require_scope())
     resumed = _review_resumed(attempt)
-    if (assessment.verdict == "revise" and budget.delta_revisions < DELTA_REVISION_ROUNDS
+    outside = delta_unanswerable(delta, ledger)
+    if (assessment.verdict == "revise" and budget.delta_revisions < _delta_rounds(outside)
             and budget.coverage_revisions < budget.max_coverage_revisions and not releases and not resumed):
         budget.reserve_repair("coverage")
         budget.delta_revisions += 1
@@ -2460,29 +2475,39 @@ async def _require_delta_accepted(attempt: _Attempt, build: DividedConstruction 
     message = "delta repair was not accepted by independent review"
     raise EnvironmentDiscoveryError(message, code="repair_delta_rejected",
                                     detail=(f"{RESUMED_REVIEW}; " if resumed else "")
-                                    + delta_rejection_detail(assessment.verdict, budget, releases, ledger.open_ids()))
+                                    + delta_rejection_detail(assessment.verdict, budget, releases, ledger.open_ids(),
+                                                             outside))
+
+
+def _delta_rounds(outside: Collection[str]) -> int:
+    """The revisions a rejected delta may have: the first always, more while it can answer every open finding."""
+    return DELTA_REVISION_ROUNDS if outside else DELTA_REVISION_LIMIT
 
 
 def delta_rejection_detail(verdict: str, budget: AttemptBudget, releases: Collection[str], open_ids: Collection[str],
-                           limit: int = 500) -> str:
+                           outside: Collection[str] = ()) -> str:
     """Why a reviewed delta fell back, in daemon-composed words and ids only. nare-native-043's delta fell back twice
-    rejected with no detail, and the fallback's cause had to be rebuilt from transcripts."""
+    rejected with no detail, and the fallback's cause had to be rebuilt from transcripts. ``outside`` are the open
+    findings the delta could not answer (delta_unanswerable)."""
+    rounds = _delta_rounds(outside)
     if verdict != "revise":
         reason = f"review verdict {verdict}"
     elif releases:
         reason = "release requested"
-    elif budget.delta_revisions >= DELTA_REVISION_ROUNDS:
-        reason = "delta revisions exhausted"
+    elif budget.delta_revisions >= rounds:
+        reason = "open finding outside the delta" if outside else "delta revisions exhausted"
     else:
         reason = "coverage revisions exhausted"
-    parts = [reason, f"delta revisions {budget.delta_revisions}/{DELTA_REVISION_ROUNDS}",
+    parts = [reason, f"delta revisions {budget.delta_revisions}/{rounds}",
              f"coverage revisions {budget.coverage_revisions}/{budget.max_coverage_revisions}"]
     if releases:
         parts.append("release " + ",".join(sorted(releases)))
+    if outside:
+        parts.append("outside " + ",".join(sorted(outside)))
     if open_ids:
         parts.append("open " + ",".join(sorted(open_ids)))
     text = "; ".join(parts)
-    return text if len(text) <= limit else text[:limit - 3] + "..."
+    return text if len(text) <= DELTA_DETAIL_CHARS else text[:DELTA_DETAIL_CHARS - 3] + "..."
 
 
 async def _settle_review(attempt: _Attempt, build: DividedConstruction | None, assessment: CoverageAssessment,
